@@ -430,7 +430,10 @@ unset in any other state. It is for display ("OK for 13 min") and never closes a
 `status.stateSince` is the transition time of `status.state`, whatever the state: written when a
 pass reads a different state than the one last written (OK ↔ ALERT, → PENDING, → empty), and kept
 on every re-read of the same one. So "ALERT since 09:12" is when this firing began, while
-`status.stateObservedAt` is only the last read. For an OK alert it equals `okSince`. An Alert that
+`status.stateObservedAt` is the time the provider last observed a change of state (or first set the
+field), not a heartbeat: a pass that re-reads the same state writes nothing. It moves with `stateSince`
+except for an Alert that was ALERT or PENDING before `stateSince` existed, whose `stateSince` stays
+empty while `stateObservedAt` is set at the first pass. For an OK alert `stateSince` equals `okSince`. An Alert that
 was already ALERT or PENDING before the provider wrote the field has it empty until its next
 transition: the provider never saw that state begin and does not claim the upgrade time. Display
 only, like `okSince`.

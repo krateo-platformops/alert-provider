@@ -278,6 +278,19 @@ func sqlString(s string) string {
 	return "'" + strings.NewReplacer(`\`, `\\`, `'`, `\'`).Replace(s) + "'"
 }
 
+// ObservedAt is status.stateObservedAt after a pass that read state: now when the state differs
+// from the one on the status (a transition) or the field is empty (an Alert from before it
+// existed, or a new one), otherwise the stamp already there. A pass that finds nothing new must
+// leave the whole status as it read it, so the apiserver sees an identical object and neither
+// bumps its resourceVersion nor wakes a watcher. It is called before State is overwritten, like
+// StateSince.
+func ObservedAt(st v1alpha1.AlertStatus, state, now string) string {
+	if st.StateObservedAt == "" || state != st.State {
+		return now
+	}
+	return st.StateObservedAt
+}
+
 // StateSince is status.stateSince for an Alert whose live state is now state: now when state
 // differs from the state last written, else the stamp already there. An Alert that was in this
 // state before the field existed has no stamp: an OK one takes okSince, the time it turned OK;

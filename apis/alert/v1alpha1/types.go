@@ -200,9 +200,15 @@ type AlertStatus struct {
 	// takes okSince): the provider never saw that transition and does not invent its time.
 	StateSince string `json:"stateSince,omitempty"`
 
-	// StateObservedAt is when the provider last read the live HyperDX state into State, set on
-	// every pass that reads it. Ready says how that read went; this says whether reads still
-	// happen: a provider that is down leaves Ready as it was, and only this stamp grows old.
+	// StateObservedAt is when the provider last observed a CHANGE of the live HyperDX state: set
+	// when a pass reads a state different from State, and when the field is empty (an Alert from
+	// before it existed, or a new one). A re-read of the same state leaves it untouched, so a
+	// quiet pass writes no status at all and wakes no watcher. It is NOT a heartbeat: an old stamp
+	// does not mean the provider stopped (it moves like StateSince does, apart from Alerts that
+	// were ALERT or PENDING before StateSince existed, whose StateSince stays empty until their
+	// next transition while this one is set at the first pass). Whether the provider evaluates is
+	// the observability alert sre-alert-provider-stalled's question, not this field's. It was a
+	// per-pass heartbeat until 2026-11-28.
 	StateObservedAt string `json:"stateObservedAt,omitempty"`
 
 	// Phase is the reconcile phase: Pending, Invalid, Synced, SpecDrift or Error.
