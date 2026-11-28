@@ -3,6 +3,7 @@ package alert
 import (
 	"context"
 	"encoding/json"
+	"reflect"
 	"sort"
 	"strings"
 	"testing"
@@ -492,8 +493,8 @@ func TestStateSinceRule(t *testing.T) {
 	eq(t, "upgrade, ALERT -> OK", StateSince(v1alpha1.AlertStatus{State: "ALERT"}, "OK", now), now)
 }
 
-// stateSince moves on a transition and only then: every pass re-stamps stateObservedAt, while
-// stateSince stays at the time the current state began.
+// stateSince moves on a transition and only then, and stateObservedAt with it: a re-read of the
+// same state leaves both at the time the current state began.
 func TestStateSinceMovesOnlyOnTransition(t *testing.T) {
 	h := newHarness(t, alertCR(k, "w", v1alpha1.AlertStatus{}))
 	h.pass(1) // the create path
@@ -505,9 +506,7 @@ func TestStateSinceMovesOnlyOnTransition(t *testing.T) {
 	h.pass(1) // a re-read of OK
 	reread := h.status(k)
 	eq(t, "re-read OK keeps it", reread.StateSince, created.StateSince)
-	if reread.StateObservedAt == created.StateObservedAt {
-		t.Fatalf("the re-read did not re-stamp stateObservedAt (%q): it proves nothing", reread.StateObservedAt)
-	}
+	eq(t, "re-read OK keeps stateObservedAt", reread.StateObservedAt, created.StateObservedAt)
 
 	h.api.Set("alerts", created.HyperdxAlertID, map[string]any{"state": "ALERT"})
 	time.Sleep(10 * time.Millisecond)
@@ -708,20 +707,62 @@ func compareAlert(name, where string) compare.Alert {
 		ThresholdType: "above", Description: "m"}
 }
 
-// Every pass that reads the live HyperDX state stamps status.stateObservedAt, on the create
-// path and on the synced path, so a reader can tell a provider that stopped evaluating (the stamp
-// grows old) from one that evaluates (Ready alone stays as the last pass left it).
-func TestStateObservedAtIsStampedEveryPass(t *testing.T) {
+// status.stateObservedAt records a change of state, not a read: it is set on the create path, kept
+// on a pass that re-reads the same state, and set again when the state changes or the field is
+// empty. A heartbeat in status would wake every watcher of Alerts once a pass (33 UPDATEs a
+// minute on krateo-057).
+func TestStateObservedAtMovesOnlyOnChange(t *testing.T) {
 	h := newHarness(t, alertCR(k, "w", v1alpha1.AlertStatus{}))
 	h.pass(1) // the create path
-	first := h.status(k).StateObservedAt
-	if first == "" {
+	first := h.status(k)
+	if first.StateObservedAt == "" {
 		t.Fatal("create: no stateObservedAt")
 	}
 	time.Sleep(10 * time.Millisecond)
-	h.pass(1) // the synced path
-	second := h.status(k).StateObservedAt
-	if second == "" || second == first {
-		t.Fatalf("synced pass: stateObservedAt %q, want a newer stamp than %q", second, first)
+	h.pass(1) // the synced path, same state
+	eq(t, "re-read keeps the stamp", h.status(k).StateObservedAt, first.StateObservedAt)
+
+	h.api.Set("alerts", first.HyperdxAlertID, map[string]any{"state": "ALERT"})
+	time.Sleep(10 * time.Millisecond)
+	h.pass(1)
+	changed := h.status(k)
+	if !after(t, changed.StateObservedAt, first.StateObservedAt) {
+		t.Fatalf("OK -> ALERT: stateObservedAt %q, want after %q", changed.StateObservedAt, first.StateObservedAt)
+	}
+
+	// An Alert written before the field existed has none: the first pass sets it, once.
+	h.edit(k, func(a *v1alpha1.Alert) { a.Status.StateObservedAt = "" })
+	time.Sleep(10 * time.Millisecond)
+	h.pass(1)
+	filled := h.status(k).StateObservedAt
+	if filled == "" {
+		t.Fatal("empty stateObservedAt was not set by the next pass")
+	}
+	time.Sleep(10 * time.Millisecond)
+	h.pass(1)
+	eq(t, "set once", h.status(k).StateObservedAt, filled)
+}
+
+// A pass that re-reads the same state leaves the status exactly as it found it. provider-runtime
+// still sends its closing Status().Update (it is not this repo's), but the apiserver ignores an
+// update that changes nothing: no resourceVersion bump, no watch event. So the guarantee that
+// matters is that the status the Observe leaves is deep-equal to the one it read, whatever the
+// number of passes; a timestamp stamped per pass anywhere would break it. The control shows the
+// same comparison does see a state change.
+func TestQuietPassLeavesStatusUnchanged(t *testing.T) {
+	h := newHarness(t, alertCR(k, "w", v1alpha1.AlertStatus{}))
+	h.pass(2) // create, then settle: the first synced pass may fill fields the create path did not
+	before := h.status(k)
+	for range 3 {
+		time.Sleep(10 * time.Millisecond)
+		h.pass(1)
+		if got := h.status(k); !reflect.DeepEqual(got, before) {
+			t.Fatalf("a quiet pass changed the status:\n before %+v\n after  %+v", before, got)
+		}
+	}
+	h.api.Set("alerts", before.HyperdxAlertID, map[string]any{"state": "ALERT"})
+	h.pass(1)
+	if reflect.DeepEqual(h.status(k), before) {
+		t.Fatal("control: a state change left the status unchanged, so the comparison proves nothing")
 	}
 }

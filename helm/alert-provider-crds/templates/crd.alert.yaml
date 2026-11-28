@@ -36,7 +36,7 @@ spec:
           jsonPath: .status.conditions[?(@.type=="OpensIncidents")].status
         - name: Observed
           type: date
-          description: When the provider last read the live HyperDX state (status.stateObservedAt). Older than a few poll intervals means the provider is not evaluating this Alert, whatever Ready says.
+          description: When the provider last observed a change of the live HyperDX state (status.stateObservedAt); a re-read of the same state does not move it, so an old value does not mean the provider stopped.
           jsonPath: .status.stateObservedAt
         - name: Interval
           type: string
@@ -346,9 +346,12 @@ spec:
                   type: string
                   format: date-time
                   description: >
-                    When the provider last read the live HyperDX state into state, set on every
-                    pass that reads it. A provider that is down leaves Ready as it was; only this
-                    stamp grows old.
+                    When the provider last observed a change of the live HyperDX state: set when a
+                    pass reads a state different from state, and when empty. A re-read of the same
+                    state leaves it untouched, so a quiet pass writes nothing. Not a heartbeat: an
+                    old value does not mean the provider stopped (the observability alert
+                    sre-alert-provider-stalled covers that). Apart from Alerts that were ALERT or
+                    PENDING before stateSince existed, it moves with stateSince.
                 stateSince:
                   type: string
                   format: date-time

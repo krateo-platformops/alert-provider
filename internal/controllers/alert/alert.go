@@ -536,7 +536,7 @@ func (e *external) observe(ctx context.Context, mg resource.Managed) (reconciler
 	at := now()
 	a.Status.StateSince = StateSince(a.Status, st, at)
 	a.Status.OkSince = OkSince(a.Status, st, at)
-	a.Status.StateObservedAt = at
+	a.Status.StateObservedAt = ObservedAt(a.Status, st, at)
 	a.Status.HyperdxAlertID = e.plan.alertID
 	if d, _ := alert["dashboardId"].(string); d != "" {
 		a.Status.HyperdxDashboardID = d
@@ -713,7 +713,7 @@ func (e *external) create(ctx context.Context, a *v1alpha1.Alert) error {
 	at := now()
 	a.Status.StateSince = StateSince(a.Status, st, at)
 	a.Status.OkSince = OkSince(a.Status, st, at)
-	a.Status.StateObservedAt = at
+	a.Status.StateObservedAt = ObservedAt(a.Status, st, at)
 	// An empty error clears a refusal (an Alert created before its Metric) or an earlier failure:
 	// this pass's status write is the one that says the Alert is Synced.
 	a.Status.State, a.Status.Phase, a.Status.Error = st, v1alpha1.PhaseSynced, ""
