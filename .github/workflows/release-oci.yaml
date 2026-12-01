@@ -25,14 +25,15 @@ on:
 
 jobs:
   release-oci:
-    uses: krateo-platformops/.github/.github/workflows/release-oci.yaml@7da11cb60cee5cbfc7d9e8c9328692807b43cefd # 2.0.0
+    uses: krateo-platformops/.github/.github/workflows/release-oci.yaml@5da099340d33853b376b04f97f31dc27730fac41 # 3.5.1
     permissions:
       contents: read
       packages: write
     with:
       chart_version: ${{ github.event.inputs.chart_version || '' }}
       app_version: ${{ github.event.inputs.app_version || '' }}
-      # A manual run rehearses unless unticked; a tag push always publishes.
-      dry_run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+      # The reusable's dry_run is a string: auto, true or false. A manual run rehearses unless unticked
+      # (true / false); any other event passes auto, which publishes only on a tag push.
+      dry_run: ${{ github.event_name == 'workflow_dispatch' && (inputs.dry_run && 'true' || 'false') || 'auto' }}
       # Installed by the installer, never listed in a Marketplace index.
       index_channel: none
