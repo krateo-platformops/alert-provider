@@ -11,6 +11,8 @@ on:
     paths:
       - hack/hyperdx-proof/**
       - internal/hyperdx/**
+      - go.mod
+      - go.sum
       - .github/workflows/hyperdx-proof.yaml
   workflow_dispatch:
     inputs:
