@@ -292,8 +292,14 @@ aid() { k -n $NS get alerts.observability.krateo.io $1 -o jsonpath='{.status.hyp
 hdxlog() { k -n $NS logs deploy/hdx-clickstack-app --all-containers --tail=-1 > $W/hdx.log 2>/dev/null; }
 evals() { grep -F "\"alertId\":\"$1\"" $W/hdx.log | grep -c 'Received alert metric'; }
 empties() { grep -F "\"alertId\":\"$1\"" $W/hdx.log | grep -c 'No data returned from ClickHouse for time bucket'; }
-astate() { printf 'header = "Authorization: Bearer %s"\n' "$(key)" | curl -s -K - http://127.0.0.1:18000/api/v2/alerts \
-  | python3 -I -c 'import json,sys; d=json.load(sys.stdin); d=d.get("data",d); print(next((a.get("state","") for a in d if a.get("id")==sys.argv[1]),""))' "$1"; }
+# HyperDX's /api/v2 allows 100 requests a minute per access key, shared with alert-provider, and
+# answers 429 (Retry-After: 60) beyond it. The harness's own calls therefore go through hdx_curl, which
+# lets curl wait Retry-After and retry, and the alerts list is read once per poll (alerts_refresh,
+# called from watch) instead of once per state asked of it.
+hdx_curl() { printf 'header = "Authorization: Bearer %s"\n' "$(key)" | curl -s -K - --retry 5 --retry-max-time 300 "$@"; }
+alerts_refresh() { hdx_curl http://127.0.0.1:18000/api/v2/alerts > $W/alerts.json.new && mv $W/alerts.json.new $W/alerts.json; }
+astate() { [ -s $W/alerts.json ] || alerts_refresh
+  python3 -I -c 'import json,sys; d=json.load(open(sys.argv[2])); d=d.get("data",d); print(next((a.get("state","") for a in d if isinstance(a,dict) and a.get("id")==sys.argv[1]),""))' "$1" $W/alerts.json 2>/dev/null; }
 CTL_DISK=""; CTL_CNR=""
 if [ "$SHORTFALL" = 1 ]; then
   # The old form, pushed in this run straight to HyperDX: it must reach ALERT on the empty window.
@@ -302,7 +308,7 @@ if [ "$SHORTFALL" = 1 ]; then
 fi
 NAMES="disk-empty disk-ok disk-low disk-zero cnr-empty cnr-real"
 : > $W/states.log
-watch() { for n in $NAMES; do echo "$n $(state $n)" >> $W/states.log; done
+watch() { [ -z "$CTL_DISK$CTL_CNR" ] || alerts_refresh; for n in $NAMES; do echo "$n $(state $n)" >> $W/states.log; done
   for c in $CTL_DISK $CTL_CNR; do echo "ctl-$c $(astate $c)" >> $W/states.log; done; }
 if [ "$SHORTFALL" = 1 ]; then
   want() { [ "$(state disk-low)" = ALERT ] && [ "$(state disk-zero)" = ALERT ] && [ "$(state cnr-real)" = ALERT ] \
@@ -344,7 +350,7 @@ if [ "$SHORTFALL" = 1 ]; then
   [ "$(astate $CTL_DISK)" = ALERT ] && pass "control: the same disk rule in the old form (plain below) reaches ALERT on the empty window, so it was empty and evaluated" || fail "old-form disk control: '$(astate $CTL_DISK)'"
   [ "$(astate $CTL_CNR)" = ALERT ] && pass "control: the same grouped rule in the old form reaches ALERT on the empty window" || fail "old-form grouped control: '$(astate $CTL_CNR)'"
   did=$(k -n $NS get alerts.observability.krateo.io disk-empty -o jsonpath='{.status.hyperdxDashboardId}')
-  printf 'header = "Authorization: Bearer %s"\n' "$(key)" | curl -s -K - http://127.0.0.1:18000/api/v2/dashboards/$did \
+  hdx_curl http://127.0.0.1:18000/api/v2/dashboards/$did \
     | python3 -I -c 'import json,sys; d=json.load(sys.stdin); d=d.get("data",d); d=d if isinstance(d,dict) else {}; c=(d.get("tiles") or [{}])[0].get("config",{}); sys.exit(0 if [f.get("expression") for f in c.get("formulas",[])]==["3221225472 - A"] else 1)' \
     && pass "the disk tile carries the shortfall formula '3221225472 - A'" || fail "disk tile formula"
 else
@@ -372,10 +378,10 @@ echo "== HyperDX's totals vs ClickHouse's K and N over one fixed 5m window ($(ts
 END=$(( ($(date +%s) / 300) * 300 )); START=$((END - 300))
 kn=$(curl -s "http://127.0.0.1:18123/" --data-binary "SELECT sumIf(Value, Attributes['krateo.sli.error']='true'), sum(Value) FROM otel_metrics_sum WHERE MetricName='traces.span.metrics.calls' AND Attributes['service.name']='snowplow' AND TimeUnix >= toDateTime64($START,9) AND TimeUnix < toDateTime64($END,9) FORMAT TSV")
 K=$(echo "$kn" | cut -f1); NN=$(echo "$kn" | cut -f2)
-src=$(printf 'header = "Authorization: Bearer %s"\n' "$(key)" | curl -s -K - http://127.0.0.1:18000/api/v2/sources | python3 -I -c 'import json,sys; d=json.load(sys.stdin); d=d.get("data",d); print([s["id"] for s in d if s.get("kind")=="metric"][0])')
+src=$(hdx_curl http://127.0.0.1:18000/api/v2/sources | python3 -I -c 'import json,sys; d=json.load(sys.stdin); d=d.get("data",d); print([s["id"] for s in d if s.get("kind")=="metric"][0])')
 body=$(python3 -I $P/series-body.py "$src" "$START" "$END")
 got=$(printf 'header = "Authorization: Bearer %s"\nheader = "Content-Type: application/json"\n' "$(key)" \
-  | curl -s -K - -X POST --data-binary "$body" http://127.0.0.1:18000/api/v2/charts/series \
+  | curl -s -K - --retry 5 --retry-max-time 300 -X POST --data-binary "$body" http://127.0.0.1:18000/api/v2/charts/series \
   | python3 -I -c 'import json,sys; d=json.load(sys.stdin)["data"]; b=[r for r in d if r.get("ts_bucket")==int(sys.argv[1])*1000]; print(b[0].get("series_0.data"), b[0].get("series_1.data")) if b else print("no-bucket")' "$START")
 echo "window [$START,$END): ClickHouse K=$K N=$NN; HyperDX K,N=$got"
 [ "$got" = "$K $NN" ] && python3 -I -c "import sys; K,N=float(sys.argv[1]),float(sys.argv[2]); sys.exit(0 if N>0 and abs(K/N-0.03)<1e-12 else 1)" "$K" "$NN" \
@@ -383,7 +389,7 @@ echo "window [$START,$END): ClickHouse K=$K N=$NN; HyperDX K,N=$got"
 
 echo "== the tiles alert-provider wrote ($(ts))"
 did=$(k -n $NS get alerts.observability.krateo.io ratio-fires-sum -o jsonpath='{.status.hyperdxDashboardId}')
-printf 'header = "Authorization: Bearer %s"\n' "$(key)" | curl -s -K - http://127.0.0.1:18000/api/v2/dashboards/$did \
+hdx_curl http://127.0.0.1:18000/api/v2/dashboards/$did \
   | python3 -I -c 'import json,sys; d=json.load(sys.stdin); d=d.get("data",d); d=d if isinstance(d,dict) else {}; c=(d.get("tiles") or [{}])[0].get("config",{}); sys.exit(0 if c.get("asRatio") is True and len(c.get("select",[]))==2 else 1)' \
   && pass "the tile carries two selects with asRatio: true" || fail "tile shape"
 grep -c -i 'error' $W/alert-provider.log | xargs -I{} echo "alert-provider log: {} error line(s) (see alert-provider.log)"

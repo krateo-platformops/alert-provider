@@ -28,3 +28,9 @@ window). Before 2.39 (`FORMULAS=0`) it pushes the rule as written, the status sa
 fire it, and a real value above the threshold stays OK. An OK counts only with HyperDX's own log
 showing at least four completed evaluations of that alert (and, for the empty windows, four empty
 windows) and no ALERT state at any poll.
+
+HyperDX's external API (`/api/v2`) allows 100 requests a minute per access key (a 60 second window;
+a refusal is a 429 with `Retry-After: 60` and `RateLimit-*` headers). The proof's alert-provider and
+its own calls share one key, so the harness calls HyperDX through curl `--retry` (which waits
+Retry-After) and `old-form.py` waits and retries up to five times and then fails loudly; the alerts
+list is read once per poll.
