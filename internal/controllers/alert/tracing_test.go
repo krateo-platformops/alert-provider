@@ -19,6 +19,7 @@ import (
 	prtracing "github.com/krateo-platformops/provider-runtime/pkg/tracing"
 
 	"github.com/krateo-platformops/alert-provider/apis/alert/v1alpha1"
+	"github.com/krateo-platformops/alert-provider/internal/hyperdx"
 	"github.com/krateo-platformops/alert-provider/internal/incident"
 	"github.com/krateo-platformops/alert-provider/internal/tracing/tracingtest"
 )
@@ -382,5 +383,55 @@ func TestTheFirstActOnAFreshStampJoinsTheStampersTrace(t *testing.T) {
 	}
 	if got := h.get(k).GetAnnotations()["krateo.io/traceparent-continued"]; got != upstream {
 		t.Errorf("marker %q, want the stamp %q", got, upstream)
+	}
+}
+
+// Nothing a span, an event or a status carries holds the Alert's spec content or the HyperDX API
+// key: provider-runtime puts the object's identity, the step and the rate-limit key on its spans,
+// and the Alert controller adds only the alert.* identity, so a creating, a pushing and a
+// finalizing pass export neither the where clause nor the description, nor the key the client
+// sends. (A returned error's text rides the span too, but these passes return none.)
+// MUTATION: setting spec.where or the API key as a span attribute fails this.
+func TestSpansCarryNeitherAlertSpecContentNorTheHyperDXKey(t *testing.T) {
+	const where, desc, key = "ServiceName:spec-marker-7c1e", "description-marker-5b2d", "sk-hdx-key-marker-3a9f"
+	a := alertCR(k, where, v1alpha1.AlertStatus{})
+	a.Spec.Description = desc
+	h := newHarness(t, a)
+	h.conn.hdx = func() *hyperdx.Client { return hyperdx.New(h.api.URL, key) }
+	rec := tracingtest.Install(t)
+
+	h.tracedReconcile(context.Background(), k) // creates
+	id := h.status(k).HyperdxAlertID
+	h.api.Set("alerts", id, map[string]any{"threshold": 0})
+	h.tracedReconcile(context.Background(), k) // pushes the drifted spec
+	if err := h.kube.Delete(ctx, h.get(k)); err != nil {
+		t.Fatal(err)
+	}
+	h.tracedReconcile(context.Background(), k) // finalizes
+
+	for _, name := range []string{"reconcile", "connect", "observe", "update", "delete"} {
+		if len(rec.Named(name)) == 0 {
+			t.Fatalf("no %q span: the check below would pass over nothing; exported %v", name, tracingtest.Names(rec.Spans()))
+		}
+	}
+	for _, s := range rec.Spans() {
+		var texts []string
+		texts = append(texts, s.Name, s.Status.Description)
+		for _, a := range s.Attributes {
+			texts = append(texts, string(a.Key), a.Value.Emit())
+		}
+		for _, e := range s.Events {
+			texts = append(texts, e.Name)
+			for _, a := range e.Attributes {
+				texts = append(texts, string(a.Key), a.Value.Emit())
+			}
+		}
+		for _, txt := range texts {
+			for _, secret := range []string{where, desc, key} {
+				if strings.Contains(txt, secret) {
+					t.Errorf("span %q carries %q", s.Name, txt)
+				}
+			}
+		}
 	}
 }
