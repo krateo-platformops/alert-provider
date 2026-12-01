@@ -55,7 +55,11 @@ image: ## build the image
 	docker build -t $(IMAGE):$(VERSION) .
 
 .PHONY: check
-check: build lint test test-integration check-generate lint-charts check-public-text ## everything CI runs
+check: build lint test test-integration check-generate lint-charts check-public-text check-release-tag ## everything CI runs
+
+.PHONY: check-release-tag
+check-release-tag: ## fail unless a manual release-tag run is validate-only
+	hack/check-release-tag.sh
 
 .PHONY: check-public-text
 check-public-text: ## fail on internal planning ids or private-repo references (public repository)
