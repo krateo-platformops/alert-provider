@@ -84,6 +84,80 @@ func New(url, accessKey string) *Client {
 		http: &http.Client{Timeout: 30 * time.Second, Transport: tracing.WrapTransport(nil)}}
 }
 
+// MinFormulaVersion is the first HyperDX whose alert checker evaluates a tile's formulas
+// (checkAlerts: 2.35.0 has no `formulas`, 2.39.1 has them). An older one drops the formula and
+// evaluates the raw select, so the shortfall form would read as the metric itself.
+const MinFormulaVersion = "2.39.0"
+
+// Version is the HyperDX version its /health answers, the unauthenticated endpoint the image's
+// CODE_VERSION build argument fills ("2.46.0"). It is an error when the answer has none.
+func (c *Client) Version(ctx context.Context) (string, error) {
+	r, err := http.NewRequestWithContext(ctx, http.MethodGet, c.url+"/health", nil)
+	if err != nil {
+		return "", err
+	}
+	resp, err := c.http.Do(r)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("GET /health: %d", resp.StatusCode)
+	}
+	var body struct {
+		Version string `json:"version"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(&body); err != nil {
+		return "", fmt.Errorf("GET /health: %w", err)
+	}
+	if strings.TrimSpace(body.Version) == "" {
+		return "", errors.New("GET /health: no version")
+	}
+	return strings.TrimSpace(body.Version), nil
+}
+
+// semver is the major, minor and patch at the start of v ("2.46.0", "v2.35.0-rc1", "2.39.1+abc").
+func semver(v string) ([3]int, bool) {
+	v = strings.TrimPrefix(strings.TrimSpace(v), "v")
+	var out [3]int
+	for i := range out {
+		n := 0
+		j := 0
+		for j < len(v) && v[j] >= '0' && v[j] <= '9' {
+			n = n*10 + int(v[j]-'0')
+			j++
+		}
+		if j == 0 {
+			return out, false
+		}
+		out[i] = n
+		v = v[j:]
+		if i < 2 {
+			if !strings.HasPrefix(v, ".") {
+				return out, false
+			}
+			v = v[1:]
+		}
+	}
+	return out, true
+}
+
+// SupportsFormulas says whether a HyperDX of this version evaluates tile formulas in its alerts.
+// known is false when the version cannot be read as major.minor.patch; the answer is then false.
+func SupportsFormulas(version string) (supports, known bool) {
+	got, ok := semver(version)
+	if !ok {
+		return false, false
+	}
+	min, _ := semver(MinFormulaVersion)
+	for i := range got {
+		if got[i] != min[i] {
+			return got[i] > min[i], true
+		}
+	}
+	return true, true
+}
+
 func unwrap(v any) any {
 	if m, ok := v.(map[string]any); ok {
 		if d, ok := m["data"]; ok {
@@ -254,6 +328,10 @@ type Select struct {
 	// GroupBy are the group keys, in order: the tile evaluates one series per distinct tuple of
 	// their values, and HyperDX alerts on each series on its own. Empty for one series.
 	GroupBy []GroupKey
+	// Formula, when set, is the expression the tile evaluates over its one select (A), and so
+	// the value HyperDX alerts on: a window with no rows has none, where a plain select reads 0.
+	// Never set with Ratio.
+	Formula string
 }
 
 // GroupKey is one key a select groups by: Expr is the SQL expression of its value, Alias the
@@ -327,6 +405,8 @@ type LiveTile struct {
 	AsRatio bool
 	// GroupBy is the tile's config.groupBy, empty when it has none.
 	GroupBy string
+	// Formula is the expression of the tile's first formula, empty when it has none.
+	Formula string
 }
 
 // First is the live tile's first select item, empty when it has none.
@@ -342,7 +422,7 @@ func (l LiveTile) First() map[string]any {
 // HyperDX adds to its answer is never a drift; a different number of items, a flipped asRatio, or
 // another groupBy, is.
 func SelectDrift(live LiveTile, liveSourceID string, source map[string]any, sel Select) bool {
-	if liveSourceID != ID(source) || live.GroupBy != sel.groupBy() {
+	if liveSourceID != ID(source) || live.GroupBy != sel.groupBy() || live.Formula != sel.Formula {
 		return true
 	}
 	want := sel.items()
@@ -537,6 +617,9 @@ func tileFor(name string, source map[string]any, sel Select, tileID string) map[
 	if len(sel.GroupBy) > 0 {
 		config["groupBy"] = sel.groupBy()
 	}
+	if sel.Formula != "" {
+		config["formulas"] = []any{map[string]any{"expression": sel.Formula}}
+	}
 	return map[string]any{
 		"id": tileID, "x": 0, "y": 0, "w": 6, "h": 3,
 		"name":   name,
@@ -563,7 +646,11 @@ func (c *Client) TileSelect(ctx context.Context, dashboardID string) (LiveTile, 
 		src, _ := cfg["sourceId"].(string)
 		ratio, _ := cfg["asRatio"].(bool)
 		groupBy, _ := cfg["groupBy"].(string)
-		return LiveTile{Selects: maps(cfg["select"]), AsRatio: ratio, GroupBy: groupBy}, src, true, nil
+		var formula string
+		if fs := maps(cfg["formulas"]); len(fs) > 0 {
+			formula, _ = fs[0]["expression"].(string)
+		}
+		return LiveTile{Selects: maps(cfg["select"]), AsRatio: ratio, GroupBy: groupBy, Formula: formula}, src, true, nil
 	}
 	return LiveTile{}, "", false, nil
 }
@@ -685,6 +772,9 @@ type AlertFields struct {
 	// ConsecutiveWindows is HyperDX's numConsecutiveWindows, counted per group; 0 or 1 is one
 	// window, HyperDX's default, and is not sent.
 	ConsecutiveWindows int
+	// Note is a line appended to the message, before the runbook: what a reader of the
+	// notification needs to know about the value it shows.
+	Note string
 }
 
 // mutable are the alert fields a CR may change after creation.
@@ -696,6 +786,9 @@ func alertBody(name, dashboardID, tileID, webhookID string, f AlertFields) map[s
 	message := f.Message
 	if message == "" {
 		message = name + " threshold crossed — incident-agent will auto-triage."
+	}
+	if note := strings.TrimSpace(f.Note); note != "" {
+		message += "\n\n" + note
 	}
 	if runbook := strings.TrimSpace(f.Runbook); runbook != "" {
 		message += "\n\n" + runbook

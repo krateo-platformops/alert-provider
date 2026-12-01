@@ -35,6 +35,10 @@ type API struct {
 	Gate func(method, kind, id string)
 	// Sources, when set, is what /api/v2/sources lists instead of a log and a metric source.
 	Sources []any
+	// Version is what /health answers as the HyperDX version ("2.46.0" when empty); NoVersion
+	// leaves the field out, and HealthFail answers /health with a 503.
+	Version               string
+	NoVersion, HealthFail bool
 }
 
 type store struct {
@@ -95,6 +99,25 @@ func (a *API) newTiles(tiles any, existing map[string]bool) []any {
 }
 
 func (a *API) serve(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/health" {
+		a.mu.Lock()
+		v, none, fail := a.Version, a.NoVersion, a.HealthFail
+		a.mu.Unlock()
+		if v == "" {
+			v = "2.46.0"
+		}
+		if fail {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		out := map[string]any{"data": "OK"}
+		if !none {
+			out["version"] = v
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(out)
+		return
+	}
 	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/") // api, v2, kind[, id]
 	kind, id := parts[2], ""
 	if len(parts) > 3 {

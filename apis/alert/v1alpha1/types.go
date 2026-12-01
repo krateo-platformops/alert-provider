@@ -76,6 +76,18 @@ const (
 	ReasonPaused               prv1.ConditionReason = "Paused"
 )
 
+// TypeEmptyWindowSafe is the condition on a metric Alert whose rule is `below` or `below_or_equal`:
+// whether a window with no data stays OK. HyperDX reads an empty window as 0, which such a rule
+// would fire on; the provider avoids it by pushing the rule as its shortfall, which a HyperDX
+// older than 2.39 would misread, so there the rule is pushed as written and the condition is False.
+const (
+	TypeEmptyWindowSafe prv1.ConditionType = "EmptyWindowSafe"
+
+	ReasonShortfall            prv1.ConditionReason = "ShortfallEvaluated"
+	ReasonHyperDXTooOld        prv1.ConditionReason = "HyperDXTooOld"
+	ReasonHyperDXVersionUnread prv1.ConditionReason = "HyperDXVersionUnknown"
+)
+
 // MetricRef names the Metric an Alert aggregates. It carries only a name, resolved in the Alert's
 // own namespace, so it cannot reach another tenant's Metric.
 type MetricRef struct {

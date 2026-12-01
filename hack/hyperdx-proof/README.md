@@ -18,3 +18,13 @@ rules at the real apiserver. Last run: 18 of 18.
 Two facts it established about HyperDX 2.35.0: its external `charts/series` API ignores
 `seriesReturnType` (the ratio is proven by alert state instead), and a window with no rows is
 evaluated as 0.
+
+Metric `below` rules, in the two shapes of krateo-observability's default alerts (the disk headroom,
+and the grouped container-not-ready): HyperDX reads a window with no rows as 0, so a plain `below`
+fires on it. alert-provider reads HyperDX's version from `/health` and, from 2.39, pushes the rule as
+its shortfall (`FORMULAS=1`: the empty window stays OK, a real value under the threshold, 0 included,
+fires, and a control in the old form pushed straight to HyperDX reaches ALERT on the same empty
+window). Before 2.39 (`FORMULAS=0`) it pushes the rule as written, the status says the empty window may
+fire it, and a real value above the threshold stays OK. An OK counts only with HyperDX's own log
+showing at least four completed evaluations of that alert (and, for the empty windows, four empty
+windows) and no ALERT state at any poll.

@@ -124,8 +124,12 @@ func TestAGroupedAlertTileGroupsEachKeyOnThePointOrItsResource(t *testing.T) {
 	eq(t, "select", tile["select"], []any{map[string]any{"aggFn": "max", "metricName": "k8s.container.ready",
 		"metricType": "gauge", "valueExpression": "Value", "where": "", "whereLanguage": "sql"}})
 	eq(t, "numConsecutiveWindows", live["numConsecutiveWindows"], 5)
-	// HyperDX's body opens with its own group line: the message is pushed as written.
-	eq(t, "message", live["message"], "A container is not ready.")
+	// A 'below 1' rule is evaluated as its shortfall, so a pod with no data cannot fire it.
+	eq(t, "formulas", tile["formulas"], []any{map[string]any{"expression": "1 - A"}})
+	eq(t, "thresholdType", live["thresholdType"], "above_exclusive")
+	eq(t, "threshold", live["threshold"], float64(0))
+	// HyperDX's body opens with its own group line: the message is pushed as written, then the note.
+	eq(t, "message", live["message"], "A container is not ready.\n\n"+ShortfallNote)
 	eq(t, "phase", h.status(notReady).Phase, "Synced")
 
 	// It converges: the windows are no drift.
@@ -193,7 +197,7 @@ func TestAChangedGroupByRewritesTheTileInPlace(t *testing.T) {
 	if g, ok := h.api.TileOf(live)["groupBy"]; ok {
 		t.Errorf("an ungrouped tile kept groupBy %v", g)
 	}
-	eq(t, "message", live["message"], "A container is not ready.")
+	eq(t, "message", live["message"], "A container is not ready.\n\n"+ShortfallNote)
 	eq(t, "same alert", live["id"], before["id"])
 	eq(t, "same tile", live["tileId"], before["tileId"])
 
