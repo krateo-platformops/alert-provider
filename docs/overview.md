@@ -74,6 +74,28 @@ An Alert reads rows or a metric. A row Alert's `where` (and `value`) read the so
 - Changing `source` with the same `where` rewrites the dashboard tile in place and keeps the
   HyperDX alert.
 
+## A window with no data
+
+HyperDX has no no-data option. Its alert checker (`checkAlerts`) reads an evaluation window with no
+rows as the value 0 and compares that 0 with the threshold, so a `below` rule on a metric that has
+not arrived yet (a ClickHouse disk gauge on a cluster created a minute ago) fires on no evidence.
+It does skip a value that is NULL, and an `above` rule never fires at 0.
+
+So a metric Alert whose `thresholdType` is `below` or `below_or_equal` is pushed turned around, and
+`spec` keeps what its author wrote: the tile evaluates a formula over its one select, the shortfall
+under the threshold, and the HyperDX alert fires on a positive shortfall.
+
+| spec | tile formula | HyperDX alert | empty window |
+|---|---|---|---|
+| `below T` | `T - A` | `above_exclusive 0` | 0, not above 0: OK |
+| `below_or_equal T` | `T - A + 1` | `above 1` | 0, not at 1: OK |
+
+A metric really at or under the threshold, 0 included (a full disk), still fires. The pushed message
+says the notification's value is the shortfall. A ratio is not turned around: it has no value over
+an empty window, and a ratio whose condition holds at 0 is refused. `status.groups` still compares
+the metric itself with `spec.threshold`, and skips an interval with no value. The formula needs
+HyperDX 2.39 or later (ClickStack chart 3.5); the 2.35 alert checker ignores formulas.
+
 ## Grouped alerts
 
 A metric Alert with `spec.groupBy` is evaluated per series: one series per distinct tuple of the

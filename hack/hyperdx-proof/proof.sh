@@ -187,6 +187,36 @@ metadata: {name: ratio-idle-below, namespace: $NS}
 spec: {metricRef: {name: span-calls}, aggregation: sum, interval: 5m, threshold: 1, thresholdType: below,
        labels: {service.name: ghost, krateo.sli.error: "true"}, ratio: {labels: {service.name: ghost}}}
 EOF
+# A below rule on a window with no data must stay OK (HyperDX reads an empty window as 0, so a plain
+# 'below' fires on it), and one on a real value under the threshold must fire. Needs the HyperDX alert
+# checker to evaluate tile formulas (2.39 and later): FORMULAS=1.
+if [ "${FORMULAS:-0}" = 1 ]; then
+cat <<EOF | k apply -f - >/dev/null
+apiVersion: observability.krateo.io/v1alpha1
+kind: Alert
+metadata: {name: below-empty, namespace: $NS}
+spec: {metricRef: {name: span-calls}, aggregation: sum, interval: 5m, threshold: 1000000, thresholdType: below,
+       labels: {service.name: ghost}}
+---
+apiVersion: observability.krateo.io/v1alpha1
+kind: Alert
+metadata: {name: below-or-equal-empty, namespace: $NS}
+spec: {metricRef: {name: span-calls}, aggregation: sum, interval: 5m, threshold: 0, thresholdType: below_or_equal,
+       labels: {service.name: ghost}}
+---
+apiVersion: observability.krateo.io/v1alpha1
+kind: Alert
+metadata: {name: below-fires, namespace: $NS}
+spec: {metricRef: {name: span-calls}, aggregation: sum, interval: 5m, threshold: 1000000000, thresholdType: below,
+       labels: {service.name: snowplow}}
+---
+apiVersion: observability.krateo.io/v1alpha1
+kind: Alert
+metadata: {name: below-ok, namespace: $NS}
+spec: {metricRef: {name: span-calls}, aggregation: sum, interval: 5m, threshold: 10, thresholdType: below,
+       labels: {service.name: snowplow}}
+EOF
+fi
 state() { k -n $NS get alerts.observability.krateo.io $1 -o jsonpath='{.status.state}' 2>/dev/null; }
 phase() { k -n $NS get alerts.observability.krateo.io $1 -o jsonpath='{.status.phase}' 2>/dev/null; }
 
@@ -208,6 +238,18 @@ s=$(state ratio-idle); [ "$s" = OK ] && pass "idle series, 'above 0.01': evaluat
 [ "$(phase ratio-idle-below)" = Invalid ] && k -n $NS get alerts.observability.krateo.io ratio-idle-below -o jsonpath='{.status.error}' | grep -q 'no traffic as 0' \
   && [ -z "$(k -n $NS get alerts.observability.krateo.io ratio-idle-below -o jsonpath='{.status.hyperdxAlertId}')" ] \
   && pass "idle series, 'below 1': refused (phase Invalid, idle reason), nothing pushed to HyperDX" || fail "ratio-idle-below: phase '$(phase ratio-idle-below)'"
+
+if [ "${FORMULAS:-0}" = 1 ]; then
+  # Every 5m window of snowplow sums to ~1500 (100 per 20s), a window of 'ghost' has no rows at all.
+  [ "$(state below-fires)" = ALERT ] && pass "below 1e9 on a real value (~1500): ALERT" || fail "below-fires: '$(state below-fires)'/$(phase below-fires)"
+  [ "$(state below-ok)" = OK ] && pass "below 10 on a real value (~1500): OK" || fail "below-ok: '$(state below-ok)'/$(phase below-ok)"
+  [ "$(state below-empty)" = OK ] && pass "below 1e6 on a window with no data: OK, not fired on an empty window read as 0" || fail "below-empty: '$(state below-empty)'/$(phase below-empty)"
+  [ "$(state below-or-equal-empty)" = OK ] && pass "below_or_equal 0 on a window with no data: OK" || fail "below-or-equal-empty: '$(state below-or-equal-empty)'/$(phase below-or-equal-empty)"
+  did=$(k -n $NS get alerts.observability.krateo.io below-empty -o jsonpath='{.status.hyperdxDashboardId}')
+  printf 'header = "Authorization: Bearer %s"\n' "$(key)" | curl -s -K - http://127.0.0.1:18000/api/v2/dashboards/$did \
+    | python3 -I -c 'import json,sys; d=json.load(sys.stdin); d=d.get("data",d); d=d if isinstance(d,dict) else {}; c=(d.get("tiles") or [{}])[0].get("config",{}); sys.exit(0 if [f.get("expression") for f in c.get("formulas",[])]==["1000000 - A"] else 1)' \
+    && pass "the below tile carries the shortfall formula '1000000 - A'" || fail "below tile formula"
+fi
 
 echo "== HyperDX's totals vs ClickHouse's K and N over one fixed 5m window ($(ts))"
 # HyperDX 2.35.0's external charts/series API ignores seriesReturnType (it returns both series), so

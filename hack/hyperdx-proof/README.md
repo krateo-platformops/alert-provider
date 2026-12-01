@@ -18,3 +18,7 @@ rules at the real apiserver. Last run: 18 of 18.
 Two facts it established about HyperDX 2.35.0: its external `charts/series` API ignores
 `seriesReturnType` (the ratio is proven by alert state instead), and a window with no rows is
 evaluated as 0.
+
+With `FORMULAS=1` (HyperDX 2.39 and later; the 3.8.0 leg) it also proves that a metric `below` rule
+does not fire on a window with no data, since HyperDX reads an empty window as 0, and still fires
+on a real value under the threshold.

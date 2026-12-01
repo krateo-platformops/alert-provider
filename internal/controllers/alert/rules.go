@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/krateo-platformops/alert-provider/apis/alert/v1alpha1"
@@ -111,6 +112,7 @@ func MetricSelect(spec v1alpha1.AlertSpec, m v1alpha1.MetricSpec) (hyperdx.Selec
 		return hyperdx.Select{}, why
 	}
 	if spec.Ratio == nil {
+		sel.Formula = shortfallFormula(spec)
 		return sel, ""
 	}
 	// A grouped ratio needs both totals grouped alike, and HyperDX pairs a ratio's two selects
@@ -137,6 +139,56 @@ func MetricSelect(spec v1alpha1.AlertSpec, m v1alpha1.MetricSpec) (hyperdx.Selec
 	d.Where = den
 	sel.Ratio = &d
 	return sel, ""
+}
+
+// Shortfall is how a metric Alert whose condition is "the value is under the threshold" is
+// evaluated without firing on a window that has no data.
+//
+// HyperDX has no no-data option. checkAlerts reads an evaluation window with no rows as the value
+// 0 and compares that 0 with the threshold (an empty bucket is "zeroValueIsAlert =
+// doesExceedThreshold(alert, 0)"), so a plain 'below T' fires whenever the metric is not there, as
+// on a cluster born a minute ago. It does skip a value that is NULL, and an `above` rule never
+// fires at 0, so the comparison is turned around: the tile evaluates the formula T - value, the
+// shortfall under the threshold, and the alert fires when that is positive.
+//
+//	below T            T - A        above_exclusive 0    (value < T  <=>  T - value > 0, exactly)
+//	below_or_equal T   T - A + 1    above 1              (value <= T <=>  T - value + 1 >= 1)
+//
+// A window with no rows reads 0, and 0 is not above 0 nor at 1, so it stays OK; a metric that is
+// really at or below the threshold, 0 included, still fires. The formula needs HyperDX 2.39 or
+// later (the alert checker of 2.35 ignores formulas).
+//
+// ok is false for any other comparison, and for a threshold that is not a number. The notification
+// then reads the shortfall, not the value; the alert's message says so.
+func Shortfall(threshold any, thresholdType string) (formula, hdxType string, hdxThreshold int, ok bool) {
+	t, isNum := pyfmt.Float(threshold)
+	if !isNum {
+		return "", "", 0, false
+	}
+	n := strconv.FormatFloat(t, 'f', -1, 64)
+	switch strings.ToLower(thresholdType) {
+	case "below":
+		return n + " - A", "above_exclusive", 0, true
+	case "below_or_equal":
+		return n + " - A + 1", "above", 1, true
+	}
+	return "", "", 0, false
+}
+
+// ShortfallNote is the line a Shortfall alert's message carries.
+const ShortfallNote = "This rule is evaluated as the shortfall under its threshold (threshold minus value), so a window " +
+	"with no data does not fire it: the value in the notification is that shortfall, not the metric itself."
+
+// shortfallFormula is the formula a metric Alert's tile evaluates, "" when its comparison is not
+// one Shortfall turns around. A ratio is not: it already has no value over an empty window
+// (IdleFires refuses the ratios that would fire at 0), and HyperDX does not mix a ratio and a
+// formula.
+func shortfallFormula(spec v1alpha1.AlertSpec) string {
+	if spec.Ratio != nil {
+		return ""
+	}
+	f, _, _, _ := Shortfall(threshold(spec), spec.ThresholdType)
+	return f
 }
 
 // IdleFires is why a ratio Alert would fire on every window with no traffic, or "" if it would not.

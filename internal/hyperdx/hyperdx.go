@@ -254,6 +254,10 @@ type Select struct {
 	// GroupBy are the group keys, in order: the tile evaluates one series per distinct tuple of
 	// their values, and HyperDX alerts on each series on its own. Empty for one series.
 	GroupBy []GroupKey
+	// Formula, when set, is the expression the tile evaluates over its one select (A), and so
+	// the value HyperDX alerts on: a window with no rows has none, where a plain select reads 0.
+	// Never set with Ratio.
+	Formula string
 }
 
 // GroupKey is one key a select groups by: Expr is the SQL expression of its value, Alias the
@@ -327,6 +331,8 @@ type LiveTile struct {
 	AsRatio bool
 	// GroupBy is the tile's config.groupBy, empty when it has none.
 	GroupBy string
+	// Formula is the expression of the tile's first formula, empty when it has none.
+	Formula string
 }
 
 // First is the live tile's first select item, empty when it has none.
@@ -342,7 +348,7 @@ func (l LiveTile) First() map[string]any {
 // HyperDX adds to its answer is never a drift; a different number of items, a flipped asRatio, or
 // another groupBy, is.
 func SelectDrift(live LiveTile, liveSourceID string, source map[string]any, sel Select) bool {
-	if liveSourceID != ID(source) || live.GroupBy != sel.groupBy() {
+	if liveSourceID != ID(source) || live.GroupBy != sel.groupBy() || live.Formula != sel.Formula {
 		return true
 	}
 	want := sel.items()
@@ -537,6 +543,9 @@ func tileFor(name string, source map[string]any, sel Select, tileID string) map[
 	if len(sel.GroupBy) > 0 {
 		config["groupBy"] = sel.groupBy()
 	}
+	if sel.Formula != "" {
+		config["formulas"] = []any{map[string]any{"expression": sel.Formula}}
+	}
 	return map[string]any{
 		"id": tileID, "x": 0, "y": 0, "w": 6, "h": 3,
 		"name":   name,
@@ -563,7 +572,11 @@ func (c *Client) TileSelect(ctx context.Context, dashboardID string) (LiveTile, 
 		src, _ := cfg["sourceId"].(string)
 		ratio, _ := cfg["asRatio"].(bool)
 		groupBy, _ := cfg["groupBy"].(string)
-		return LiveTile{Selects: maps(cfg["select"]), AsRatio: ratio, GroupBy: groupBy}, src, true, nil
+		var formula string
+		if fs := maps(cfg["formulas"]); len(fs) > 0 {
+			formula, _ = fs[0]["expression"].(string)
+		}
+		return LiveTile{Selects: maps(cfg["select"]), AsRatio: ratio, GroupBy: groupBy, Formula: formula}, src, true, nil
 	}
 	return LiveTile{}, "", false, nil
 }
@@ -685,6 +698,9 @@ type AlertFields struct {
 	// ConsecutiveWindows is HyperDX's numConsecutiveWindows, counted per group; 0 or 1 is one
 	// window, HyperDX's default, and is not sent.
 	ConsecutiveWindows int
+	// Note is a line appended to the message, before the runbook: what a reader of the
+	// notification needs to know about the value it shows.
+	Note string
 }
 
 // mutable are the alert fields a CR may change after creation.
@@ -696,6 +712,9 @@ func alertBody(name, dashboardID, tileID, webhookID string, f AlertFields) map[s
 	message := f.Message
 	if message == "" {
 		message = name + " threshold crossed — incident-agent will auto-triage."
+	}
+	if note := strings.TrimSpace(f.Note); note != "" {
+		message += "\n\n" + note
 	}
 	if runbook := strings.TrimSpace(f.Runbook); runbook != "" {
 		message += "\n\n" + runbook

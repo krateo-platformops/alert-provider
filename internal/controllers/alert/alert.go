@@ -367,6 +367,13 @@ func fields(home string, a *v1alpha1.Alert) hyperdx.AlertFields {
 	if spec.ThresholdMax != "" {
 		f.ThresholdMax = spec.ThresholdMax
 	}
+	// A metric 'below' rule is evaluated as the shortfall under its threshold, so that a window with
+	// no data cannot fire it (see Shortfall).
+	if a.IsMetric() && spec.Ratio == nil {
+		if _, kind, thr, ok := Shortfall(threshold(spec), spec.ThresholdType); ok {
+			f.ThresholdType, f.Threshold, f.Note = kind, thr, ShortfallNote
+		}
+	}
 	if f.Message == "" && a.Namespace != home {
 		f.Message = hyperdxName(home, a) + " threshold crossed."
 	}
