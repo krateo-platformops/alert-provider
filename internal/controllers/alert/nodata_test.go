@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/krateo-platformops/alert-provider/apis/alert/v1alpha1"
 	"github.com/krateo-platformops/alert-provider/internal/hyperdx/hyperdxtest"
@@ -219,4 +220,113 @@ func TestAnAboveAlertCarriesNoFormula(t *testing.T) {
 	}
 	eq(t, "thresholdType", live["thresholdType"], "above")
 	eq(t, "message", live["message"], "m")
+}
+
+// --- the HyperDX version decides whether the shortfall form is pushed ---
+
+func diskHarness(t *testing.T, version string) *harness {
+	t.Helper()
+	h := newHarness(t, diskAlert())
+	h.api.Version = version
+	h.addMetric(metricCR("clickhouse-disk-available", v1alpha1.MetricSpec{MetricName: "clickhouse.disk.available", Type: v1alpha1.MetricTypeGauge}))
+	return h
+}
+
+func (h *harness) emptyWindowSafe() (string, string) {
+	c := h.get("disk-headroom").Status.GetCondition(v1alpha1.TypeEmptyWindowSafe)
+	return string(c.Status), string(c.Reason)
+}
+
+// pushedAsWritten: the tile has no formula, and HyperDX holds the rule as the CR says it.
+func pushedAsWritten(t *testing.T, h *harness) {
+	t.Helper()
+	live := h.byName()["disk-headroom"]
+	if _, ok := h.api.TileOf(live)["formulas"]; ok {
+		t.Error("the tile carries a formula")
+	}
+	eq(t, "thresholdType", live["thresholdType"], "below")
+	eq(t, "threshold", live["threshold"], float64(3221225472))
+	eq(t, "message", live["message"], "m")
+}
+
+func TestAnOldHyperDXGetsTheRuleAsWritten(t *testing.T) {
+	for _, v := range []string{"2.35.0", "2.38.9", "1.9.0"} {
+		h := diskHarness(t, v)
+		h.pass(2)
+		pushedAsWritten(t, h)
+		status, reason := h.emptyWindowSafe()
+		eq(t, v+" status", status, "False")
+		eq(t, v+" reason", reason, "HyperDXTooOld")
+		if m := h.get("disk-headroom").Status.GetCondition(v1alpha1.TypeEmptyWindowSafe).Message; !strings.Contains(m, v) || !strings.Contains(m, "may fire") {
+			t.Errorf("the condition does not say the version and the limitation: %s", m)
+		}
+		h.api.ClearWrites()
+		h.pass(3)
+		eq(t, v+" converged", nonWebhookWrites(h.api), []hyperdxtest.Write{})
+	}
+}
+
+func TestAnUnreadableHyperDXVersionFailsSafeToTheRuleAsWritten(t *testing.T) {
+	for name, set := range map[string]func(*harness){
+		"no version in the answer": func(h *harness) { h.api.NoVersion = true },
+		"health refuses":           func(h *harness) { h.api.HealthFail = true },
+		"not a version":            func(h *harness) { h.api.Version = "latest" },
+	} {
+		h := diskHarness(t, "")
+		set(h)
+		h.pass(2)
+		pushedAsWritten(t, h)
+		status, reason := h.emptyWindowSafe()
+		eq(t, name+" status", status, "False")
+		eq(t, name+" reason", reason, "HyperDXVersionUnknown")
+	}
+}
+
+func TestANewHyperDXGetsTheShortfallAndTheConditionSaysSo(t *testing.T) {
+	for _, v := range []string{"2.39.0", "2.39.1", "2.46.0", "3.0.0"} {
+		h := diskHarness(t, v)
+		h.pass(2)
+		live := h.byName()["disk-headroom"]
+		eq(t, v+" thresholdType", live["thresholdType"], "above_exclusive")
+		status, reason := h.emptyWindowSafe()
+		eq(t, v+" status", status, "True")
+		eq(t, v+" reason", reason, "ShortfallEvaluated")
+	}
+}
+
+// An Alert with nothing to turn around carries no condition.
+func TestOnlyABelowMetricAlertCarriesTheCondition(t *testing.T) {
+	a := diskAlert()
+	a.Spec.ThresholdType, a.Spec.Threshold = "above", "6"
+	h := newHarness(t, a)
+	h.addMetric(metricCR("clickhouse-disk-available", v1alpha1.MetricSpec{MetricName: "clickhouse.disk.available", Type: v1alpha1.MetricTypeGauge}))
+	h.pass(2)
+	if c := h.get("disk-headroom").Status.GetCondition(v1alpha1.TypeEmptyWindowSafe); c.Reason != "" {
+		t.Errorf("an above alert carries %s", c.Reason)
+	}
+}
+
+// HyperDX upgraded under a running provider: once the version is read again, the old form is
+// rewritten in place as the shortfall. A failed re-read keeps the version already known.
+func TestAnUpgradedHyperDXIsRewrittenAndABlipKeepsTheVersion(t *testing.T) {
+	h := diskHarness(t, "2.35.0")
+	h.pass(2)
+	pushedAsWritten(t, h)
+	before := h.byName()["disk-headroom"]
+
+	h.api.Version = "2.46.0"
+	h.pass(1) // the version is cached: still read as 2.35.0
+	pushedAsWritten(t, h)
+	h.conn.verAt = time.Time{}
+	h.pass(2)
+	live := h.byName()["disk-headroom"]
+	eq(t, "thresholdType", live["thresholdType"], "above_exclusive")
+	eq(t, "same alert", live["id"], before["id"])
+
+	h.api.HealthFail = true
+	h.conn.verAt = time.Time{}
+	h.api.ClearWrites()
+	h.pass(2)
+	eq(t, "blip: no writes", nonWebhookWrites(h.api), []hyperdxtest.Write{})
+	eq(t, "blip: still the shortfall", h.byName()["disk-headroom"]["thresholdType"], "above_exclusive")
 }

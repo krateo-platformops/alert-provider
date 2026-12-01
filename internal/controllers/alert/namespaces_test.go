@@ -200,10 +200,10 @@ func TestARecreatedWebhookRebuildsTheAlertsOfEveryNamespace(t *testing.T) {
 func TestATenantAlertWithoutADescriptionPromisesNoTriage(t *testing.T) {
 	a := tenantCR(teamA, shared, "w")
 	a.Spec.Description = ""
-	eq(t, "tenant", fields(ns, a).Message, "team-a/llm-budget threshold crossed.")
+	eq(t, "tenant", fields(ns, a, true).Message, "team-a/llm-budget threshold crossed.")
 	home := alertCR(shared, "w", v1alpha1.AlertStatus{})
 	home.Spec.Description = ""
-	eq(t, "home", fields(ns, home).Message, "") // hyperdx's default, as before
+	eq(t, "home", fields(ns, home, true).Message, "") // hyperdx's default, as before
 }
 
 // --- firings ---

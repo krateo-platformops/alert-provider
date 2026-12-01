@@ -84,6 +84,80 @@ func New(url, accessKey string) *Client {
 		http: &http.Client{Timeout: 30 * time.Second, Transport: tracing.WrapTransport(nil)}}
 }
 
+// MinFormulaVersion is the first HyperDX whose alert checker evaluates a tile's formulas
+// (checkAlerts: 2.35.0 has no `formulas`, 2.39.1 has them). An older one drops the formula and
+// evaluates the raw select, so the shortfall form would read as the metric itself.
+const MinFormulaVersion = "2.39.0"
+
+// Version is the HyperDX version its /health answers, the unauthenticated endpoint the image's
+// CODE_VERSION build argument fills ("2.46.0"). It is an error when the answer has none.
+func (c *Client) Version(ctx context.Context) (string, error) {
+	r, err := http.NewRequestWithContext(ctx, http.MethodGet, c.url+"/health", nil)
+	if err != nil {
+		return "", err
+	}
+	resp, err := c.http.Do(r)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("GET /health: %d", resp.StatusCode)
+	}
+	var body struct {
+		Version string `json:"version"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(&body); err != nil {
+		return "", fmt.Errorf("GET /health: %w", err)
+	}
+	if strings.TrimSpace(body.Version) == "" {
+		return "", errors.New("GET /health: no version")
+	}
+	return strings.TrimSpace(body.Version), nil
+}
+
+// semver is the major, minor and patch at the start of v ("2.46.0", "v2.35.0-rc1", "2.39.1+abc").
+func semver(v string) ([3]int, bool) {
+	v = strings.TrimPrefix(strings.TrimSpace(v), "v")
+	var out [3]int
+	for i := range out {
+		n := 0
+		j := 0
+		for j < len(v) && v[j] >= '0' && v[j] <= '9' {
+			n = n*10 + int(v[j]-'0')
+			j++
+		}
+		if j == 0 {
+			return out, false
+		}
+		out[i] = n
+		v = v[j:]
+		if i < 2 {
+			if !strings.HasPrefix(v, ".") {
+				return out, false
+			}
+			v = v[1:]
+		}
+	}
+	return out, true
+}
+
+// SupportsFormulas says whether a HyperDX of this version evaluates tile formulas in its alerts.
+// known is false when the version cannot be read as major.minor.patch; the answer is then false.
+func SupportsFormulas(version string) (supports, known bool) {
+	got, ok := semver(version)
+	if !ok {
+		return false, false
+	}
+	min, _ := semver(MinFormulaVersion)
+	for i := range got {
+		if got[i] != min[i] {
+			return got[i] > min[i], true
+		}
+	}
+	return true, true
+}
+
 func unwrap(v any) any {
 	if m, ok := v.(map[string]any); ok {
 		if d, ok := m["data"]; ok {

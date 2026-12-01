@@ -50,11 +50,12 @@ jobs:
             # 3.2.0 / 2.35.0: what krateo-observability ships today (positive control).
             # 3.5.0 / 2.39.1: krateo-observability 0.1.49 (observability#184). Digest = GitHub's
             # published one, equal to the tgz vendored on #184's branch.
-            # 3.8.0 / 2.46.0: krateo-observability today; the leg that proves a below rule does not fire
-            # on an empty window (formulas in the alert checker).
+            # 3.8.0 / 2.46.0: krateo-observability today. 3.5.0 and 3.8.0 prove a metric below rule does not
+            # fire on an empty window (the shortfall form); 3.2.0 proves it is left as written, and does not
+            # misfire on a real value above the threshold, on a HyperDX that ignores formulas.
             jq -cn '[
               {clickstack: "3.2.0", sha256: "f92d4a22c950e672981c6caa8d106e63a71fc88441cdb054a7cfef13fa17be95", image: "docker.hyperdx.io/hyperdx/hyperdx:2.35.0", formulas: "0"},
-              {clickstack: "3.5.0", sha256: "a8a781cf8fb0c272351c39daf01ced7db85769eacd6f92fc18897b85f451513a", image: "docker.hyperdx.io/hyperdx/hyperdx:2.39.1", formulas: "0"},
+              {clickstack: "3.5.0", sha256: "a8a781cf8fb0c272351c39daf01ced7db85769eacd6f92fc18897b85f451513a", image: "docker.hyperdx.io/hyperdx/hyperdx:2.39.1", formulas: "1"},
               {clickstack: "3.8.0", sha256: "a1992a26fe34adc372e8dc9f6d7708ba576b181a3ffec740bff7b88a9edfc6e9", image: "docker.hyperdx.io/hyperdx/hyperdx:2.46.0", formulas: "1"}
             ]' > legs.json
           fi
@@ -90,7 +91,8 @@ jobs:
           CLICKSTACK_VERSION: ${{ matrix.leg.clickstack }}
           CLICKSTACK_SHA256: ${{ matrix.leg.sha256 }}
           HYPERDX_IMAGE: ${{ matrix.leg.image }}
-          # 1 where the HyperDX alert checker evaluates tile formulas (2.46.0 is proven).
+          # 1 where HyperDX is 2.39 or later, so alert-provider pushes a metric `below` rule as its shortfall;
+          # 0 where it is older and the rule is pushed as written (the proof checks both).
           FORMULAS: ${{ matrix.leg.formulas }}
           # The digest kind v0.33.0 publishes for this node, so the leg can't drift.
           KIND_NODE_IMAGE: kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed

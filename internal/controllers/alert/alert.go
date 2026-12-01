@@ -188,6 +188,44 @@ type connector struct {
 	webhook  *webhook
 	firings  *firings
 	log      logging.Logger
+
+	// ver is the HyperDX version last read from /health, and verAt when: read again after
+	// versionTTL, and kept when a later read fails (HyperDX is not downgraded by a blip).
+	verMu sync.Mutex
+	ver   string
+	verAt time.Time
+}
+
+// versionTTL is how long a HyperDX version read is trusted.
+const versionTTL = 10 * time.Minute
+
+// emptyWindow is how this HyperDX is asked to evaluate a metric `below` rule.
+type emptyWindow struct {
+	// shortfall: push the rule as its shortfall (HyperDX 2.39 or later). Otherwise as written, and
+	// an empty window may fire it.
+	shortfall bool
+	// version is the HyperDX version read, empty when it could not be.
+	version string
+}
+
+// emptyWindow reads the HyperDX version, at most once per versionTTL for all Alerts. A version
+// that cannot be read, or read as nothing a release has, is not 2.39: the rule is pushed as
+// written, and the status says so, never the shortfall form to a HyperDX that would drop its formula.
+func (c *connector) emptyWindow(ctx context.Context, hdx *hyperdx.Client) emptyWindow {
+	c.verMu.Lock()
+	defer c.verMu.Unlock()
+	if c.ver == "" || time.Since(c.verAt) > versionTTL {
+		if v, err := hdx.Version(ctx); err == nil {
+			c.ver, c.verAt = v, time.Now()
+		} else if c.ver == "" {
+			c.log.Info(fmt.Sprintf("[reconciler] HyperDX version unreadable (%v): metric below rules are pushed as written", err))
+		}
+	}
+	ok, known := hyperdx.SupportsFormulas(c.ver)
+	if !known {
+		return emptyWindow{}
+	}
+	return emptyWindow{shortfall: ok, version: c.ver}
 }
 
 // RateLimitKey makes provider-runtime gate every pass's calls on HyperDX's rate limit
@@ -220,6 +258,7 @@ func (c *connector) Connect(ctx context.Context, mg resource.Managed) (reconcile
 		return nil, err
 	}
 	e.sources, e.webhookID = sources, webhookID
+	e.empty = c.emptyWindow(ctx, hdx)
 	return e, nil
 }
 
@@ -278,6 +317,8 @@ type external struct {
 	// its `where` rows (or a value read from them) over rows, or its metric over the metrics source.
 	sel        hyperdx.Select
 	tileSource map[string]any
+	// empty is how the HyperDX is asked to evaluate a metric `below` rule.
+	empty emptyWindow
 }
 
 // sourceKinds are the HyperDX source kinds spec.source names.
@@ -300,6 +341,44 @@ func (e *external) rowSource(a *v1alpha1.Alert) (map[string]any, error) {
 func describe(home string, a *v1alpha1.Alert) {
 	a.Status.Type = a.AlertType()
 	a.SetConditions(a.OpensIncidents(home))
+}
+
+// fields are the HyperDX alert fields of a, with a metric `below` rule turned around when this
+// HyperDX evaluates the formula that needs.
+func (e *external) fields(a *v1alpha1.Alert) hyperdx.AlertFields {
+	return fields(e.home, a, e.empty.shortfall)
+}
+
+// describe is describe plus the EmptyWindowSafe condition of a metric `below` rule: True when it
+// is pushed as its shortfall, False saying why not when the HyperDX is older than 2.39 or its
+// version could not be read (an empty window may then fire it). Any other Alert carries none.
+func (e *external) describe(a *v1alpha1.Alert) {
+	describe(e.home, a)
+	kept := a.Status.Conditions[:0:0]
+	for _, c := range a.Status.Conditions {
+		if c.Type != v1alpha1.TypeEmptyWindowSafe {
+			kept = append(kept, c)
+		}
+	}
+	a.Status.Conditions = kept
+	if !a.IsMetric() || a.Spec.Ratio != nil {
+		return
+	}
+	if _, _, _, ok := Shortfall(threshold(a.Spec), a.Spec.ThresholdType); !ok {
+		return
+	}
+	c := prv1.Condition{Type: v1alpha1.TypeEmptyWindowSafe, Status: metav1.ConditionTrue, LastTransitionTime: metav1.Now(),
+		Reason: v1alpha1.ReasonShortfall, Message: "Evaluated as the shortfall under the threshold: a window with no data does not fire it."}
+	switch {
+	case e.empty.shortfall:
+	case e.empty.version == "":
+		c.Status, c.Reason = metav1.ConditionFalse, v1alpha1.ReasonHyperDXVersionUnread
+		c.Message = "The HyperDX version could not be read, so the rule is pushed as written: a window with no data may fire it."
+	default:
+		c.Status, c.Reason = metav1.ConditionFalse, v1alpha1.ReasonHyperDXTooOld
+		c.Message = "HyperDX " + e.empty.version + " does not evaluate tile formulas (2.39 or later does), so the rule is pushed as written: a window with no data may fire it."
+	}
+	a.SetConditions(c)
 }
 
 // refuse is the observation of an Alert refused with why: nothing is pushed, and Update writes the
@@ -349,6 +428,9 @@ func (e *external) tile(ctx context.Context, a *v1alpha1.Alert) (string, error) 
 	if why != "" {
 		return why, nil
 	}
+	if !e.empty.shortfall {
+		sel.Formula = ""
+	}
 	src, err := e.hdx.MetricSource(ctx)
 	if err != nil {
 		return "", err
@@ -359,7 +441,7 @@ func (e *external) tile(ctx context.Context, a *v1alpha1.Alert) (string, error) 
 
 // fields are the HyperDX alert fields of the Alert. An Alert outside the home namespace without a
 // description gets a message that does not promise the incident-agent triage it never gets.
-func fields(home string, a *v1alpha1.Alert) hyperdx.AlertFields {
+func fields(home string, a *v1alpha1.Alert, shortfall bool) hyperdx.AlertFields {
 	spec := a.Spec
 	f := hyperdx.AlertFields{Interval: spec.Interval, Threshold: threshold(spec),
 		ThresholdType: spec.ThresholdType, Message: spec.Description, Runbook: spec.Runbook,
@@ -369,7 +451,7 @@ func fields(home string, a *v1alpha1.Alert) hyperdx.AlertFields {
 	}
 	// A metric 'below' rule is evaluated as the shortfall under its threshold, so that a window with
 	// no data cannot fire it (see Shortfall).
-	if a.IsMetric() && spec.Ratio == nil {
+	if shortfall && a.IsMetric() && spec.Ratio == nil {
 		if _, kind, thr, ok := Shortfall(threshold(spec), spec.ThresholdType); ok {
 			f.ThresholdType, f.Threshold, f.Note = kind, thr, ShortfallNote
 		}
@@ -451,7 +533,7 @@ func (e *external) observe(ctx context.Context, mg resource.Managed) (reconciler
 		a.SetConditions(prv1.Deleting())
 		return reconciler.ExternalObservation{ResourceExists: a.Status.HyperdxAlertID != "" || a.Status.HyperdxDashboardID != ""}, nil
 	}
-	describe(e.home, a)
+	e.describe(a)
 	if e.throttled != nil {
 		obs, _ := e.throttle(ctx, a, e.throttled)
 		return obs, nil
@@ -593,7 +675,7 @@ func (e *external) observe(ctx context.Context, mg resource.Managed) (reconciler
 			}
 		}
 	}
-	e.plan.drift = hyperdx.AlertDrift(alert, hyperdxName(e.home, a), fields(e.home, a))
+	e.plan.drift = hyperdx.AlertDrift(alert, hyperdxName(e.home, a), e.fields(a))
 
 	e.firings.start(ctx, a, e.rows, st)
 	if e.plan.deleteShared != "" || e.plan.where || len(e.plan.drift) > 0 {
@@ -679,7 +761,7 @@ func (e *external) update(ctx context.Context, mg resource.Managed) error {
 	if !ok {
 		return errNotAlert
 	}
-	describe(e.home, a)
+	e.describe(a)
 	// Reached only without a governor to defer the pass (see throttle): the refusal is then this
 	// pass's error, and nothing is pushed on a plan Observe never finished.
 	if err := e.plan.throttled; err != nil {
@@ -711,7 +793,7 @@ func (e *external) create(ctx context.Context, a *v1alpha1.Alert) error {
 	if err != nil {
 		return failed(a, err)
 	}
-	res, err := e.hdx.EnsureAlert(ctx, hyperdxName(e.home, a), dash, tile, e.webhookID, fields(e.home, a))
+	res, err := e.hdx.EnsureAlert(ctx, hyperdxName(e.home, a), dash, tile, e.webhookID, e.fields(a))
 	if err != nil {
 		return failed(a, err)
 	}
@@ -747,7 +829,7 @@ func (e *external) push(ctx context.Context, a *v1alpha1.Alert) error {
 		changed = append(changed, "where")
 	}
 	if len(e.plan.drift) > 0 {
-		if _, err := e.hdx.UpdateAlert(ctx, e.plan.alertID, hyperdxName(e.home, a), e.plan.dashboardID, tile, e.webhookID, fields(e.home, a)); err != nil {
+		if _, err := e.hdx.UpdateAlert(ctx, e.plan.alertID, hyperdxName(e.home, a), e.plan.dashboardID, tile, e.webhookID, e.fields(a)); err != nil {
 			return e.specDrift(ctx, a, err)
 		}
 		changed = append(changed, e.plan.drift...)

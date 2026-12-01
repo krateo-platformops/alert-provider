@@ -354,3 +354,34 @@ func TestThePreviousDefaultBodyConvergesInPlace(t *testing.T) {
 	eq(t, "body", api.Get("webhooks", "w1")["body"], hyperdx.DefaultWebhookBody)
 	eq(t, "writes", api.Writes(), []hyperdxtest.Write{hyperdxtest.W("PUT", "webhooks", "w1")})
 }
+
+func TestSupportsFormulasFromHyperDX239(t *testing.T) {
+	for v, want := range map[string][2]bool{
+		"2.35.0": {false, true}, "2.38.9": {false, true}, "1.9.0": {false, true},
+		"2.39.0": {true, true}, "2.39.1": {true, true}, "2.46.0": {true, true}, "v2.46.0-rc1": {true, true},
+		"2.40.0+abc": {true, true}, "3.0.0": {true, true}, "10.0.0": {true, true},
+		"": {false, false}, "latest": {false, false}, "2.x": {false, false}, "2.39": {false, false},
+	} {
+		got, known := hyperdx.SupportsFormulas(v)
+		if got != want[0] || known != want[1] {
+			t.Errorf("%q: supports %v known %v, want %v %v", v, got, known, want[0], want[1])
+		}
+	}
+}
+
+func TestVersionIsReadFromHealth(t *testing.T) {
+	api := hyperdxtest.New()
+	defer api.Close()
+	c := hyperdx.New(api.URL, "k")
+	if v, err := c.Version(context.Background()); err != nil || v != "2.46.0" {
+		t.Errorf("version %q, %v", v, err)
+	}
+	api.NoVersion = true
+	if _, err := c.Version(context.Background()); err == nil {
+		t.Error("an answer with no version is no version")
+	}
+	api.NoVersion, api.HealthFail = false, true
+	if _, err := c.Version(context.Background()); err == nil {
+		t.Error("a refused /health is an error")
+	}
+}
