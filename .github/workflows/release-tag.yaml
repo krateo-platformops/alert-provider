@@ -19,6 +19,10 @@ name: release-tag
 on:
   push:
     tags: ["[0-9]+.[0-9]+.[0-9]+"]
+  # A manual run only VALIDATES: it builds both platforms and pushes nothing (see `push` below). A real
+  # image publish comes from a tag and from nothing else. The reusable still logs in to GHCR and writes
+  # the GitHub Actions build cache on such a run; it makes no registry write.
+  workflow_dispatch:
 
 jobs:
   build:
@@ -28,3 +32,6 @@ jobs:
       packages: write
     with:
       modules: '[{"mod":"alert-provider","context":"."}]'
+      # A tag push publishes; a dispatch never does. `version` is deliberately not passed, so the tags
+      # stay derived from the ref.
+      push: ${{ github.event_name != 'workflow_dispatch' }}
