@@ -311,8 +311,8 @@ else
   want() { [ "$(state disk-low)" = ALERT ] && [ "$(state disk-zero)" = ALERT ] && [ "$(state cnr-real)" = ALERT ] \
     && [ "$(state disk-empty)" = ALERT ] && [ "$(state cnr-empty)" = ALERT ]; }
 fi
-T0=$(date +%s)
-while [ $(( $(date +%s) - T0 )) -lt 900 ]; do
+WAIT_FROM=$(date +%s)
+while [ $(( $(date +%s) - WAIT_FROM )) -lt 900 ]; do
   watch; hdxlog
   ok=1; for n in $NAMES; do [ "$(evals "$(aid $n)")" -ge 4 ] || ok=0; done
   want && [ $ok = 1 ] && break
