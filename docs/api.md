@@ -63,11 +63,45 @@ without a statement, a `rootCause` without one). The classes are per node, not g
 nodes drop a wrong-typed value, but `rootCause.statement` drops `rootCause`; `sources[].type`,
 `rootCause.owner`, `retrieval[].source` and `retrieval[].outcome` fall back to their default
 whether the value is of the wrong type or outside the enum; `rootCause.confidence` clamps a
-finite number outside [0,1] (`x-on-invalid`: `coerce`) and drops a non-numeric string, a boolean,
-null, a list, an object, NaN and an infinity (`x-on-wrong-type`: `drop`). A number is not a wrong
-type for a string field: it is written as its string. An empty string is dropped. A bad
+finite number, or a string that parses as a finite number, outside [0,1] (`coerce`) and drops a
+string that is not a finite number ("high", "nan", "inf", "1e999": the string branch's own
+`x-on-invalid`: `drop`), a boolean, null, a list, an object, and a number too large for a double
+(`x-on-wrong-type`: `drop`). A number is not a wrong type for a string field: the parser writes it
+as its string, and the field's `anyOf` has a number branch that marks it `coerce` (a boolean is a
+wrong type). An empty string is dropped. A bad
 `howToFix` script drops `howToFix` itself, the object that requires it. The keywords are
-annotations, ignored by validators. `schema_test.go` walks every subschema (properties, items,
+annotations, ignored by validators.
+
+### Classifying a violation
+
+This is THE algorithm a consumer runs to turn a schema violation into a class; the schema's
+top-level description carries the same text.
+
+1. Validate the chosen block against the schema. For each violation, find the node it occurs at:
+   the failing subschema with every subschema on the way to it (the property or list item, the
+   `$defs` entry a `$ref` names, an `anyOf`, `oneOf` or `allOf` branch, a `then` or `else`).
+2. If the violation is a `type` failure, or the value is an empty string (blank counts: the parser strips first), or the node is an
+   `anyOf`/`oneOf` in which no branch accepts the JSON type, the class is the node's
+   `x-on-wrong-type`.
+3. Otherwise the class is the node's `x-on-invalid`.
+4. The marker a node gives is the deepest one on the way to the failing subschema: within an
+   `anyOf`, `oneOf` or `allOf`, a branch's own marker takes precedence over its parent's.
+5. A value that breaks several constraints gets the most severe class: `drop-parent`, then `drop`,
+   `fallback`, `coerce`.
+
+A class acts on the value (`drop`, `coerce`, `fallback`) or on the object it sits in
+(`drop-parent`; for a `then` or `else`, the `applyAction` itself). A `maxItems` violation cuts the
+list to its cap. Every enum node has a `type`, so a null, boolean, list or object is a type
+failure (`x-on-wrong-type`) and a string outside the enum is `x-on-invalid`; `rootCause.category`
+also takes a number, which is outside the enum (`fallback`), and `rootCause.owner` also a null,
+which is "not assessed" and validates. Two divergences cannot be expressed and stay: a value that
+differs from an enum member only by case is kept lowercased by the parser, and a numeric string
+whose digits alone overflow a double (over 300 digits) is dropped though its pattern passes.
+
+`schema_test.go` implements this algorithm and, for every boundary case and every violation in the
+golden inputs' chosen blocks, asserts that the derived class is what the sanitizer did to the
+value: dropped, replaced by the fallback, converted, or its containing object removed. A violation
+under another that removes its ancestor is checked through that one. `schema_test.go` also walks every subschema (properties, items,
 `prefixItems`, `additionalProperties`, `if`/`then`/`else`, `allOf`/`anyOf`/`oneOf`/`not`,
 `$defs` and `$ref`), fails when a constrained node lacks `x-on-invalid` or a node the parser
 reads lacks `x-on-wrong-type`, and for every node runs one wrong-type case and one out-of-limit
