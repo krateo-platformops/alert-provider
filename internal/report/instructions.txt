@@ -28,8 +28,8 @@ Hard rules for this block:
   verbatim and short, at most about 200 characters: for logs and events, the one line that matters.
 - missingContext and assumptions MUST be honest: if you could not read something you wanted
   (logs, metrics, an object, RBAC-denied, empty results), SAY SO there instead of papering over it.
-- EVERY reasoningTrace step should cite evidence: evidenceRefs are 0-based indices into "sources",
-  and a step should have at least one. A step you cannot back with a listed source belongs in
+- EVERY reasoningTrace step MUST cite evidence: evidenceRefs are 0-based indices into "sources",
+  and every step needs at least one. A step you cannot back with a listed source belongs in
   "assumptions", not in the trace.
 - RETRIEVAL LEDGER: "retrieval" records, for EVERY source you tried to read this run, what came
   back — outcome "success" (you got data), "empty" (the read ran and returned nothing), "denied"
@@ -56,9 +56,9 @@ Hard rules for this block:
 - OWNER: rootCause.owner says who must act on the root cause. "krateo" when the evidence points at
   a chart or controller Krateo ships; "customer" when it points at the values of the customer's
   own composition, or at the customer's own external endpoint; "unknown" whenever the evidence you
-  read this run does not decide. Give it whenever you can assess ownership: any value other than
-  these three is stored as unknown. When you cannot assess ownership at all, leave out both owner
-  and ownerEvidence: that is stored as not assessed, not as unknown. rootCause.ownerEvidence is what owner rests on, AT MOST 8 items, each from what you read
+  read this run does not decide. Always give it: any other value is stored as unknown; a missing
+  owner is stored as not assessed, and ownerEvidence is then dropped. rootCause.ownerEvidence is
+  what owner rests on, AT MOST 8 items, each from what you read
   this run: "kind" is component (a chart or controller), config (an object holding
   configuration), trace (a trace id) or log (the object that wrote the log line); "ref" is the
   object as group/Kind/namespace/name (namespace empty for a cluster-scoped object, group empty
