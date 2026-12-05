@@ -37,6 +37,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
+	plconditions "github.com/krateo-platformops/plumbing/conditions"
 	prevent "github.com/krateo-platformops/plumbing/kubeutil/event"
 	"github.com/krateo-platformops/plumbing/kubeutil/eventrecorder"
 	prv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
@@ -385,8 +386,10 @@ func (e *external) describe(a *v1alpha1.Alert) {
 // refusal to the status, once.
 func (e *external) refuse(a *v1alpha1.Alert, why string) reconciler.ExternalObservation {
 	// Ready on every successful Observe (provider-runtime v1.8.0): a refused Alert is not
-	// evaluating anything, and says why, until its spec is fixed.
-	a.SetConditions(prv1.Unavailable().WithMessage(why))
+	// evaluating anything, and says why, until its spec is fixed. The shared BlockedUntilSpecChange, not
+	// Unavailable: Unavailable means converging, and nothing here converges until the spec changes.
+	a.SetConditions(prv1.Condition{Type: prv1.TypeReady, Status: metav1.ConditionFalse, LastTransitionTime: metav1.Now(),
+		Reason: plconditions.ReasonBlockedUntilSpecChange, Message: why})
 	if a.Status.Phase == v1alpha1.PhaseInvalid && a.Status.Error == why {
 		return reconciler.ExternalObservation{ResourceExists: true, ResourceUpToDate: true}
 	}

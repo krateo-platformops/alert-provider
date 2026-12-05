@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "writer": "alert-provider",
+  "reasons": [
+    {
+      "reason": "BlockedUntilSpecChange",
+      "type": "Ready",
+      "status": "False",
+      "writer": "alert-provider",
+      "clearsBy": "spec"
+    }
+  ]
+}
