@@ -156,6 +156,11 @@ metadata:
   labels: { app: krateo-alert-provider }
 spec:
   replicas: 1
+  # One writer and no leader election: a rolling update would briefly run the old and the new pod
+  # together, and two writers can open a duplicate incident for one firing. Recreate stops the old
+  # pod before the new one starts.
+  strategy:
+    type: Recreate
   selector:
     matchLabels: { app: krateo-alert-provider }
   template:
