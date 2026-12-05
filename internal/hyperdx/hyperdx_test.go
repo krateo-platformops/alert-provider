@@ -385,3 +385,25 @@ func TestVersionIsReadFromHealth(t *testing.T) {
 		t.Error("a refused /health is an error")
 	}
 }
+
+func TestTileReadsAreOneGetByIdPerClientAndNeverAList(t *testing.T) {
+	c, api := client(t)
+	dash, tile, _ := c.EnsureDashboardTile(ctx, "krateo-alert-x", map[string]any{"id": "src-1"}, "a = 1", nil)
+	api.ClearLists()
+	for i := 0; i < 3; i++ {
+		_, _, _ = c.TileWhere(ctx, dash)
+		_, _, _, _ = c.TileSelect(ctx, dash)
+	}
+	eq(t, "lists", api.Lists("dashboards"), 0)
+	eq(t, "gets", api.Gets("dashboards"), 1)
+	// A write drops what was read: the next read sees the new where.
+	if err := c.UpdateDashboardTile(ctx, dash, "krateo-alert-x", map[string]any{"id": "src-1"}, "b = 2", tile); err != nil {
+		t.Fatal(err)
+	}
+	w, _, _ := c.TileWhere(ctx, dash)
+	eq(t, "where after the write", w, "b = 2")
+	eq(t, "gets after the write", api.Gets("dashboards"), 2)
+	// A gone dashboard is not an error, and is read once.
+	_, found, err := c.TileWhere(ctx, "nope")
+	eq(t, "gone", []any{found, err}, []any{false, nil})
+}
