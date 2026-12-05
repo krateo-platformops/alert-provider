@@ -32,6 +32,17 @@ parser of the agent's answer. The answer ends with one `json` block. The parser 
 `report.StatusKeys` it finds there, sanitized, and falls back to a prose-only report when there is no
 usable block.
 
+[`rca-answer.schema.json`](rca-answer.schema.json) (JSON Schema 2020-12) is the contract for that
+block: a router that checks an RCA answer validates it against the schema. It mirrors the
+sanitizers (field names, enums, length limits, list caps), and each description says what the
+parser does with an invalid value. Validating means the answer is **degraded**, never rejected:
+the parser drops, coerces or falls back to an enum value and keeps the rest. The block must sit in
+a `json` or a bare fence (bare JSON is not parsed), the last qualifying block wins, and no key is
+mandatory. `internal/report/schema_test.go` holds the schema and the sanitizers in lockstep: what
+the parser keeps validates, every enum and limit behaves the same on both sides, and the schema's
+property set for each object equals the fields the sanitizer reads, so a field added to one side
+alone fails the test. A change to the sanitizers is a change to the schema, in the same PR.
+
 `howToFix` is the fix as four bash scripts:
 
 | Script | Run by | Exit codes |
