@@ -1,0 +1,369 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/krateo-platformops/alert-provider/main/docs/rca-answer.schema.json",
+  "title": "Incident RCA structured answer",
+  "description": "The structured block the RCA agent (incident-agent) ends its answer with, as alert-provider's parser (internal/report/report.go, Parse) reads it. Extraction: the block must sit inside a ```json fence or a bare ``` fence (a fence with any other language is skipped); bare JSON in the prose is not parsed. FENCE LINES: a fence line must start at column 0 (an indented fence is prose) and have nothing after its optional language tag but spaces and tabs. A line such as ```json title=x is NOT a fence line: it neither opens nor closes a block, so every later fence pairs differently (fences are paired in order, opener then closer; an unpaired last fence is ignored) and a block after it can be lost. The block must decode to a JSON object that names at least one of analyzedResources, sources, missingContext, assumptions, reasoningTrace, rootCause or howToFix. When several blocks qualify, the LAST one wins, where qualifying means USABLE: a later block that is not JSON, is not an object, names none of those keys or sanitizes to nothing (every field unusable) does not shadow an earlier usable one; the last usable candidate wins, not the last block. No key is mandatory: every property is optional, and an answer with no usable block degrades to a prose-only report. VALIDATION MEANS DEGRADED, NOT REJECTED: the parser never fails. A value that does not validate against this schema is dropped, coerced or replaced by an enum fallback, as each property's description says; the rest of the answer is kept. Unknown keys, at every level, are dropped (the schema leaves additionalProperties open for that reason). A string field accepts a number too, which the parser writes as a string; the schema describes the string form. Strings are stripped of surrounding whitespace and an empty one is dropped. USABLE CONTENT is decided per field. A list reads at most its first 64 items (evidenceRefs 32) BEFORE unusable items are discarded, so a usable item at a later position is never seen, even when every earlier one was discarded (ownerEvidence is the exception: it reads every item and keeps the first 8 usable). A string is usable when non-empty after stripping; a number counts, as its string, but a boolean, null, list or object does not (rootCause.statement too). A field with no usable content is left out; rootCause needs a usable statement, and howToFix needs all three scripts (precondition, apply, verify) or it is dropped whole. The parser then bounds rootCause.confidence by the evidence the writer saw the agent retrieve (internal/report/policy.go), which this schema does not express.",
+  "type": "object",
+  "properties": {
+    "analyzedResources": {
+      "description": "The Kubernetes objects the agent read this run. Items past the first 64 are never read (the cut comes before unusable items are discarded); a non-list value is dropped; an item that is not an object, or has none of its four fields as a non-empty string, is dropped; unknown item keys are dropped; wrong-typed item fields are dropped alone.",
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+        "type": "object",
+        "properties": {
+          "gvr": {
+            "$ref": "#/$defs/text",
+            "description": "Group/version/resource, such as apps/v1/deployments. A string over 4096 characters is cut."
+          },
+          "name": {
+            "$ref": "#/$defs/text",
+            "description": "The object's name."
+          },
+          "namespace": {
+            "$ref": "#/$defs/text",
+            "description": "The object's namespace; leave it out for a cluster-scoped object (an empty string is dropped)."
+          },
+          "whatWasRead": {
+            "$ref": "#/$defs/text",
+            "description": "What the agent read from the object."
+          }
+        }
+      }
+    },
+    "sources": {
+      "description": "The evidence shown to people, numbered from 0 in this order, as reasoningTrace[].evidenceRefs cite it. Items past the first 64 are never read (the cut comes before unusable items are discarded); an item with neither a non-empty ref nor a non-empty excerpt is dropped whole.",
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "description": "The kind of evidence. A missing or other value (the match is case-sensitive) is NOT dropped: it is written as \"object\", so the evidence is kept.",
+            "enum": [
+              "logs",
+              "events",
+              "metrics",
+              "object"
+            ]
+          },
+          "ref": {
+            "$ref": "#/$defs/text",
+            "description": "For type object, <gvr>/<namespace>/<name>; otherwise what was searched, in plain words. A string over 4096 characters is cut."
+          },
+          "excerpt": {
+            "$ref": "#/$defs/text",
+            "description": "The verbatim line that matters. A string over 4096 characters is cut (the prompt asks for about 200)."
+          }
+        }
+      }
+    },
+    "retrieval": {
+      "description": "The agent's own ledger of what each read it tried returned. It is not stored as given: it feeds the evidence policy, which merges it with the writer's tool-result ledger, lets the worst outcome per evidence class govern and may cap rootCause.confidence. Items past the first 64 are never read (the cut comes before unusable items are discarded); an item that is not an object is dropped.",
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+        "type": "object",
+        "properties": {
+          "source": {
+            "description": "The evidence class of the read. A missing or other value is NOT dropped: the class is derived from the words of source, scope and detail (k8s, logs, metrics, repo, else other). The match is case-insensitive.",
+            "enum": [
+              "k8s",
+              "logs",
+              "metrics",
+              "repo",
+              "other"
+            ]
+          },
+          "scope": {
+            "$ref": "#/$defs/text",
+            "description": "What was read, such as \"pods in krateo-system\". A string over 4096 characters is cut."
+          },
+          "outcome": {
+            "description": "What came back. A missing or other value is NOT taken as success: the outcome is re-derived from the words of the value and of detail (denied, errored, empty, else success). The match is case-insensitive.",
+            "enum": [
+              "success",
+              "denied",
+              "empty",
+              "errored"
+            ]
+          },
+          "detail": {
+            "description": "What came back, for anything but a success, such as \"Forbidden: cannot list pods\". A string over 4096 characters is cut; an empty one is dropped from the agent's entry (the writer's own ledger lines may carry an empty detail, which this schema allows).",
+            "type": "string",
+            "maxLength": 4096
+          }
+        }
+      }
+    },
+    "missingContext": {
+      "description": "What the agent could NOT see. Items past the first 64 are never read (the cut comes before unusable items are discarded), as is any item that is not a non-empty string or number. The parser may append its own lines (evidence gaps, a missing howToFix or rollback or applyAction).",
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+        "$ref": "#/$defs/text"
+      }
+    },
+    "assumptions": {
+      "description": "What the agent assumed because of the gaps. Items past the first 64 are never read (the cut comes before unusable items are discarded), as is any item that is not a non-empty string or number.",
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+        "$ref": "#/$defs/text"
+      }
+    },
+    "reasoningTrace": {
+      "description": "The ordered reasoning. Items past the first 64 are never read (the cut comes before unusable items are discarded); an item that is not an object, or has no non-empty statement, is dropped whole. The kept steps are renumbered 1..N in the order given.",
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+        "type": "object",
+        "properties": {
+          "step": {
+            "description": "IGNORED by the parser: steps are renumbered 1..N in the order given, whatever this says.",
+            "type": "integer",
+            "minimum": 1
+          },
+          "statement": {
+            "$ref": "#/$defs/text",
+            "description": "One reasoning step. A string over 4096 characters is cut."
+          },
+          "evidenceRefs": {
+            "description": "0-based indices into sources. Only the first 32 entries are read, before unusable ones are discarded; an entry that is not a number, is not a whole number (1.0 counts as 1) or is not below the number of sources kept is dropped alone, and the step is kept without that citation. An empty list is kept (the prompt asks for at least one; the parser does not require it).",
+            "type": "array",
+            "maxItems": 32,
+            "items": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        }
+      }
+    },
+    "rootCause": {
+      "description": "The root cause. The whole object is dropped unless statement is a non-empty string or number; unknown keys are dropped.",
+      "type": "object",
+      "properties": {
+        "statement": {
+          "$ref": "#/$defs/text",
+          "description": "What broke and why. A number counts (written as its string); a boolean, null, list or object does not, and without a usable statement the whole rootCause is dropped. A string over 4096 characters is cut (the prompt asks for about 30 words)."
+        },
+        "confidence": {
+          "description": "A number, or a decimal string, in [0,1]. A number or string that parses as a number outside [0,1] is clamped to 0 or 1, not dropped; anything else is dropped. The parser writes it as a decimal string (\"0.85\", \"1\"), and then lowers it to the ceiling the retrieval evidence allows (never raises it). Known quirk: a string that parses as NaN (\"nan\") is not clamped and is written as \"nan\", outside [0,1]; the schema rejects it.",
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*(?:0(?:\\.[0-9]*)?|1(?:\\.0*)?|\\.[0-9]+)\\s*$"
+            }
+          ]
+        },
+        "category": {
+          "description": "The kind of cause. Compared after lowercasing; a value outside the enum is NOT dropped: it is written as \"other\". A missing category stays missing.",
+          "enum": [
+            "config",
+            "capacity",
+            "image",
+            "network",
+            "dependency",
+            "permission",
+            "other"
+          ]
+        },
+        "owner": {
+          "description": "Who must act. Compared after lowercasing; a given value outside the enum (or one that is not a string) is written as \"unknown\". A missing or null owner means \"not assessed\": neither owner nor ownerEvidence is written.",
+          "enum": [
+            "customer",
+            "krateo",
+            "unknown"
+          ]
+        },
+        "ownerEvidence": {
+          "description": "What owner rests on. Read only when an owner is given. Kept: the first 8 items that pass; a value that is not a list is dropped whole; an item that is not an object, has a kind outside the enum, or has no ref or a ref over 512 characters is dropped (and does not count toward the 8); a note over 300 characters is cut.",
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "description": "Compared after lowercasing; a value outside the enum drops the item.",
+                "enum": [
+                  "component",
+                  "config",
+                  "trace",
+                  "log"
+                ]
+              },
+              "ref": {
+                "description": "The object as group/Kind/namespace/name (kind trace: the trace id), 1 to 512 characters after stripping; an empty or longer ref drops the item.",
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              },
+              "note": {
+                "description": "Why it points to the owner. An empty note is left out; one over 300 characters is cut.",
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 300
+              }
+            }
+          }
+        }
+      }
+    },
+    "howToFix": {
+      "description": "The fix as bash scripts. precondition, apply and verify are all required or the whole howToFix is dropped (the rest of the report is kept, and a line is added to missingContext); rollback and applyAction are each kept when usable and otherwise left out alone, with a missingContext line. Other keys are dropped. The writer also checks each script (it parses as bash, its jq programs parse, a precondition or verify reads the Alert CR only guarded, no .core kind suffix); a refused script drops howToFix the same way, which this schema does not express.",
+      "type": "object",
+      "properties": {
+        "precondition": {
+          "$ref": "#/$defs/script",
+          "description": "Holds (exit 1) while the incident does. Run by the controller in a read-only sandbox."
+        },
+        "apply": {
+          "$ref": "#/$defs/script",
+          "description": "The corrective write, run by a human."
+        },
+        "verify": {
+          "$ref": "#/$defs/script",
+          "description": "Exit 0 once the fix worked. Run by the controller in the sandbox."
+        },
+        "rollback": {
+          "$ref": "#/$defs/script",
+          "description": "Undoes apply. Optional: an unusable one is left out alone."
+        },
+        "applyAction": {
+          "description": "Apply as ONE Kubernetes API write, for the portal's Apply button. Optional: a missing value, null or {} means none; one that is not usable is left out alone (with a missingContext line) and the three scripts are kept. It is kept only alongside the three scripts.",
+          "type": "object",
+          "properties": {
+            "verb": {
+              "description": "Exact match, lowercase. patch: payload is a JSON merge patch; create: payload is the whole new object; delete: no payload.",
+              "enum": [
+                "patch",
+                "create",
+                "delete"
+              ]
+            },
+            "apiVersion": {
+              "description": "v1 or <group>/<version>; a Krateo composition's version is dashed (composition.krateo.io/v1-12-36). At most 128 characters.",
+              "type": "string",
+              "maxLength": 128,
+              "pattern": "^([a-z0-9]([-a-z0-9.]*[a-z0-9])?/)?v[0-9]+((alpha|beta)[0-9]+|(-[0-9]+)+)?\\n?$"
+            },
+            "resource": {
+              "description": "The lowercase plural, such as deployments. At most 63 characters. For a delete it is never namespaces, nodes or customresourcedefinitions.",
+              "type": "string",
+              "maxLength": 63,
+              "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?\\n?$"
+            },
+            "namespace": {
+              "description": "The target's namespace; absent, null or \"\" for a cluster-scoped object. At most 63 characters.",
+              "anyOf": [
+                {
+                  "type": "null"
+                },
+                {
+                  "const": ""
+                },
+                {
+                  "type": "string",
+                  "maxLength": 63,
+                  "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?\\n?$"
+                }
+              ]
+            },
+            "name": {
+              "description": "The target's name (for create, the new object's). At most 253 characters.",
+              "type": "string",
+              "maxLength": 253,
+              "pattern": "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?\\n?$"
+            },
+            "payload": {
+              "description": "An object. Required and non-empty for patch and create, absent or {} for delete. Serialized, at most 16384 characters (not expressible here). For create, its apiVersion, kind (a string) and metadata.name must match the target, and metadata.namespace the namespace (not expressible here).",
+              "type": "object"
+            }
+          },
+          "required": [
+            "verb",
+            "apiVersion",
+            "resource",
+            "name"
+          ],
+          "allOf": [
+            {
+              "if": {
+                "properties": {
+                  "verb": {
+                    "const": "delete"
+                  }
+                },
+                "required": [
+                  "verb"
+                ]
+              },
+              "then": {
+                "properties": {
+                  "payload": {
+                    "maxProperties": 0
+                  },
+                  "resource": {
+                    "not": {
+                      "enum": [
+                        "namespaces",
+                        "nodes",
+                        "customresourcedefinitions"
+                      ]
+                    }
+                  }
+                }
+              },
+              "else": {
+                "required": [
+                  "payload"
+                ],
+                "properties": {
+                  "payload": {
+                    "minProperties": 1
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "required": [
+        "precondition",
+        "apply",
+        "verify"
+      ]
+    }
+  },
+  "$defs": {
+    "text": {
+      "description": "A non-empty string after stripping, at most 4096 characters (longer is cut). A number is accepted and written as a string; any other type drops the value.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    },
+    "script": {
+      "description": "A bash script of at most 16384 characters after stripping, or a list of lines (strings) that is joined with newlines. Over the limit it is REJECTED, never cut, and that drops howToFix (rollback: left out alone). The parser stores it stripped, with one trailing newline.",
+      "oneOf": [
+        {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 16384
+        },
+        {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string"
+          }
+        }
+      ]
+    }
+  }
+}
