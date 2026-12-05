@@ -625,19 +625,21 @@ func TestWhatTheSchemaCannotExpress(t *testing.T) {
 	})
 }
 
-// A confidence of "nan" is kept by the sanitizer (Python's float("nan") parses, and a NaN passes
-// min and max unclamped) and is outside the schema's [0,1]. Pinned so a fix to the sanitizer shows
-// here and is made in the schema's description too.
-func TestAnNaNConfidenceIsKeptAndOutsideTheSchema(t *testing.T) {
-	a := deep(t, fullAnswer())
-	a["rootCause"].(map[string]any)["confidence"] = "nan"
-	_, v2 := Parse(answerText(t, a), nil)
-	kept := forSchema(v2)
-	got, _ := kept["rootCause"].(map[string]any)["confidence"].(string)
-	if got == "nan" && compileSchema(t, "").Validate(jsonValue(t, kept)) == nil {
-		t.Error("the sanitizer keeps a nan confidence and the schema accepts it")
+// A non-finite confidence, as a number or a string in any case, is dropped like any unusable
+// value, so the schema's [0,1] holds for what the sanitizer keeps.
+func TestANonFiniteConfidenceIsDroppedAndTheRestValidates(t *testing.T) {
+	for _, c := range []string{"nan", "NaN", "NAN", " nan ", "inf", "-inf", "Infinity", "-Infinity", "+inf"} {
+		a := deep(t, fullAnswer())
+		a["rootCause"].(map[string]any)["confidence"] = c
+		_, v2 := Parse(answerText(t, a), nil)
+		kept := forSchema(v2)
+		if v, ok := kept["rootCause"].(map[string]any)["confidence"]; ok {
+			t.Errorf("confidence %q kept as %v", c, v)
+		}
+		if err := compileSchema(t, "").Validate(jsonValue(t, kept)); err != nil {
+			t.Errorf("confidence %q: kept answer does not validate: %v", c, err)
+		}
 	}
-	t.Logf("sanitizer keeps confidence %q", got)
 }
 
 func TestTheBlockMustBeFencedAndTheLastQualifyingBlockWins(t *testing.T) {
@@ -1052,4 +1054,403 @@ func TestParserBehaviorsTheSchemaDescriptionStates(t *testing.T) {
 			t.Errorf("got %q", got)
 		}
 	})
+}
+
+// --- x-on-invalid: what the parser does with an invalid value, machine-readable ---
+
+// constraintKeys are the keywords that make a node something a sanitizer can reject or alter.
+var constraintKeys = []string{"enum", "const", "maxLength", "minLength", "maxItems", "minItems", "minimum", "maximum", "pattern", "required"}
+
+var onInvalidClasses = []string{"drop", "coerce", "fallback", "drop-parent"}
+
+// schemaNode is a property or list item of the schema, by its path ("rootCause.owner",
+// "sources[].type"), with the JSON pointer of it.
+type schemaNode struct {
+	path, pointer string
+	node          map[string]any
+}
+
+// constrained says the node, or what it refs or its anyOf, oneOf and allOf branches say, carries
+// one of constraintKeys. Nested properties and items are nodes of their own.
+func constrained(root, n map[string]any) bool {
+	for _, k := range constraintKeys {
+		if _, ok := n[k]; ok {
+			return true
+		}
+	}
+	if ref, ok := n["$ref"].(string); ok {
+		if def, ok := root["$defs"].(map[string]any)[strings.TrimPrefix(ref, "#/$defs/")].(map[string]any); ok && constrained(root, def) {
+			return true
+		}
+	}
+	for _, k := range []string{"allOf", "anyOf", "oneOf"} {
+		if l, ok := n[k].([]any); ok {
+			for _, x := range l {
+				if m, ok := x.(map[string]any); ok && constrained(root, m) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func schemaNodes(root map[string]any) []schemaNode {
+	var out []schemaNode
+	var walk func(path, ptr string, n map[string]any)
+	walk = func(path, ptr string, n map[string]any) {
+		if path != "" {
+			out = append(out, schemaNode{path, ptr, n})
+		}
+		if props, ok := n["properties"].(map[string]any); ok {
+			for k, p := range props {
+				if pm, ok := p.(map[string]any); ok {
+					next := k
+					if path != "" {
+						next = path + "." + k
+					}
+					walk(next, ptr+"/properties/"+k, pm)
+				}
+			}
+		}
+		if it, ok := n["items"].(map[string]any); ok {
+			walk(path+"[]", ptr+"/items", it)
+		}
+	}
+	walk("", "#", root)
+	sort.Slice(out, func(i, j int) bool { return out[i].path < out[j].path })
+	return out
+}
+
+// at looks a value up in decoded JSON by map keys (string) and list indices (int).
+func lookup(v any, path ...any) (any, bool) {
+	for _, p := range path {
+		switch k := p.(type) {
+		case string:
+			m, ok := v.(map[string]any)
+			if !ok {
+				return nil, false
+			}
+			if v, ok = m[k]; !ok {
+				return nil, false
+			}
+		case int:
+			l, ok := v.([]any)
+			if !ok || k >= len(l) {
+				return nil, false
+			}
+			v = l[k]
+		}
+	}
+	return v, true
+}
+
+func setAt(t *testing.T, a map[string]any, val any, path ...any) {
+	t.Helper()
+	parent, ok := lookup(a, path[:len(path)-1]...)
+	if !ok {
+		t.Fatalf("no parent at %v", path)
+	}
+	switch k := path[len(path)-1].(type) {
+	case string:
+		parent.(map[string]any)[k] = val
+	case int:
+		parent.([]any)[k] = val
+	}
+}
+
+// onInvalidCase gives a value that breaks one limit of the node at path, and where the value sits
+// in the answer and in what Parse keeps. The class the schema states is then checked against what
+// the sanitizer did:
+//
+//	drop:        gone(kept) holds (the value or item is removed), and the rest is kept
+//	coerce:      the value is still there, differs from the one given and validates against the node
+//	fallback:    the value is the node's x-fallback
+//	drop-parent: gone(kept) holds for the containing object, and the rest is kept
+type onInvalidCase struct {
+	bad  func(a map[string]any) // makes the value invalid
+	at   []any                  // the value's place in the answer and in the kept output
+	gone func(kept map[string]any) bool
+	rest []any // a place in the output that must survive
+	// parse replaces Parse where the field is not stored as given (the retrieval ledger).
+	parse func(a map[string]any) map[string]any
+}
+
+func TestEveryConstrainedNodeStatesWhatHappensToAnInvalidValue(t *testing.T) {
+	root := schemaDoc(t)
+	cases := onInvalidCases(t)
+	seen := map[string]bool{}
+	for _, n := range schemaNodes(root) {
+		cls, has := n.node["x-on-invalid"].(string)
+		if constrained(root, n.node) && !has {
+			t.Errorf("%s is constrained and has no x-on-invalid", n.path)
+		}
+		if !has {
+			if _, ok := n.node["x-fallback"]; ok {
+				t.Errorf("%s has x-fallback without x-on-invalid", n.path)
+			}
+			continue
+		}
+		seen[n.path] = true
+		if !contains(onInvalidClasses, cls) {
+			t.Errorf("%s: x-on-invalid %q is none of %v", n.path, cls, onInvalidClasses)
+		}
+		fb, hasFB := n.node["x-fallback"].(string)
+		switch {
+		case cls == "fallback" && !hasFB:
+			t.Errorf("%s: fallback without x-fallback", n.path)
+		case cls != "fallback" && hasFB:
+			t.Errorf("%s: x-fallback on %s", n.path, cls)
+		case cls == "fallback":
+			if enum := strs(n.node["enum"]); !contains(enum, fb) {
+				t.Errorf("%s: x-fallback %q is not in its enum %v", n.path, fb, enum)
+			}
+		}
+		c, ok := cases[n.path]
+		if !ok {
+			t.Errorf("%s has x-on-invalid and no boundary case", n.path)
+			continue
+		}
+		t.Run(n.path, func(t *testing.T) {
+			a := deep(t, fullAnswer())
+			c.bad(a)
+			given, _ := lookup(jsonRound(t, a), c.at...)
+			var out map[string]any
+			if c.parse != nil {
+				out = c.parse(a)
+			} else {
+				_, v2 := Parse(answerText(t, a), nil)
+				out = jsonRound(t, forSchema(v2)).(map[string]any)
+			}
+			kept, present := lookup(out, c.at...)
+			if c.rest != nil {
+				if _, ok := lookup(out, c.rest...); !ok {
+					t.Errorf("the rest of the answer (%v) was not kept: %v", c.rest, out)
+				}
+			}
+			switch cls {
+			case "drop", "drop-parent":
+				if !c.gone(out) {
+					t.Errorf("%s: the sanitizer did not drop (given %v)\n kept %v", cls, given, kept)
+				}
+			case "coerce":
+				if !present || sameJSON(given, kept) {
+					t.Errorf("coerce: the value must be kept and changed; given %v, kept %v (present %v)", given, kept, present)
+				} else if err := compileSchema(t, n.pointer).Validate(jsonValue(t, kept)); err != nil {
+					t.Errorf("coerce: the converted value %v does not validate: %v", kept, err)
+				}
+			case "fallback":
+				if !present || kept != fb {
+					t.Errorf("fallback: kept %v (present %v), want x-fallback %q", kept, present, fb)
+				}
+			}
+		})
+	}
+	for p := range cases {
+		if !seen[p] {
+			t.Errorf("boundary case for %s, which has no x-on-invalid", p)
+		}
+	}
+}
+
+func onInvalidCases(t *testing.T) map[string]onInvalidCase {
+	t.Helper()
+	lenIs := func(n int, path ...any) func(map[string]any) bool {
+		return func(o map[string]any) bool {
+			l, _ := lookup(o, path...)
+			ll, _ := l.([]any)
+			return len(ll) == n
+		}
+	}
+	absent := func(path ...any) func(map[string]any) bool {
+		return func(o map[string]any) bool { _, ok := lookup(o, path...); return !ok }
+	}
+	long := func(n int) string { return rep("a", n) }
+	retrieval := func(a map[string]any) map[string]any {
+		var l []any
+		for _, e := range declaredRetrieval(a["retrieval"]) {
+			l = append(l, e.value())
+		}
+		return map[string]any{"retrieval": l}
+	}
+	named := func(n int) []any {
+		return many(n, func(i int) any { return map[string]any{"name": fmt.Sprint("n", i)} })
+	}
+	strList := func(n int) []any { return many(n, func(i int) any { return fmt.Sprint("m", i) }) }
+	srcList := func(n int) []any {
+		return many(n, func(i int) any { return map[string]any{"type": "logs", "ref": fmt.Sprint("r", i)} })
+	}
+	text := func(top string, item int, field string) onInvalidCase {
+		return onInvalidCase{
+			bad:  func(a map[string]any) { setAt(t, a, long(4097), top, item, field) },
+			at:   []any{top, item, field},
+			rest: []any{top, item},
+		}
+	}
+	action := func(field string, bad any) onInvalidCase {
+		return onInvalidCase{
+			bad:  func(a map[string]any) { setAt(t, a, bad, "howToFix", "applyAction", field) },
+			at:   []any{"howToFix", "applyAction", field},
+			gone: absent("howToFix", "applyAction"),
+			rest: []any{"howToFix", "apply"},
+		}
+	}
+	script := func(field string) onInvalidCase {
+		return onInvalidCase{
+			bad:  func(a map[string]any) { setAt(t, a, long(16385), "howToFix", field) },
+			at:   []any{"howToFix", field},
+			gone: absent("howToFix"),
+			rest: []any{"rootCause"},
+		}
+	}
+	oe := func(field string, bad any) onInvalidCase {
+		return onInvalidCase{
+			bad: func(a map[string]any) {
+				ev := a["rootCause"].(map[string]any)["ownerEvidence"].([]any)
+				ev[0].(map[string]any)[field] = bad
+				a["rootCause"].(map[string]any)["ownerEvidence"] = append(ev, map[string]any{"kind": "log", "ref": "v1/Pod/shop/p", "note": "n"})
+			},
+			at: []any{"rootCause", "ownerEvidence", 0, field},
+			// the bad item is gone: the list holds the one good item
+			gone: lenIs(1, "rootCause", "ownerEvidence"),
+			rest: []any{"rootCause", "ownerEvidence", 0, "ref"},
+		}
+	}
+	return map[string]onInvalidCase{
+		"analyzedResources": {
+			bad: func(a map[string]any) { a["analyzedResources"] = named(65) }, at: []any{"analyzedResources"},
+			gone: lenIs(64, "analyzedResources"), rest: []any{"sources"},
+		},
+		"analyzedResources[].gvr":         text("analyzedResources", 0, "gvr"),
+		"analyzedResources[].name":        text("analyzedResources", 0, "name"),
+		"analyzedResources[].namespace":   text("analyzedResources", 0, "namespace"),
+		"analyzedResources[].whatWasRead": text("analyzedResources", 0, "whatWasRead"),
+		"sources": {
+			bad: func(a map[string]any) { a["sources"] = srcList(65); a["reasoningTrace"] = []any{} }, at: []any{"sources"},
+			gone: lenIs(64, "sources"), rest: []any{"rootCause"},
+		},
+		"sources[].type": {
+			bad: func(a map[string]any) { setAt(t, a, "pods", "sources", 0, "type") }, at: []any{"sources", 0, "type"},
+		},
+		"sources[].ref":     text("sources", 0, "ref"),
+		"sources[].excerpt": text("sources", 0, "excerpt"),
+		"retrieval": {
+			parse: retrieval,
+			bad: func(a map[string]any) {
+				a["retrieval"] = many(65, func(i int) any { return map[string]any{"scope": fmt.Sprint("s", i)} })
+			},
+			at: []any{"retrieval"}, gone: lenIs(64, "retrieval"),
+		},
+		"retrieval[].source": {
+			parse: retrieval, at: []any{"retrieval", 0, "source"},
+			bad: func(a map[string]any) { a["retrieval"] = []any{map[string]any{"source": "zzz", "scope": "zzz"}} },
+		},
+		"retrieval[].outcome": {
+			parse: retrieval, at: []any{"retrieval", 0, "outcome"},
+			bad: func(a map[string]any) { a["retrieval"] = []any{map[string]any{"source": "k8s", "outcome": "zzz"}} },
+		},
+		"retrieval[].scope": {
+			parse: retrieval, at: []any{"retrieval", 0, "scope"},
+			bad: func(a map[string]any) {
+				a["retrieval"] = []any{map[string]any{"source": "k8s", "outcome": "empty", "scope": long(4097)}}
+			},
+		},
+		"retrieval[].detail": {
+			parse: retrieval, at: []any{"retrieval", 0, "detail"},
+			bad: func(a map[string]any) {
+				a["retrieval"] = []any{map[string]any{"source": "k8s", "outcome": "empty", "detail": long(4097)}}
+			},
+		},
+		"missingContext": {
+			bad: func(a map[string]any) { a["missingContext"] = strList(65) }, at: []any{"missingContext"},
+			gone: func(o map[string]any) bool {
+				// the parser may append its own lines after the 64 read ones, but never the 65th read one
+				l, _ := lookup(o, "missingContext")
+				for _, x := range l.([]any) {
+					if x == "m64" {
+						return false
+					}
+				}
+				return true
+			},
+			rest: []any{"rootCause"},
+		},
+		"missingContext[]": {
+			bad: func(a map[string]any) { a["missingContext"] = []any{long(4097)} }, at: []any{"missingContext", 0},
+		},
+		"assumptions": {
+			bad: func(a map[string]any) { a["assumptions"] = strList(65) }, at: []any{"assumptions"},
+			gone: lenIs(64, "assumptions"), rest: []any{"rootCause"},
+		},
+		"assumptions[]": {
+			bad: func(a map[string]any) { a["assumptions"] = []any{long(4097)} }, at: []any{"assumptions", 0},
+		},
+		"reasoningTrace": {
+			bad: func(a map[string]any) {
+				a["reasoningTrace"] = many(65, func(i int) any { return map[string]any{"step": i + 1, "statement": "s", "evidenceRefs": []any{0}} })
+			},
+			at: []any{"reasoningTrace"}, gone: lenIs(64, "reasoningTrace"), rest: []any{"rootCause"},
+		},
+		"reasoningTrace[].step": {
+			bad: func(a map[string]any) { setAt(t, a, 0, "reasoningTrace", 0, "step") }, at: []any{"reasoningTrace", 0, "step"},
+		},
+		"reasoningTrace[].statement": text("reasoningTrace", 0, "statement"),
+		"reasoningTrace[].evidenceRefs": {
+			bad: func(a map[string]any) {
+				setAt(t, a, many(33, func(i int) any { return i % 2 }), "reasoningTrace", 0, "evidenceRefs")
+			},
+			at: []any{"reasoningTrace", 0, "evidenceRefs"}, gone: lenIs(32, "reasoningTrace", 0, "evidenceRefs"), rest: []any{"reasoningTrace", 0, "statement"},
+		},
+		"reasoningTrace[].evidenceRefs[]": {
+			bad: func(a map[string]any) { setAt(t, a, []any{-1, 1}, "reasoningTrace", 0, "evidenceRefs") },
+			at:  []any{"reasoningTrace", 0, "evidenceRefs", 0}, gone: lenIs(1, "reasoningTrace", 0, "evidenceRefs"),
+			rest: []any{"reasoningTrace", 0, "statement"},
+		},
+		"rootCause.statement": {
+			bad: func(a map[string]any) { setAt(t, a, long(4097), "rootCause", "statement") }, at: []any{"rootCause", "statement"},
+		},
+		"rootCause.confidence": {
+			bad: func(a map[string]any) { setAt(t, a, 1.5, "rootCause", "confidence") }, at: []any{"rootCause", "confidence"},
+		},
+		"rootCause.category": {
+			bad: func(a map[string]any) { setAt(t, a, "weather", "rootCause", "category") }, at: []any{"rootCause", "category"},
+		},
+		"rootCause.owner": {
+			bad: func(a map[string]any) { setAt(t, a, "martian", "rootCause", "owner") }, at: []any{"rootCause", "owner"},
+		},
+		"rootCause.ownerEvidence": {
+			bad: func(a map[string]any) {
+				a["rootCause"].(map[string]any)["ownerEvidence"] = many(9, func(i int) any {
+					return map[string]any{"kind": "log", "ref": fmt.Sprintf("v1/Pod/shop/p%d", i), "note": "n"}
+				})
+			},
+			at: []any{"rootCause", "ownerEvidence"}, gone: lenIs(8, "rootCause", "ownerEvidence"), rest: []any{"rootCause", "owner"},
+		},
+		"rootCause.ownerEvidence[].kind": oe("kind", "bogus"),
+		"rootCause.ownerEvidence[].ref":  oe("ref", long(513)),
+		"rootCause.ownerEvidence[].note": {
+			bad: func(a map[string]any) { setAt(t, a, long(301), "rootCause", "ownerEvidence", 0, "note") },
+			at:  []any{"rootCause", "ownerEvidence", 0, "note"},
+		},
+		"howToFix": {
+			bad: func(a map[string]any) { delete(a["howToFix"].(map[string]any), "precondition") }, at: []any{"howToFix"},
+			gone: absent("howToFix"), rest: []any{"rootCause"},
+		},
+		"howToFix.precondition": script("precondition"),
+		"howToFix.apply":        script("apply"),
+		"howToFix.verify":       script("verify"),
+		"howToFix.rollback": {
+			bad: func(a map[string]any) { setAt(t, a, long(16385), "howToFix", "rollback") }, at: []any{"howToFix", "rollback"},
+			gone: absent("howToFix", "rollback"), rest: []any{"howToFix", "apply"},
+		},
+		"howToFix.applyAction": {
+			bad: func(a map[string]any) { delete(a["howToFix"].(map[string]any)["applyAction"].(map[string]any), "name") },
+			at:  []any{"howToFix", "applyAction"}, gone: absent("howToFix", "applyAction"), rest: []any{"howToFix", "apply"},
+		},
+		"howToFix.applyAction.verb":       action("verb", "put"),
+		"howToFix.applyAction.apiVersion": action("apiVersion", "apps/V1"),
+		"howToFix.applyAction.resource":   action("resource", "Deployments"),
+		"howToFix.applyAction.name":       action("name", "Web"),
+		"howToFix.applyAction.namespace":  action("namespace", "Shop"),
+	}
 }

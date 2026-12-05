@@ -3,6 +3,7 @@ package report
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -233,5 +234,28 @@ func TestNoStatementNoRootCauseAndNoNotes(t *testing.T) {
 	got, notes := parseRootCause(t, map[string]any{"category": "bogus", "owner": "nobody"})
 	if got != nil || notes != nil {
 		t.Errorf("rootCause %v, notes %q", got, notes)
+	}
+}
+
+func TestConfidenceDropsNonFiniteValues(t *testing.T) {
+	for _, c := range []struct {
+		in   any
+		want string
+		ok   bool
+	}{
+		{"nan", "", false}, {"NaN", "", false}, {"NAN", "", false}, {" nan ", "", false},
+		{"inf", "", false}, {"-Inf", "", false}, {"infinity", "", false}, {"-Infinity", "", false},
+		{math.NaN(), "", false}, {math.Inf(1), "", false}, {math.Inf(-1), "", false},
+		{json.Number("nan"), "", false}, {json.Number("inf"), "", false},
+		{"1.5", "1", true}, {"-3", "0", true}, {0.85, "0.85", true}, {"0.5", "0.5", true},
+	} {
+		got, ok := confidence(c.in)
+		if got != c.want || ok != c.ok {
+			t.Errorf("confidence(%#v) = %q, %v; want %q, %v", c.in, got, ok, c.want, c.ok)
+		}
+	}
+	rc, _ := parseRootCause(t, map[string]any{"statement": "x", "confidence": "nan"})
+	if _, ok := rc["confidence"]; ok {
+		t.Errorf("rootCause kept confidence %v", rc["confidence"])
 	}
 }
