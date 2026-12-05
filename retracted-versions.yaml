@@ -1,0 +1,23 @@
+# Published versions of this repo's charts that must not be pinned.
+#
+# A tag cannot be withdrawn: it stays in the registry and looks like any other release. This list is
+# how a release is marked bad where a pinning session will see it. installer's CI reads it on every
+# PR, over every pin, and refuses a pin on a listed version, so a bad pin fails CI whether or not
+# anyone was told.
+#
+# Same schema as krateo-platformops/frontend's and portal's. `charts` names the chart, as in the
+# `chart:` field of installer's component-pins.yaml (the `name:` of a helm/<dir>/Chart.yaml here),
+# never a chart this repo does not publish. `use` is the version to pin instead and must already be
+# published when the entry lands. Superseded is not retracted: a version is listed only when pinning
+# it would put something wrong on a cluster. hack/retracted-versions.py guards all of this.
+retracted:
+  - version: 0.2.93
+    charts: [alert-provider, alert-provider-crds]
+    use: 0.2.92
+    reason: >-
+      Reports a refused Alert as Ready False with reason BlockedUntilSpecChange. Every Alert on the
+      platform is a composition child (krateo-observability and krateo-audit-worm install them
+      through compositions), and the composition controller's rollup in core-provider below 2.13.162
+      has no arm for that reason, so a refused Alert would leave its parent reading Creating forever,
+      where 0.2.92's Unavailable reads failed. The code is correct and will be re-released as 0.2.94
+      once core-provider with the arm is rolled. Never pinned on any cluster.
