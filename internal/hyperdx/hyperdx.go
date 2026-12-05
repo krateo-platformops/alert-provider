@@ -213,7 +213,7 @@ func (c *Client) req(ctx context.Context, method, path string, body any) (any, e
 	if err != nil {
 		return nil, err
 	}
-	if err := httpx.Check(resp); err != nil {
+	if err := httpx.CheckBody(resp, data); err != nil {
 		var se *httpx.StatusError
 		if errors.As(err, &se) {
 			se.Throttled, se.RetryAfter = throttled, retryAfter

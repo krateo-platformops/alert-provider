@@ -184,7 +184,7 @@ func (s *session) apiKeys(ctx context.Context, sid string) (string, string, erro
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		return "", "", fmt.Errorf("/api/team redirected to %s — not authenticated", pyfmt.Repr(resp.Header.Get("Location")))
 	}
-	if err := httpx.Check(resp); err != nil {
+	if err := httpx.CheckBody(resp, data); err != nil {
 		return "", "", err
 	}
 	v, err := pyfmt.Decode(data)
@@ -210,7 +210,7 @@ func (s *session) apiKeys(ctx context.Context, sid string) (string, string, erro
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		return "", "", fmt.Errorf("/api/me redirected — not authenticated")
 	}
-	if err := httpx.Check(resp); err != nil {
+	if err := httpx.CheckBody(resp, data); err != nil {
 		return "", "", err
 	}
 	v, err = pyfmt.Decode(data)
