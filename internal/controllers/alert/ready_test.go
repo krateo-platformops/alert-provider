@@ -4,9 +4,11 @@ import (
 	"net/http"
 	"testing"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/krateo-platformops/alert-provider/apis/alert/v1alpha1"
+	plconditions "github.com/krateo-platformops/plumbing/conditions"
 	prv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
 	"github.com/krateo-platformops/provider-runtime/pkg/reconciler"
 	"github.com/krateo-platformops/provider-runtime/pkg/reconciler/reconcilertest"
@@ -57,14 +59,29 @@ func TestReadyWhenATautologyIsRefused(t *testing.T) {
 	a.Spec.Threshold, a.Spec.ThresholdType = "0", "above"
 	h := newHarness(t, a)
 	c, _ := h.observeReady("taut")
-	eq(t, "reason", c.Reason, prv1.ReasonUnavailable)
+	eq(t, "reason", c.Reason, plconditions.ReasonBlockedUntilSpecChange)
+	eq(t, "status", c.Status, metav1.ConditionFalse)
 	eq(t, "says why", c.Message != "", true)
+}
+
+// A refused Alert is terminal until its spec changes, so it must never read as converging.
+func TestARefusedAlertNeverCarriesUnavailable(t *testing.T) {
+	a := alertCR("taut-never", "SeverityText = 'error'", v1alpha1.AlertStatus{})
+	a.Spec.Threshold, a.Spec.ThresholdType = "0", "above"
+	h := newHarness(t, a)
+	c, _ := h.observeReady("taut-never")
+	if c.Reason == prv1.ReasonUnavailable {
+		t.Fatalf("refused Alert carries Unavailable: %+v", c)
+	}
+	eq(t, "reason", c.Reason, plconditions.ReasonBlockedUntilSpecChange)
 }
 
 func TestReadyWhenTheTileIsRefused(t *testing.T) {
 	h := newHarness(t, metricAlertCR(budget, "no-such-metric", "increase", nil))
 	c, _ := h.observeReady(budget)
-	eq(t, "reason", c.Reason, prv1.ReasonUnavailable)
+	eq(t, "reason", c.Reason, plconditions.ReasonBlockedUntilSpecChange)
+	eq(t, "status", c.Status, metav1.ConditionFalse)
+	eq(t, "says why", c.Message != "", true)
 	eq(t, "says why", c.Message != "", true)
 }
 
