@@ -297,9 +297,18 @@ empties() { grep -F "\"alertId\":\"$1\"" $W/hdx.log | grep -c 'No data returned 
 # lets curl wait Retry-After and retry, and the alerts list is read once per poll (alerts_refresh,
 # called from watch) instead of once per state asked of it.
 hdx_curl() { printf 'header = "Authorization: Bearer %s"\n' "$(key)" | curl -s -K - --retry 5 --retry-max-time 300 "$@"; }
-alerts_refresh() { hdx_curl http://127.0.0.1:18000/api/v2/alerts > $W/alerts.json.new && mv $W/alerts.json.new $W/alerts.json; }
+# alerts_refresh replaces alerts.json only with a good answer: HTTP 200 and a list of alerts. curl exits 0
+# on a 429 (or a 5xx) once its retries run out, and that body ({"message": ...}) used to replace the list,
+# after which astate read '' for every alert, a control that had reached ALERT included.
+alerts_refresh() { code=$(hdx_curl -o $W/alerts.json.new -w '%{http_code}' http://127.0.0.1:18000/api/v2/alerts)
+  if [ "$code" = 200 ] && python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); d=d.get("data",d) if isinstance(d,dict) else d; sys.exit(0 if isinstance(d,list) else 1)' $W/alerts.json.new 2>/dev/null; then
+    mv $W/alerts.json.new $W/alerts.json
+  else echo "alerts_refresh: HTTP $code, keeping the last good list" >&2; return 1; fi; }
 astate() { [ -s $W/alerts.json ] || alerts_refresh
   python3 -I -c 'import json,sys; d=json.load(open(sys.argv[2])); d=d.get("data",d); print(next((a.get("state","") for a in d if isinstance(a,dict) and a.get("id")==sys.argv[1]),""))' "$1" $W/alerts.json 2>/dev/null; }
+# ctl_alert waits, up to 180s, for a control's state to read ALERT, refreshing the list on each try.
+ctl_alert() { end=$(( $(date +%s) + 180 ))
+  while :; do alerts_refresh || true; [ "$(astate $1)" = ALERT ] && return 0; [ "$(date +%s)" -lt $end ] || return 1; sleep 10; done; }
 CTL_DISK=""; CTL_CNR=""
 if [ "$SHORTFALL" = 1 ]; then
   # The old form, pushed in this run straight to HyperDX: it must reach ALERT on the empty window.
@@ -347,8 +356,8 @@ if [ "$SHORTFALL" = 1 ]; then
   [ "$(state cnr-empty)" = OK ] && never_alert cnr-empty && evidence cnr-empty yes \
     && pass "container-not-ready shape (grouped), empty window: OK at every poll, with $(evals "$(aid cnr-empty)") evaluations and $(empties "$(aid cnr-empty)") empty windows" \
     || fail "cnr-empty: state $(state cnr-empty), evaluations $(evals "$(aid cnr-empty)"), empty windows $(empties "$(aid cnr-empty)")"
-  [ "$(astate $CTL_DISK)" = ALERT ] && pass "control: the same disk rule in the old form (plain below) reaches ALERT on the empty window, so it was empty and evaluated" || fail "old-form disk control: '$(astate $CTL_DISK)'"
-  [ "$(astate $CTL_CNR)" = ALERT ] && pass "control: the same grouped rule in the old form reaches ALERT on the empty window" || fail "old-form grouped control: '$(astate $CTL_CNR)'"
+  ctl_alert $CTL_DISK && pass "control: the same disk rule in the old form (plain below) reaches ALERT on the empty window, so it was empty and evaluated" || fail "old-form disk control: '$(astate $CTL_DISK)'"
+  ctl_alert $CTL_CNR && pass "control: the same grouped rule in the old form reaches ALERT on the empty window" || fail "old-form grouped control: '$(astate $CTL_CNR)'"
   did=$(k -n $NS get alerts.observability.krateo.io disk-empty -o jsonpath='{.status.hyperdxDashboardId}')
   hdx_curl http://127.0.0.1:18000/api/v2/dashboards/$did \
     | python3 -I -c 'import json,sys; d=json.load(sys.stdin); d=d.get("data",d); d=d if isinstance(d,dict) else {}; c=(d.get("tiles") or [{}])[0].get("config",{}); sys.exit(0 if [f.get("expression") for f in c.get("formulas",[])]==["3221225472 - A"] else 1)' \
