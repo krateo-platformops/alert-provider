@@ -11,6 +11,9 @@ package report
 //     dropped by the sanitizer and invalid.
 //   - TestSchemaPropertiesAreTheFieldsTheSanitizerReads: the property set of every object equals
 //     the field list the sanitizer reads, taken from the source by go/ast.
+//   - TestTheConsumersClassificationMatchesTheSanitizer: the classification ALGORITHM a consumer runs
+//     (see the schema's description) gives, for every violation of every boundary case and of every
+//     golden input's chosen block, the class of what the sanitizer did to that value.
 
 import (
 	"bytes"
@@ -19,6 +22,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"net/url"
 	"os"
 	"reflect"
 	"sort"
@@ -27,8 +31,10 @@ import (
 	"testing"
 
 	"github.com/santhosh-tekuri/jsonschema/v6"
+	"github.com/santhosh-tekuri/jsonschema/v6/kind"
 
 	"github.com/krateo-platformops/alert-provider/internal/golden"
+	"github.com/krateo-platformops/alert-provider/internal/pyfmt"
 )
 
 const (
@@ -734,7 +740,9 @@ func strs(v any) []string {
 	switch x := v.(type) {
 	case []any:
 		for _, e := range x {
-			out = append(out, e.(string))
+			if str, ok := e.(string); ok { // a null in an enum is not a string
+				out = append(out, str)
+			}
 		}
 	case []string:
 		out = append(out, x...)
@@ -949,9 +957,13 @@ func TestSchemaConstantsAreTheSanitizersConstants(t *testing.T) {
 	eq("never deleted", never, sorted(actionNeverDelete))
 
 	eq("ownerEvidence maxItems", num(at(t, doc, oe...), "maxItems"), ownerEvidenceMax)
-	eq("ownerEvidence ref maxLength", num(at(t, doc, append(append([]string(nil), oe...), "items", "properties", "ref")...), "maxLength"), ownerEvidenceRefMax)
-	eq("ownerEvidence ref minLength", num(at(t, doc, append(append([]string(nil), oe...), "items", "properties", "ref")...), "minLength"), 1)
-	eq("ownerEvidence note maxLength", num(at(t, doc, append(append([]string(nil), oe...), "items", "properties", "note")...), "maxLength"), ownerEvidenceNoteMax)
+	// the string branch of an anyOf: the other branch is the number the parser writes as a string
+	stringBranch := func(path ...string) map[string]any {
+		return at(t, doc, path...)["anyOf"].([]any)[0].(map[string]any)
+	}
+	eq("ownerEvidence ref maxLength", num(stringBranch(append(append([]string(nil), oe...), "items", "properties", "ref")...), "maxLength"), ownerEvidenceRefMax)
+	eq("ownerEvidence ref minLength", num(stringBranch(append(append([]string(nil), oe...), "items", "properties", "ref")...), "minLength"), 1)
+	eq("ownerEvidence note maxLength", num(stringBranch(append(append([]string(nil), oe...), "items", "properties", "note")...), "maxLength"), ownerEvidenceNoteMax)
 	scriptStr := at(t, doc, "$defs", "script")["oneOf"].([]any)[0].(map[string]any)
 	eq("script maxLength", num(scriptStr, "maxLength"), scriptMaxChars)
 	// The patterns are the sanitizer's regexps, character for character.
@@ -1096,7 +1108,15 @@ type subschema struct {
 	// inIf: at or under an "if", a predicate that constrains nothing. inDefs: at or under $defs,
 	// which the slots that $ref them carry the markers for.
 	inIf, inDefs bool
+	// comb: for a branch, the combinator it is under ("allOf", "anyOf", "oneOf", "not").
+	comb string
 }
+
+// ownMarker says the node is a branch of an anyOf or oneOf, outside any predicate: the one place a
+// marker sits on a node that is no slot, so that the consumer's algorithm can give a branch its own
+// class, which takes precedence over the slot's. It carries x-on-invalid and nothing else, and
+// the subschemas below it (an allOf of the branch) may carry one too.
+func (s subschema) ownMarker() bool { return !s.inIf && s.kind == "branch" && s.comb != "not" }
 
 func (s subschema) isSlot() bool { return s.kind == "slot" }
 
@@ -1123,13 +1143,18 @@ func subschemas(root map[string]any) []subschema {
 		if s.pointer != "#" {
 			out = append(out, s)
 		}
+		comb := ""
 		sub := func(seg, ptr string, v any, kind string, primary bool) {
 			m, ok := v.(map[string]any)
 			if !ok {
 				return
 			}
+			c := ""
+			if kind == "branch" {
+				c = comb
+			}
 			walk(subschema{path: joinPath(s.path, seg), pointer: s.pointer + "/" + ptr, node: m, kind: kind,
-				primary: primary, inIf: s.inIf || kind == "if", inDefs: s.inDefs || kind == "def"})
+				primary: primary, inIf: s.inIf || kind == "if", inDefs: s.inDefs || kind == "def", comb: c})
 		}
 		for _, k := range keysOf(m2(s.node["properties"])) {
 			sub("."+k, "properties/"+k, s.node["properties"].(map[string]any)[k], "slot", s.primary)
@@ -1149,11 +1174,13 @@ func subschemas(root map[string]any) []subschema {
 		}
 		for _, k := range []string{"allOf", "anyOf", "oneOf"} {
 			if l, ok := s.node[k].([]any); ok {
+				comb = k
 				for i, x := range l {
 					sub(fmt.Sprintf(".%s[%d]", k, i), fmt.Sprintf("%s/%d", k, i), x, "branch", false)
 				}
 			}
 		}
+		comb = "not"
 		sub(".not", "not", s.node["not"], "branch", false)
 		for _, k := range keysOf(m2(s.node["$defs"])) {
 			sub(".$defs."+k, "$defs/"+k, s.node["$defs"].(map[string]any)[k], "def", false)
@@ -1202,8 +1229,9 @@ func constrained(root, n map[string]any) bool {
 // markerProblems is what is wrong with the document's markers, one line per problem:
 //   - a constrained slot, or a constrained then or else, without x-on-invalid, wherever it sits;
 //   - a primary slot (a value the parser reads) without x-on-wrong-type;
-//   - a marker anywhere else (under an if, under $defs, on a combinator branch, x-on-wrong-type on
-//     a slot that is not the value's primary declaration);
+//   - a marker anywhere else (under an if, under $defs, on a not, x-on-wrong-type on a slot that
+//     is not the value's primary declaration, or on a branch; a branch of an anyOf, oneOf or
+//     allOf may carry x-on-invalid alone, its own class for what fails in it);
 //   - a class outside markerClasses, a fallback class without x-fallback, x-fallback without one,
 //     or x-fallback outside the node's enum.
 func markerProblems(root map[string]any) []string {
@@ -1216,6 +1244,13 @@ func markerProblems(root map[string]any) []string {
 		wt, hasWT := s.node["x-on-wrong-type"]
 		fb, hasFB := s.node["x-fallback"]
 		if !hasInv && !hasWT && !hasFB && !(s.holdsConstraint() && !s.inIf && !s.inDefs) {
+			continue
+		}
+		if s.ownMarker() && hasInv && !hasWT && !hasFB && (s.comb == "anyOf" || s.comb == "oneOf" || s.comb == "allOf") {
+			// A branch's own marker: only its class is checked (below, by the classifier test).
+			if cls, _ := inv.(string); !contains(markerClasses, cls) {
+				add(s, "x-on-invalid %q is none of %v", cls, markerClasses)
+			}
 			continue
 		}
 		switch {
@@ -1374,6 +1409,9 @@ func TestEverySubschemaStatesWhatHappensToABadValue(t *testing.T) {
 	nodes := map[string]subschema{}
 	for _, s := range subschemas(root) {
 		nodes[s.path] = s
+		if s.kind == "branch" || s.inDefs {
+			continue // a branch's class, and what a $defs entry stands for, are held to the sanitizer by the classifier test
+		}
 		inv, _ := s.node["x-on-invalid"].(string)
 		wt, _ := s.node["x-on-wrong-type"].(string)
 		fb, _ := s.node["x-fallback"].(string)
@@ -1921,4 +1959,688 @@ func TestSourceTypeFallsBackToObjectWhateverIsWrongWithIt(t *testing.T) {
 			t.Errorf("type %v: kept %v, want %q", v, got, want)
 		}
 	}
+}
+
+// ---------------------------------------------------------------------------------------------
+// The consumer's classification algorithm, and the test that holds it to the sanitizer.
+//
+// The algorithm is the one the schema's description and docs/api.md give as THE way to classify:
+//
+//   For each violation the validator reports in the chosen block, find the node it occurs at (the
+//   subschema that failed, with the subschemas that lead to it). If the violation is a type
+//   failure, or no anyOf/oneOf branch accepts the JSON type, or the value is an empty string (once stripped), the
+//   class is the node's x-on-wrong-type; otherwise it is the node's x-on-invalid. The node's
+//   marker is the deepest one on the way to the failing subschema, so within an anyOf or oneOf a
+//   branch's own marker takes precedence over its parent's. One value with several violations
+//   gets the most severe class (drop-parent, drop, fallback, coerce).
+//
+// classifyViolations is that algorithm over jsonschema's error tree. It reads nothing but the
+// schema's markers.
+// ---------------------------------------------------------------------------------------------
+
+var classSeverity = map[string]int{"coerce": 1, "fallback": 2, "drop": 3, "drop-parent": 4}
+
+// schemaLink is one subschema on the way to a failing one, and where in the instance it applies.
+type schemaLink struct {
+	ptr  string
+	node map[string]any
+	inst []string
+}
+
+// finding is the class of one value, as the consumer's algorithm derives it.
+type finding struct {
+	value   []string // the node the class is read from: where the classified value sits
+	class   string   // "" when no marker was found (a consumer cannot classify it)
+	fb      string   // the x-fallback of the node
+	cond    bool     // the node is a then or else: its object is the value
+	cap     bool     // a maxItems violation: the list is cut, not dropped
+	capN    int
+	holder  string // the schema pointer of the node the class was read from
+	wrong   bool
+	keyword string
+}
+
+func (f finding) String() string {
+	return fmt.Sprintf("%s: %s (%s at %s)", strings.Join(f.value, "."), f.class, f.keyword, f.holder)
+}
+
+// parent is the object the value sits in: the one a drop-parent class removes. A conditional's
+// own node (a then or else) is the object itself.
+func (f finding) parent() []string {
+	if f.cond || len(f.value) == 0 {
+		return f.value
+	}
+	return f.value[:len(f.value)-1]
+}
+
+// target is where the sanitizer's action shows: the object a drop-parent removes, else the value.
+func (f finding) target() []string {
+	if f.class == "drop-parent" {
+		return f.parent()
+	}
+	return f.value
+}
+
+func splitSchemaURL(url string) string {
+	_, frag, _ := strings.Cut(url, "#")
+	return frag
+}
+
+func nodeAtPointer(t *testing.T, root map[string]any, ptr string) map[string]any {
+	t.Helper()
+	var cur any = root
+	if ptr == "" {
+		return root
+	}
+	for _, seg := range strings.Split(strings.TrimPrefix(ptr, "/"), "/") {
+		seg = strings.NewReplacer("~1", "/", "~0", "~").Replace(seg)
+		if u, err := url.PathUnescape(seg); err == nil {
+			seg = u
+		}
+		switch c := cur.(type) {
+		case map[string]any:
+			cur = c[seg]
+		case []any:
+			i, err := strconv.Atoi(seg)
+			if err != nil || i >= len(c) {
+				t.Fatalf("no schema node at %q", ptr)
+			}
+			cur = c[i]
+		}
+	}
+	m, ok := cur.(map[string]any)
+	if !ok {
+		t.Fatalf("schema pointer %q is not a subschema", ptr)
+	}
+	return m
+}
+
+type classifier struct {
+	t    *testing.T
+	root map[string]any
+	data any // the block, as decoded: where a value is read
+	out  []finding
+}
+
+// links are the subschemas from the last one on the chain down to the error's own: a leaf error
+// names only the subschema that failed, and the branch or conditional above it holds a marker too.
+func (c *classifier) links(chain []schemaLink, e *jsonschema.ValidationError) []schemaLink {
+	ptr := splitSchemaURL(e.SchemaURL)
+	self := schemaLink{ptr: ptr, node: nodeAtPointer(c.t, c.root, ptr), inst: e.InstanceLocation}
+	if len(chain) == 0 {
+		return []schemaLink{self}
+	}
+	parent := chain[len(chain)-1]
+	if !strings.HasPrefix(ptr, parent.ptr+"/") {
+		return []schemaLink{self}
+	}
+	rest := strings.Split(strings.TrimPrefix(ptr, parent.ptr+"/"), "/")
+	var out []schemaLink
+	cur, depth := parent.ptr, len(parent.inst)
+	for i := 0; i < len(rest); {
+		step := 1
+		switch rest[i] {
+		case "properties", "patternProperties":
+			step, depth = 2, depth+1
+		case "prefixItems":
+			step, depth = 2, depth+1
+		case "allOf", "anyOf", "oneOf", "$defs":
+			step = 2
+		case "items", "additionalProperties":
+			depth++
+		}
+		for j := 0; j < step && i < len(rest); j++ {
+			cur += "/" + rest[i]
+			i++
+		}
+		inst := e.InstanceLocation
+		if depth < len(inst) {
+			inst = inst[:depth]
+		}
+		out = append(out, schemaLink{ptr: cur, node: nodeAtPointer(c.t, c.root, cur), inst: inst})
+	}
+	out[len(out)-1].inst = e.InstanceLocation
+	return out
+}
+
+func (c *classifier) walk(e *jsonschema.ValidationError, chain []schemaLink) {
+	chain = append(append([]schemaLink{}, chain...), c.links(chain, e)...)
+	switch e.ErrorKind.(type) {
+	case *kind.AnyOf, *kind.OneOf:
+		self := chain[len(chain)-1]
+		branches := map[string][]*jsonschema.ValidationError{}
+		var order []string
+		for _, cause := range e.Causes {
+			rest := strings.TrimPrefix(splitSchemaURL(cause.SchemaURL), self.ptr+"/")
+			parts := strings.SplitN(rest, "/", 3)
+			key := self.ptr + "/" + parts[0] + "/" + parts[1]
+			if _, ok := branches[key]; !ok {
+				order = append(order, key)
+			}
+			branches[key] = append(branches[key], cause)
+		}
+		// A branch accepts the JSON type unless a type keyword failed on the value itself in it.
+		for _, key := range order {
+			if !hasTypeFailure(branches[key], e.InstanceLocation) {
+				for _, cause := range branches[key] {
+					c.walk(cause, chain)
+				}
+				return
+			}
+		}
+		c.emit(chain, e, true)
+		return
+	}
+	if len(e.Causes) == 0 {
+		_, isType := e.ErrorKind.(*kind.Type)
+		c.emit(chain, e, isType || c.isEmptyString(e.InstanceLocation))
+		return
+	}
+	for _, cause := range e.Causes {
+		c.walk(cause, chain)
+	}
+}
+
+func hasTypeFailure(errs []*jsonschema.ValidationError, inst []string) bool {
+	for _, e := range errs {
+		if _, ok := e.ErrorKind.(*kind.Type); ok && reflect.DeepEqual(e.InstanceLocation, inst) {
+			return true
+		}
+		if hasTypeFailure(e.Causes, inst) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *classifier) isEmptyString(inst []string) bool {
+	v, ok := lookupS(c.data, inst)
+	s, isStr := v.(string)
+	return ok && isStr && pyfmt.Strip(s) == "" // the parser strips first: a blank string is empty
+}
+
+func (c *classifier) emit(chain []schemaLink, e *jsonschema.ValidationError, wrong bool) {
+	key := "x-on-invalid"
+	if wrong {
+		key = "x-on-wrong-type"
+	}
+	f := finding{wrong: wrong, value: e.InstanceLocation}
+	if k := e.ErrorKind.KeywordPath(); len(k) > 0 {
+		f.keyword = k[0]
+	} else {
+		f.keyword = fmt.Sprintf("%T", e.ErrorKind)
+	}
+	for i := len(chain) - 1; i >= 0; i-- {
+		if cls, ok := chain[i].node[key].(string); ok {
+			f.class, f.holder, f.value = cls, chain[i].ptr, chain[i].inst
+			f.fb, _ = chain[i].node["x-fallback"].(string)
+			f.cond = strings.HasSuffix(chain[i].ptr, "/then") || strings.HasSuffix(chain[i].ptr, "/else")
+			break
+		}
+	}
+	if _, ok := e.ErrorKind.(*kind.MaxItems); ok {
+		f.cap = true
+		if n, ok := chain[len(chain)-1].node["maxItems"].(float64); ok {
+			f.capN = int(n)
+		}
+	}
+	c.out = append(c.out, f)
+}
+
+// lookupS reads a value out of decoded JSON by an instance location (list indices as numbers).
+func lookupS(v any, inst []string) (any, bool) {
+	for _, seg := range inst {
+		switch x := v.(type) {
+		case map[string]any:
+			var ok bool
+			if v, ok = x[seg]; !ok {
+				return nil, false
+			}
+		case []any:
+			i, err := strconv.Atoi(seg)
+			if err != nil || i < 0 || i >= len(x) {
+				return nil, false
+			}
+			v = x[i]
+		default:
+			return nil, false
+		}
+	}
+	return v, true
+}
+
+// classifyViolations is the consumer's algorithm: the class of every value of data that breaks the
+// schema, one finding per node and value (the most severe class when one value breaks several).
+func classifyViolations(t *testing.T, sch *jsonschema.Schema, root map[string]any, data map[string]any) []finding {
+	t.Helper()
+	err := sch.Validate(jsonValue(t, data))
+	if err == nil {
+		return nil
+	}
+	verr, ok := err.(*jsonschema.ValidationError)
+	if !ok {
+		t.Fatalf("validation failed without a ValidationError: %v", err)
+	}
+	c := &classifier{t: t, root: root, data: data}
+	c.walk(verr, nil)
+	byKey := map[string]finding{}
+	var keys []string
+	for _, f := range c.out {
+		k := strings.Join(f.value, "/") + "|" + fmt.Sprint(f.cond, f.cap)
+		old, seen := byKey[k]
+		if !seen {
+			keys = append(keys, k)
+		}
+		if !seen || classSeverity[f.class] > classSeverity[old.class] {
+			byKey[k] = f
+		}
+	}
+	sort.Strings(keys)
+	var out []finding
+	for _, k := range keys {
+		out = append(out, byKey[k])
+	}
+	return out
+}
+
+// isolate is the block cut down to one value: the top-level key that holds it, with every list on
+// the way reduced to the one item the path goes through. The sanitizer then acts on that value
+// alone, whatever else the block holds; ip is the value's place in the cut block (and in its output).
+func isolate(data map[string]any, path []string) (map[string]any, []any, bool) {
+	if len(path) == 0 {
+		return nil, nil, false
+	}
+	var build func(in any, p []string) (any, []any, bool)
+	build = func(in any, p []string) (any, []any, bool) {
+		if len(p) == 0 {
+			return in, nil, true
+		}
+		switch x := in.(type) {
+		case map[string]any:
+			v, ok := x[p[0]]
+			if !ok {
+				return nil, nil, false
+			}
+			child, ip, ok := build(v, p[1:])
+			if !ok {
+				return nil, nil, false
+			}
+			out := map[string]any{}
+			for k, val := range x {
+				out[k] = val
+			}
+			out[p[0]] = child
+			return out, append([]any{p[0]}, ip...), true
+		case []any:
+			i, err := strconv.Atoi(p[0])
+			if err != nil || i < 0 || i >= len(x) {
+				return nil, nil, false
+			}
+			child, ip, ok := build(x[i], p[1:])
+			if !ok {
+				return nil, nil, false
+			}
+			return []any{child}, append([]any{0}, ip...), true
+		}
+		return nil, nil, false
+	}
+	v, ok := data[path[0]]
+	if !ok {
+		return nil, nil, false
+	}
+	child, ip, ok := build(v, path[1:])
+	if !ok {
+		return nil, nil, false
+	}
+	return map[string]any{path[0]: child}, append([]any{path[0]}, ip...), true
+}
+
+// sanitized is what the sanitizer does to a block: Parse's output, or the retrieval ledger's
+// entries (which Parse does not store) for a block that holds only a retrieval.
+func sanitized(t *testing.T, block map[string]any) map[string]any {
+	t.Helper()
+	if r, ok := block["retrieval"]; ok && len(block) == 1 {
+		b, err := json.Marshal(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		decoded, err := pyfmt.Decode(b) // numbers as json.Number, as the sanitizer reads them
+		if err != nil {
+			t.Fatal(err)
+		}
+		var l []any
+		for _, e := range declaredRetrieval(decoded) {
+			l = append(l, e.value())
+		}
+		if len(l) == 0 {
+			return map[string]any{}
+		}
+		return jsonRound(t, map[string]any{"retrieval": l}).(map[string]any)
+	}
+	_, v2 := Parse(answerText(t, block), nil)
+	return jsonRound(t, forSchema(v2)).(map[string]any)
+}
+
+func strictPrefix(p, q []string) bool {
+	return len(p) < len(q) && reflect.DeepEqual(p, q[:len(p)])
+}
+
+// checkResult is what holding one finding to the sanitizer came to.
+type checkResult struct {
+	status string // "ok", "shadowed", "unobservable" or "mismatch"
+	detail string
+}
+
+// checkFinding holds a finding's class to what the sanitizer did to the value:
+//
+//	drop:        the value is gone (or an empty list stands for it)
+//	cap:         the list is cut to its cap
+//	drop-parent: the containing object is gone
+//	coerce:      the value is kept, changed
+//	fallback:    the value is the node's x-fallback (a retrieval source or outcome: a member of the enum)
+//
+// A finding under another one that removes its ancestor is shadowed (that one is checked); a
+// coerce or fallback whose containing object the sanitizer removed for a reason the block's
+// violations do not state is unobservable.
+func checkFinding(t *testing.T, root map[string]any, data map[string]any, f finding, all []finding) checkResult {
+	t.Helper()
+	if f.class == "" {
+		return checkResult{"mismatch", "no marker on the way to the failing subschema"}
+	}
+	for _, g := range all {
+		if (g.class == "drop" || g.class == "drop-parent") && !g.cap && strictPrefix(g.target(), f.target()) {
+			return checkResult{"shadowed", ""}
+		}
+	}
+	given, _ := lookupS(data, f.value)
+	iso, ip, ok := isolate(data, f.target())
+	if !ok {
+		return checkResult{"mismatch", "the value is not in the block"}
+	}
+	out := sanitized(t, iso)
+	kept, present := lookup(out, ip...)
+	switch f.class {
+	case "drop":
+		if f.cap {
+			l, _ := kept.([]any)
+			if len(l) > f.capN {
+				return checkResult{"mismatch", fmt.Sprintf("cap %d: kept %d items", f.capN, len(l))}
+			}
+			return checkResult{"ok", ""}
+		}
+		if empty, isList := kept.([]any); present && !(isList && len(empty) == 0 && !sameJSON(given, kept)) {
+			return checkResult{"mismatch", fmt.Sprintf("class drop, but kept %s (given %s)", show(kept), show(given))}
+		}
+	case "drop-parent":
+		if present {
+			return checkResult{"mismatch", fmt.Sprintf("class drop-parent, but the containing object is kept: %s", show(kept))}
+		}
+	case "coerce", "fallback":
+		if _, parentKept := lookup(out, ip[:len(ip)-1]...); !parentKept {
+			return checkResult{"unobservable", ""}
+		}
+		switch {
+		case !present:
+			return checkResult{"mismatch", fmt.Sprintf("class %s, but the value is gone (given %s)", f.class, show(given))}
+		case f.class == "coerce" && sameJSON(given, kept):
+			return checkResult{"mismatch", fmt.Sprintf("class coerce, but the value is kept as given: %s", show(kept))}
+		case f.class == "fallback" && strings.HasPrefix(f.holder, "/properties/retrieval/"):
+			if !contains(strs(nodeAtPointer(t, root, f.holder)["enum"]), fmt.Sprint(kept)) {
+				return checkResult{"mismatch", fmt.Sprintf("class fallback, but kept %s, not a member of the enum (given %s)", show(kept), show(given))}
+			}
+		case f.class == "fallback" && kept != f.fb:
+			return checkResult{"mismatch", fmt.Sprintf("class fallback to %q, but kept %s (given %s)", f.fb, show(kept), show(given))}
+		}
+	}
+	return checkResult{"ok", ""}
+}
+
+func show(v any) string {
+	b, _ := json.Marshal(v)
+	if len(b) > 80 {
+		return string(b[:80]) + "..."
+	}
+	return string(b)
+}
+
+// classTally counts what holding findings to the sanitizer came to, by derived class.
+type classTally struct {
+	findings, ok, shadowed, unobservable, mismatches int
+	byClass                                          map[string]int
+}
+
+// classifyBlock derives the class of every violation of a block and holds each to the sanitizer.
+func classifyBlock(t *testing.T, label string, sch *jsonschema.Schema, root map[string]any, data map[string]any, tally *classTally) []finding {
+	t.Helper()
+	fs := classifyViolations(t, sch, root, data)
+	for _, f := range fs {
+		r := checkFinding(t, root, data, f, fs)
+		tally.findings++
+		tally.byClass[f.class]++
+		switch r.status {
+		case "ok":
+			tally.ok++
+		case "shadowed":
+			tally.shadowed++
+		case "unobservable":
+			tally.unobservable++
+		default:
+			tally.mismatches++
+			t.Errorf("%s: %s: %s", label, f, r.detail)
+		}
+	}
+	return fs
+}
+
+func newTally() *classTally { return &classTally{byClass: map[string]int{}} }
+
+// chosenBlock is the block ParseFix reads: the last qualifying one that sanitizes to something.
+func chosenBlock(text string) (map[string]any, bool) {
+	for _, c := range candidateBlocks(pyfmt.Strip(text)) {
+		if _, v2, _, _ := ParseFix("```json\n"+c.block.body+"\n```", nil); len(v2) > 0 {
+			return c.data, true
+		}
+	}
+	return nil, false
+}
+
+// gapCases are the boundary cases the three gaps of the markers need beyond the per-node probes:
+// every enum node with a value of every JSON type, the confidence strings, and a number for every
+// string field.
+func gapCases(t *testing.T) map[string]map[string]any {
+	t.Helper()
+	cases := map[string]map[string]any{}
+	add := func(name string, mut func(a map[string]any)) {
+		a := deep(t, fullAnswer())
+		mut(a)
+		cases[name] = a
+	}
+	retrievalItem := func() map[string]any {
+		return map[string]any{"source": "k8s", "outcome": "empty", "scope": "pods in shop", "detail": "none"}
+	}
+	enums := []struct {
+		name string
+		set  func(a map[string]any, v any)
+	}{
+		{"rootCause.category", func(a map[string]any, v any) { a["rootCause"].(map[string]any)["category"] = v }},
+		{"rootCause.owner", func(a map[string]any, v any) { a["rootCause"].(map[string]any)["owner"] = v }},
+		{"ownerEvidence[].kind", func(a map[string]any, v any) {
+			a["rootCause"].(map[string]any)["ownerEvidence"].([]any)[0].(map[string]any)["kind"] = v
+		}},
+		{"sources[].type", func(a map[string]any, v any) { a["sources"].([]any)[0].(map[string]any)["type"] = v }},
+		{"retrieval[].source", func(a map[string]any, v any) {
+			it := retrievalItem()
+			it["source"] = v
+			a["retrieval"] = []any{it}
+		}},
+		{"retrieval[].outcome", func(a map[string]any, v any) {
+			it := retrievalItem()
+			it["outcome"] = v
+			a["retrieval"] = []any{it}
+		}},
+		{"applyAction.verb", func(a map[string]any, v any) {
+			a["howToFix"].(map[string]any)["applyAction"].(map[string]any)["verb"] = v
+		}},
+	}
+	values := map[string]any{"null": nil, "true": true, "false": false, "list": []any{"config"}, "object": map[string]any{"a": 1},
+		"int": 5, "float": 1.5, "empty": "", "blank": " ", "unknown": "zzz"}
+	for _, e := range enums {
+		for vn, v := range values {
+			add("enum "+e.name+" "+vn, func(a map[string]any) { e.set(a, v) })
+		}
+	}
+	// the confidence: strings that are not numbers, numbers that are not finite or not in [0,1]
+	for _, s := range []any{"high", "nan", "NaN", "inf", "-Infinity", "1e999", "-1e999", "85%", "", " ", "abc", "0x1p-2", "1_0",
+		"2", "-0.5", "100", "1e308", "1e5", "+1", "1.", " .5 ", "0.857", "1.0", ".5", "0"} {
+		add(fmt.Sprintf("confidence string %q", s), func(a map[string]any) { a["rootCause"].(map[string]any)["confidence"] = s })
+	}
+	for _, n := range []any{json.Number("1.5"), json.Number("-3"), json.Number("100"), json.Number("1e999"), json.Number("-1e999"),
+		json.Number("1e308"), json.Number("0.5"), json.Number("0"), json.Number("1"), true, nil, []any{0.5}} {
+		add(fmt.Sprintf("confidence %v", show(n)), func(a map[string]any) { a["rootCause"].(map[string]any)["confidence"] = n })
+	}
+	// a number, a boolean and a null where the parser reads a string
+	textPaths := [][]any{
+		{"analyzedResources", 0, "gvr"}, {"analyzedResources", 0, "name"}, {"analyzedResources", 0, "namespace"},
+		{"analyzedResources", 0, "whatWasRead"}, {"sources", 0, "ref"}, {"sources", 0, "excerpt"}, {"missingContext", 0},
+		{"assumptions", 0}, {"reasoningTrace", 0, "statement"}, {"rootCause", "statement"},
+		{"rootCause", "ownerEvidence", 0, "ref"}, {"rootCause", "ownerEvidence", 0, "note"},
+	}
+	retrievalText := []string{"scope", "detail"}
+	for _, v := range []any{5, 0, -3, 1.5, json.Number("1e999"), true, false, nil} {
+		for _, p := range textPaths {
+			add(fmt.Sprintf("text %v %v", p, show(v)), func(a map[string]any) { setAt(t, a, v, p...) })
+		}
+		for _, f := range retrievalText {
+			add(fmt.Sprintf("retrieval %s %s", f, show(v)), func(a map[string]any) {
+				it := retrievalItem()
+				it[f] = v
+				a["retrieval"] = []any{it}
+			})
+		}
+	}
+	return cases
+}
+
+func TestTheConsumersClassificationMatchesTheSanitizer(t *testing.T) {
+	root := schemaDoc(t)
+	sch := compileSchema(t, "")
+
+	t.Run("every boundary case of every node", func(t *testing.T) {
+		tally := newTally()
+		cases := nodeCases(t)
+		var names []string
+		for n := range cases {
+			names = append(names, n)
+		}
+		sort.Strings(names)
+		for _, n := range names {
+			c := cases[n]
+			for kindName, p := range map[string]*probe{"out of limit": c.invalid, "wrong type": &c.wrong} {
+				if p == nil || p.bad == nil {
+					continue
+				}
+				a := deep(t, fullAnswer())
+				p.bad(a)
+				label := n + " " + kindName
+				if fs := classifyBlock(t, label, sch, root, a, tally); len(fs) == 0 {
+					t.Errorf("%s: the schema reports no violation of the case", label)
+				}
+			}
+		}
+		t.Logf("per-node cases: %d violations classified, %d agree, %d shadowed by another, %d unobservable, %d mismatch; by class %v",
+			tally.findings, tally.ok, tally.shadowed, tally.unobservable, tally.mismatches, tally.byClass)
+	})
+
+	t.Run("the enum, confidence and number-in-a-string gaps", func(t *testing.T) {
+		tally := newTally()
+		cases := gapCases(t)
+		var names []string
+		for n := range cases {
+			names = append(names, n)
+		}
+		sort.Strings(names)
+		for _, n := range names {
+			classifyBlock(t, n, sch, root, cases[n], tally)
+		}
+		t.Logf("gap cases: %d cases, %d violations classified, %d agree, %d shadowed, %d unobservable, %d mismatch; by class %v",
+			len(cases), tally.findings, tally.ok, tally.shadowed, tally.unobservable, tally.mismatches, tally.byClass)
+	})
+
+	t.Run("every violation in the golden inputs' chosen blocks", func(t *testing.T) {
+		tally := newTally()
+		dump := os.Getenv("CLASSIFY_DUMP")
+		var lines []string
+		blocks, withViolations := 0, 0
+		for i, c := range golden.Load(t, "testdata/parse.json.gz") {
+			text, _ := c["text"].(string)
+			data, ok := chosenBlock(text)
+			if !ok {
+				continue
+			}
+			blocks++
+			fs := classifyBlock(t, fmt.Sprintf("case %d", i), sch, root, data, tally)
+			if len(fs) > 0 {
+				withViolations++
+			}
+			for _, f := range fs {
+				lines = append(lines, fmt.Sprintf("%d\t%s\t%s", i, strings.Join(f.value, "."), f.class))
+			}
+		}
+		if dump != "" {
+			if err := os.WriteFile(dump, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		t.Logf("golden: %d chosen blocks, %d with violations; %d violations classified, %d agree, %d shadowed by another, %d unobservable, %d mismatch; by class %v",
+			blocks, withViolations, tally.findings, tally.ok, tally.shadowed, tally.unobservable, tally.mismatches, tally.byClass)
+		if tally.findings == 0 {
+			t.Error("the golden corpus has no violation: the test checks nothing")
+		}
+	})
+}
+
+// Two divergences between the schema and the parser that the markers cannot express, pinned here so
+// they stay documented (the schema's description and docs/api.md name them): a value that differs
+// from an enum member only by case violates the case-sensitive enum, and the parser keeps it
+// lowercased; a numeric string whose digits alone overflow a double matches the finite-number
+// pattern, and the parser drops it.
+func TestTheClassificationDivergencesTheSchemaCannotExpress(t *testing.T) {
+	root := schemaDoc(t)
+	sch := compileSchema(t, "")
+	classOf := func(a map[string]any, path ...string) string {
+		for _, f := range classifyViolations(t, sch, root, a) {
+			if reflect.DeepEqual(f.value, path) {
+				return f.class
+			}
+		}
+		return ""
+	}
+	t.Run("a case variant of an enum member", func(t *testing.T) {
+		a := deep(t, fullAnswer())
+		a["rootCause"].(map[string]any)["category"] = "CAPACITY"
+		if got := classOf(a, "rootCause", "category"); got != "fallback" {
+			t.Errorf("the algorithm gives %q, want fallback (the case-sensitive enum)", got)
+		}
+		if got := sanitized(t, a)["rootCause"].(map[string]any)["category"]; got != "capacity" {
+			t.Errorf("the parser kept %v, want capacity (lowercased)", got)
+		}
+		a = deep(t, fullAnswer())
+		a["rootCause"].(map[string]any)["ownerEvidence"].([]any)[0].(map[string]any)["kind"] = "CONFIG"
+		if got := classOf(a, "rootCause", "ownerEvidence", "0", "kind"); got != "drop-parent" {
+			t.Errorf("the algorithm gives %q, want drop-parent", got)
+		}
+		if _, ok := sanitized(t, a)["rootCause"].(map[string]any)["ownerEvidence"]; !ok {
+			t.Error("the parser dropped an item whose kind differs from an enum member by case only")
+		}
+	})
+	t.Run("a numeric string that overflows a double through its digits", func(t *testing.T) {
+		a := deep(t, fullAnswer())
+		a["rootCause"].(map[string]any)["confidence"] = "1" + rep("0", 400)
+		if got := classOf(a, "rootCause", "confidence"); got != "coerce" {
+			t.Errorf("the algorithm gives %q, want coerce (the finite-number pattern)", got)
+		}
+		if _, ok := sanitized(t, a)["rootCause"].(map[string]any)["confidence"]; ok {
+			t.Error("the parser kept a confidence it reads as an infinity")
+		}
+	})
 }

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/krateo-platformops/alert-provider/main/docs/rca-answer.schema.json",
   "title": "Incident RCA structured answer",
-  "description": "The structured block the RCA agent (incident-agent) ends its answer with, as alert-provider's parser (internal/report/report.go, Parse) reads it. Extraction: the block must sit inside a ```json fence or a bare ``` fence (a fence with any other language is skipped); bare JSON in the prose is not parsed. FENCE LINES: a fence line must start at column 0 (an indented fence is prose) and have nothing after its optional language tag but spaces and tabs. A line such as ```json title=x is NOT a fence line: it neither opens nor closes a block, so every later fence pairs differently (fences are paired in order, opener then closer; an unpaired last fence is ignored) and a block after it can be lost. The block must decode to a JSON object that names at least one of analyzedResources, sources, missingContext, assumptions, reasoningTrace, rootCause or howToFix. When several blocks qualify, the LAST one wins, where qualifying means USABLE: a later block that is not JSON, is not an object, names none of those keys or sanitizes to nothing (every field unusable) does not shadow an earlier usable one; the last usable candidate wins, not the last block. No key is mandatory: every property is optional, and an answer with no usable block degrades to a prose-only report. VALIDATION MEANS DEGRADED, NOT REJECTED: the parser never fails. A value that does not validate against this schema is dropped, coerced or replaced by an enum fallback, as each property's description says; the rest of the answer is kept. Unknown keys, at every level, are dropped (the schema leaves additionalProperties open for that reason). A string field accepts a number too, which the parser writes as a string; the schema describes the string form. Strings are stripped of surrounding whitespace and an empty one is dropped. USABLE CONTENT is decided per field. A list reads at most its first 64 items (evidenceRefs 32) BEFORE unusable items are discarded, so a usable item at a later position is never seen, even when every earlier one was discarded (ownerEvidence is the exception: it reads every item and keeps the first 8 usable). A string is usable when non-empty after stripping; a number counts, as its string, but a boolean, null, list or object does not (rootCause.statement too). A field with no usable content is left out; rootCause needs a usable statement, and howToFix needs all three scripts (precondition, apply, verify) or it is dropped whole. The parser then bounds rootCause.confidence by the evidence the writer saw the agent retrieve (internal/report/policy.go), which this schema does not express. ON INVALID VALUES, MACHINE-READABLE: every property or list item that a sanitizer can reject or alter carries \"x-on-invalid\", the class of what the parser does with a value of the right type that breaks that node's own limit, enum, pattern or range: \"drop\" (the value or item is removed and the rest is kept; for a list, the items past the cap are never read), \"coerce\" (converted to a valid form: cut to its length limit, clamped, a number written as a string, a step renumbered), \"fallback\" (an out-of-enum value is replaced by the default named in the sibling \"x-fallback\"), or \"drop-parent\" (the invalid value makes its containing object unusable: an ownerEvidence item, or an applyAction; a bad howToFix script drops howToFix, the object that requires it). An empty string is dropped (minLength 1), whatever the node's class says. A SECOND keyword, \"x-on-wrong-type\", classifies a value of the WRONG TYPE (a list where a string is wanted, a string where an object is wanted, a boolean, null): it is carried by every property and list item the parser reads, with the same classes (\"drop\", \"coerce\", \"fallback\" with \"x-fallback\", \"drop-parent\"), and it is per node, not general: most nodes drop a value of the wrong type, but rootCause.statement drops rootCause, sources[].type and rootCause.owner and retrieval[].source and outcome fall back to their default, and reasoningTrace[].step is renumbered whatever it holds. A number is not a wrong type for a string field (it is written as its string, see $defs/text). The two keywords are independent: a node can coerce an out-of-limit value and drop a wrong-typed one (rootCause.confidence). A constraint that sits inside a conditional (if/then/else), where the object itself is not the node it breaks, carries x-on-invalid on the subschema that holds it (howToFix.applyAction: then and else, and the payload and resource they constrain). The keywords are annotations: validators ignore them.",
+  "description": "The structured block the RCA agent (incident-agent) ends its answer with, as alert-provider's parser (internal/report/report.go, Parse) reads it. Extraction: the block must sit inside a ```json fence or a bare ``` fence (a fence with any other language is skipped); bare JSON in the prose is not parsed. FENCE LINES: a fence line must start at column 0 (an indented fence is prose) and have nothing after its optional language tag but spaces and tabs. A line such as ```json title=x is NOT a fence line: it neither opens nor closes a block, so every later fence pairs differently (fences are paired in order, opener then closer; an unpaired last fence is ignored) and a block after it can be lost. The block must decode to a JSON object that names at least one of analyzedResources, sources, missingContext, assumptions, reasoningTrace, rootCause or howToFix. When several blocks qualify, the LAST one wins, where qualifying means USABLE: a later block that is not JSON, is not an object, names none of those keys or sanitizes to nothing (every field unusable) does not shadow an earlier usable one; the last usable candidate wins, not the last block. No key is mandatory: every property is optional, and an answer with no usable block degrades to a prose-only report. VALIDATION MEANS DEGRADED, NOT REJECTED: the parser never fails. A value that does not validate against this schema is dropped, coerced or replaced by an enum fallback, as each property's description says; the rest of the answer is kept. Unknown keys, at every level, are dropped (the schema leaves additionalProperties open for that reason). A string field accepts a number too, which the parser writes as a string; the schema describes the string form, so a number does not validate as given (it fails the field's number branch, class coerce). Strings are stripped of surrounding whitespace and an empty one is dropped. USABLE CONTENT is decided per field. A list reads at most its first 64 items (evidenceRefs 32) BEFORE unusable items are discarded, so a usable item at a later position is never seen, even when every earlier one was discarded (ownerEvidence is the exception: it reads every item and keeps the first 8 usable). A string is usable when non-empty after stripping; a number counts, as its string, but a boolean, null, list or object does not (rootCause.statement too). A field with no usable content is left out; rootCause needs a usable statement, and howToFix needs all three scripts (precondition, apply, verify) or it is dropped whole. The parser then bounds rootCause.confidence by the evidence the writer saw the agent retrieve (internal/report/policy.go), which this schema does not express. ON INVALID VALUES, MACHINE-READABLE: every property or list item that a sanitizer can reject or alter carries \"x-on-invalid\", the class of what the parser does with a value of the right type that breaks that node's own limit, enum, pattern or range: \"drop\" (the value or item is removed and the rest is kept; for a list, the items past the cap are never read), \"coerce\" (converted to a valid form: cut to its length limit, clamped, a number written as a string, a step renumbered), \"fallback\" (an out-of-enum value is replaced by the default named in the sibling \"x-fallback\"), or \"drop-parent\" (the invalid value makes its containing object unusable: an ownerEvidence item, or an applyAction; a bad howToFix script drops howToFix, the object that requires it). An empty string is dropped (minLength 1), whatever the node's class says. A SECOND keyword, \"x-on-wrong-type\", classifies a value of the WRONG TYPE (a list where a string is wanted, a string where an object is wanted, a boolean, null): it is carried by every property and list item the parser reads, with the same classes (\"drop\", \"coerce\", \"fallback\" with \"x-fallback\", \"drop-parent\"), and it is per node, not general: most nodes drop a value of the wrong type, but rootCause.statement drops rootCause, sources[].type and rootCause.owner and retrieval[].source and outcome fall back to their default, and reasoningTrace[].step is renumbered whatever it holds. A number is not a wrong type for a string field: it is written as its string, and the field's anyOf has a number branch of its own that marks it coerce (see $defs/text and $defs/numberAsString); a boolean is a wrong type. The two keywords are independent: a node can coerce an out-of-limit value and drop a wrong-typed one (rootCause.confidence). A constraint that sits inside a conditional (if/then/else), where the object itself is not the node it breaks, carries x-on-invalid on the subschema that holds it (howToFix.applyAction: then and else, and the payload and resource they constrain). The keywords are annotations: validators ignore them. CLASSIFICATION ALGORITHM, the one way to turn a violation into a class: validate the chosen block, and for each violation find the node it occurs at, the failing subschema with every subschema on the way to it (the property or list item, the $defs entry a $ref names, an anyOf, oneOf or allOf branch, a then or else). If the violation is a type failure, or the value is an empty string (a blank one counts: the parser strips first), or the node is an anyOf or oneOf in which no branch accepts the JSON type, the class is the node's x-on-wrong-type. Otherwise the class is the node's x-on-invalid. The marker a node gives is the deepest one on the way to the failing subschema, so within an anyOf, oneOf or allOf a branch's own marker takes precedence over its parent's (rootCause.confidence: a string that is not a finite number is dropped by the string branch, whatever the property says; a number in a string field is coerced by the number branch). A value that breaks several constraints gets the most severe class: drop-parent, then drop, then fallback, then coerce. What a class acts on: drop and coerce and fallback, the value; drop-parent, the object the value sits in (the node's own object for a then or else); a maxItems violation cuts the list to its cap. A fallback value is the node's x-fallback (retrieval[].source and outcome: a member of the enum derived from the words). internal/report/schema_test.go implements this algorithm and holds it to the sanitizer for every boundary case and every violation in the golden inputs. Two divergences are not expressible and stay: a value that differs from an enum member only by case (category, owner, ownerEvidence kind, retrieval source and outcome) violates the case-sensitive enum but is kept lowercased by the parser; and a numeric string whose digits alone overflow a double (a mantissa of over 300 digits) passes the finite-number pattern but is dropped.",
   "type": "object",
   "properties": {
     "analyzedResources": {
@@ -56,6 +56,7 @@
             "x-on-invalid": "fallback",
             "x-on-wrong-type": "fallback",
             "x-fallback": "object",
+            "type": "string",
             "enum": [
               "logs",
               "events",
@@ -93,6 +94,7 @@
             "x-on-invalid": "fallback",
             "x-on-wrong-type": "fallback",
             "x-fallback": "other",
+            "type": "string",
             "enum": [
               "k8s",
               "logs",
@@ -112,6 +114,7 @@
             "x-on-invalid": "fallback",
             "x-on-wrong-type": "fallback",
             "x-fallback": "success",
+            "type": "string",
             "enum": [
               "success",
               "denied",
@@ -120,11 +123,20 @@
             ]
           },
           "detail": {
-            "description": "What came back, for anything but a success, such as \"Forbidden: cannot list pods\". A string over 4096 characters is cut; an empty one is dropped from the agent's entry (the writer's own ledger lines may carry an empty detail, which this schema allows).",
+            "description": "What came back, for anything but a success, such as \"Forbidden: cannot list pods\". A string over 4096 characters is cut; an empty one is dropped from the agent's entry (the writer's own ledger lines may carry an empty detail, which this schema allows). A number is written as its string.",
             "x-on-invalid": "coerce",
             "x-on-wrong-type": "drop",
-            "type": "string",
-            "maxLength": 4096
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 4096,
+                "x-on-invalid": "coerce"
+              },
+              {
+                "$ref": "#/$defs/numberAsString",
+                "x-on-invalid": "coerce"
+              }
+            ]
           }
         },
         "x-on-wrong-type": "drop"
@@ -205,26 +217,49 @@
           "x-on-wrong-type": "drop-parent"
         },
         "confidence": {
-          "description": "A number, or a decimal string, in [0,1]. Out of range (x-on-invalid coerce): a finite number, or a string that parses as a finite number, outside [0,1] is clamped to 0 or 1, not dropped. Wrong type (x-on-wrong-type drop): a string that is not a number (\"high\", \"85%\"), a boolean, null, a list, an object, NaN and an infinity (as a number, or as \"nan\", \"inf\", \"1e999\" in any case) are dropped, and the confidence is left out. The parser writes it as a decimal string rounded to two places (\"0.85\", \"1\"), and then lowers it to the ceiling the retrieval evidence allows (never raises it).",
+          "description": "A number, or a decimal string, in [0,1]. The parser writes it as a decimal string rounded to two places (\"0.85\", \"1\"), then lowers it to the ceiling the retrieval evidence allows (never raises it). A finite number, or a string that parses as a finite number, outside [0,1] is clamped to 0 or 1, not dropped: it fails the range of the number branch or the second pattern of the string branch, each marked coerce. Anything else is dropped and the confidence is left out: a string that is not a number (\"high\", \"85%\", \"\"), a string that is NaN or an infinity in any case (\"nan\", \"inf\", \"-Infinity\") or overflows a double (\"1e999\"), a number that overflows a double (1e999), a boolean, null, a list or an object. A string that is not a finite number fails the string branch's first pattern, which is marked drop and, as a branch's own marker takes precedence over its parent's, is what the string branch gives. A string whose magnitude overflows a double through its digits alone (a mantissa of 300 digits) is the one case the patterns cannot tell from a finite one.",
           "x-on-invalid": "coerce",
           "x-on-wrong-type": "drop",
           "anyOf": [
             {
+              "description": "A number. Out of [0,1] it is clamped (coerce); one too large for a double (1e999) is read as no number and dropped.",
               "type": "number",
               "minimum": 0,
-              "maximum": 1
+              "maximum": 1,
+              "x-on-invalid": "coerce",
+              "allOf": [
+                {
+                  "description": "A number a double can hold.",
+                  "minimum": -1.7976931348623157e+308,
+                  "maximum": 1.7976931348623157e+308,
+                  "x-on-invalid": "drop"
+                }
+              ]
             },
             {
+              "description": "A decimal string. Not a finite number (\"high\", \"nan\", \"inf\", \"1e999\"): dropped. A finite number outside [0,1]: clamped.",
               "type": "string",
-              "pattern": "^\\s*(?:0(?:\\.[0-9]*)?|1(?:\\.0*)?|\\.[0-9]+)\\s*$"
+              "pattern": "^\\s*[+-]?(?:[0-9]+\\.?[0-9]*|\\.[0-9]+)(?:[eE](?:-[0-9]+|\\+?(?:[0-9]{1,2}|[12][0-9]{2}|30[0-8])))?\\s*$",
+              "x-on-invalid": "drop",
+              "allOf": [
+                {
+                  "description": "A finite number in [0,1], as the string form the parser writes.",
+                  "pattern": "^\\s*(?:0(?:\\.[0-9]*)?|1(?:\\.0*)?|\\.[0-9]+)\\s*$",
+                  "x-on-invalid": "coerce"
+                }
+              ]
             }
           ]
         },
         "category": {
-          "description": "The kind of cause. Compared after lowercasing; a value outside the enum is NOT dropped: it is written as \"other\". A missing category stays missing.",
+          "description": "The kind of cause. Compared after lowercasing; a value outside the enum is NOT dropped: it is written as \"other\", a number too (5 is \"5\", outside the enum). A missing category stays missing, and so does one that is not a string or a number (a boolean, null, a list, an object, or an empty string): x-on-wrong-type drop. A value that differs from an enum member only by case is kept lowercased by the parser, which the case-sensitive enum does not express.",
           "x-on-invalid": "fallback",
           "x-on-wrong-type": "drop",
           "x-fallback": "other",
+          "type": [
+            "string",
+            "number"
+          ],
           "enum": [
             "config",
             "capacity",
@@ -236,14 +271,20 @@
           ]
         },
         "owner": {
-          "description": "Who must act. Compared after lowercasing; a given value outside the enum, or one that is not a string, is written as \"unknown\" (x-on-invalid and x-on-wrong-type both fallback). A missing or null owner means \"not assessed\": neither owner nor ownerEvidence is written.",
+          "description": "Who must act. Compared after lowercasing; a given value outside the enum, or one that is not a string, is written as \"unknown\" (x-on-invalid and x-on-wrong-type both fallback). A missing or null owner means \"not assessed\": neither owner nor ownerEvidence is written, so a null validates. A value that differs from an enum member only by case is kept lowercased by the parser, which the case-sensitive enum does not express.",
           "x-on-invalid": "fallback",
           "x-on-wrong-type": "fallback",
           "x-fallback": "unknown",
+          "type": [
+            "string",
+            "number",
+            "null"
+          ],
           "enum": [
             "customer",
             "krateo",
-            "unknown"
+            "unknown",
+            null
           ]
         },
         "ownerEvidence": {
@@ -259,6 +300,7 @@
                 "description": "Compared after lowercasing; a value outside the enum drops the item.",
                 "x-on-invalid": "drop-parent",
                 "x-on-wrong-type": "drop-parent",
+                "type": "string",
                 "enum": [
                   "component",
                   "config",
@@ -267,20 +309,38 @@
                 ]
               },
               "ref": {
-                "description": "The object as group/Kind/namespace/name (kind trace: the trace id), 1 to 512 characters after stripping; an empty or longer ref drops the item.",
+                "description": "The object as group/Kind/namespace/name (kind trace: the trace id), 1 to 512 characters after stripping; an empty or longer ref drops the item. A number is written as its string.",
                 "x-on-invalid": "drop-parent",
                 "x-on-wrong-type": "drop-parent",
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 512
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 512,
+                    "x-on-invalid": "drop-parent"
+                  },
+                  {
+                    "$ref": "#/$defs/numberAsString",
+                    "x-on-invalid": "coerce"
+                  }
+                ]
               },
               "note": {
-                "description": "Why it points to the owner. An empty note is left out; one over 300 characters is cut.",
+                "description": "Why it points to the owner. An empty note is left out; one over 300 characters is cut. A number is written as its string.",
                 "x-on-invalid": "coerce",
                 "x-on-wrong-type": "drop",
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 300
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 300,
+                    "x-on-invalid": "coerce"
+                  },
+                  {
+                    "$ref": "#/$defs/numberAsString",
+                    "x-on-invalid": "coerce"
+                  }
+                ]
               }
             },
             "x-on-wrong-type": "drop"
@@ -328,6 +388,7 @@
               "description": "Exact match, lowercase. patch: payload is a JSON merge patch; create: payload is the whole new object; delete: no payload.",
               "x-on-invalid": "drop-parent",
               "x-on-wrong-type": "drop-parent",
+              "type": "string",
               "enum": [
                 "patch",
                 "create",
@@ -447,10 +508,24 @@
   },
   "$defs": {
     "text": {
-      "description": "A non-empty string after stripping, at most 4096 characters (longer is cut). A number is accepted and written as a string; any other type is a wrong type (see x-on-wrong-type on the node).",
-      "type": "string",
-      "minLength": 1,
-      "maxLength": 4096
+      "description": "A non-empty string after stripping, at most 4096 characters (longer is cut). A number is accepted by the parser and written as its string; the schema describes the string form, so a number does not validate as given: the second branch fails it, with its own x-on-invalid, coerce. Any other type, and an empty string, is a wrong type (see x-on-wrong-type on the node).",
+      "anyOf": [
+        {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096,
+          "x-on-invalid": "coerce"
+        },
+        {
+          "$ref": "#/$defs/numberAsString",
+          "x-on-invalid": "coerce"
+        }
+      ]
+    },
+    "numberAsString": {
+      "description": "A number where the parser reads a string. The parser writes it as its string (5 as \"5\", 1.5 as \"1.5\") and keeps the value, so a number is never wrong-typed there. The schema describes the string form, so this branch never validates: a number fails it, and the class is the x-on-invalid of the anyOf branch that refers to it (coerce). A boolean is not a number: it is a wrong type.",
+      "type": "number",
+      "not": {}
     },
     "script": {
       "description": "A bash script of at most 16384 characters after stripping, or a list of lines (strings) that is joined with newlines. Over the limit it is REJECTED, never cut, and that drops howToFix (rollback: left out alone). The parser stores it stripped, with one trailing newline.",
