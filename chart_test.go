@@ -275,3 +275,15 @@ func TestAnEmptyAgentURLReachesTheDeploymentAsSetAndEmpty(t *testing.T) {
 		}
 	}
 }
+
+// The provider is a single writer with no leader election, so a rolling update (two pods for a
+// while) could open a duplicate incident: the chart replaces the pod, never rolls it.
+func TestTheDeploymentRecreatesRatherThanRolls(t *testing.T) {
+	dep, _ := render(t)
+	if dep.Spec.Strategy.Type != appsv1.RecreateDeploymentStrategyType || dep.Spec.Strategy.RollingUpdate != nil {
+		t.Fatalf("strategy = %+v, want Recreate", dep.Spec.Strategy)
+	}
+	if dep.Spec.Replicas == nil || *dep.Spec.Replicas != 1 {
+		t.Fatalf("replicas = %v, want 1", dep.Spec.Replicas)
+	}
+}
