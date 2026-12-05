@@ -8,6 +8,10 @@ The Python implementation is gone from the tree; run this against the last commi
     python3 -m venv /tmp/venv && /tmp/venv/bin/pip install requests==2.32.3 pytest
     /tmp/venv/bin/python hack/golden/generate.py /tmp/alert-provider-py .
 
+NOTE: internal/report/testdata/parse.json.gz is no longer this script's raw output: its expectations carry the
+deliberate departures from Python (see internal/report/testdata/README.md). Regenerating it writes Python's output
+as the expectation, so the departures must be applied again.
+
 The inputs are those the Python test suite passes (recorded while it runs) plus seeded random ones
 built around each contract's edge cases.
 """
