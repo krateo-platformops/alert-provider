@@ -416,3 +416,16 @@ func TestA500IsStillAnError(t *testing.T) {
 	}
 	eq(t, "synced reason", h.get(k).GetCondition(prv1.TypeSynced).Reason, prv1.ReasonReconcileError)
 }
+
+// One poll interval reads the dashboard of each Alert by id, once, and never lists the dashboards:
+// the list was one GET per Alert per pass, since each pass builds a new client.
+// MUTATION: observe reading TileWhere through the dashboards list fails the zero-list count.
+func TestOnePollIntervalNeverListsTheDashboards(t *testing.T) {
+	const n = 6
+	h, _ := synced(t, n)
+
+	h.pass(1)
+	eq(t, "dashboard lists in one interval", h.api.Lists("dashboards"), 0)
+	eq(t, "dashboard reads in one interval", h.api.Gets("dashboards"), n)
+	eq(t, "writes", len(nonWebhookWrites(h.api)), 0)
+}

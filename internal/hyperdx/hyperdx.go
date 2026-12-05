@@ -54,7 +54,7 @@ var granularities = []struct {
 	{"1h", 3600}, {"2h", 7200}, {"6h", 21600}, {"12h", 43200}, {"1d", 86400},
 	{"2d", 172800}, {"7d", 604800}, {"30d", 2592000}}
 
-// Client calls one HyperDX. Its dashboard list is cached for its lifetime: a new Client serves
+// Client calls one HyperDX. Its dashboard reads are kept for its lifetime: a new Client serves
 // each reconcile, so a `where` comparison never reads an answer from an earlier one.
 type Client struct {
 	url        string
@@ -62,6 +62,8 @@ type Client struct {
 	http       *http.Client
 	dashboards []map[string]any
 	cached     bool
+	// byID are the dashboards read by id (nil: HyperDX answered 404).
+	byID map[string]map[string]any
 
 	// OnWrite, when set, is called after every write to the alerts or the dashboards (a dashboard
 	// PUT can delete the alerts on a replaced tile), whether it succeeded or not: a write that
@@ -597,8 +599,31 @@ func (c *Client) ListDashboards(ctx context.Context) ([]map[string]any, error) {
 	return c.dashboards, nil
 }
 
+// dashboard is one dashboard, read with GET /api/v2/dashboards/{id} once per Client; false when
+// HyperDX does not have it. A pass reads only the dashboard of the Alert it observes, instead of
+// listing every dashboard once per Alert.
+func (c *Client) dashboard(ctx context.Context, id string) (map[string]any, bool, error) {
+	if d, ok := c.byID[id]; ok {
+		return d, d != nil, nil
+	}
+	v, err := c.req(ctx, http.MethodGet, "/api/v2/dashboards/"+url.PathEscape(id), nil)
+	var d map[string]any
+	if err != nil {
+		if httpx.Code(err) != http.StatusNotFound {
+			return nil, false, err
+		}
+	} else {
+		d, _ = v.(map[string]any)
+	}
+	if c.byID == nil {
+		c.byID = map[string]map[string]any{}
+	}
+	c.byID[id] = d
+	return d, d != nil, nil
+}
+
 func (c *Client) invalidate() {
-	c.dashboards, c.cached = nil, false
+	c.dashboards, c.cached, c.byID = nil, false, nil
 }
 
 // tileFor is the single over-time tile, as both create and update send it. A create mints a new
@@ -630,14 +655,11 @@ func tileFor(name string, source map[string]any, sel Select, tileID string) map[
 // TileSelect is the live tile's select items, asRatio and groupBy, and its source id; false when
 // the dashboard is gone.
 func (c *Client) TileSelect(ctx context.Context, dashboardID string) (LiveTile, string, bool, error) {
-	ds, err := c.ListDashboards(ctx)
+	d, found, err := c.dashboard(ctx, dashboardID)
 	if err != nil {
 		return LiveTile{}, "", false, err
 	}
-	for _, d := range ds {
-		if ID(d) != dashboardID {
-			continue
-		}
+	if found {
 		t := tiles(d)
 		if len(t) == 0 {
 			return LiveTile{}, "", false, nil
@@ -671,14 +693,11 @@ func tiles(d map[string]any) []map[string]any {
 // spec.where lands on the dashboard tile, not the alert, which is why a where edit needs its own
 // comparison and its own push.
 func (c *Client) TileWhere(ctx context.Context, dashboardID string) (string, bool, error) {
-	ds, err := c.ListDashboards(ctx)
+	d, found, err := c.dashboard(ctx, dashboardID)
 	if err != nil {
 		return "", false, err
 	}
-	for _, d := range ds {
-		if ID(d) != dashboardID {
-			continue
-		}
+	if found {
 		t := tiles(d)
 		if len(t) == 0 {
 			return "", false, nil

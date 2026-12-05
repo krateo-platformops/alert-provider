@@ -23,6 +23,7 @@ type API struct {
 	stores     map[string]*store // webhooks, dashboards, alerts
 	writes     []Write
 	lists      map[string]int // GETs of each collection
+	gets       map[string]int // GETs of one document, by kind
 	n          int
 	series     []any
 	seriesReqs []map[string]any
@@ -65,7 +66,7 @@ func (s *store) del(id string) {
 
 // New starts the fake.
 func New() *API {
-	a := &API{stores: map[string]*store{}, lists: map[string]int{}}
+	a := &API{stores: map[string]*store{}, lists: map[string]int{}, gets: map[string]int{}}
 	for _, k := range []string{"webhooks", "dashboards", "alerts"} {
 		a.stores[k] = &store{docs: map[string]map[string]any{}}
 	}
@@ -138,6 +139,9 @@ func (a *API) serve(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet && id == "" {
 		a.lists[kind]++
 	}
+	if r.Method == http.MethodGet && id != "" {
+		a.gets[kind]++
+	}
 	if a.Fail != nil {
 		if code := a.Fail(r.Method, kind, id); code != 0 {
 			for k, v := range a.FailHeader {
@@ -170,6 +174,13 @@ func (a *API) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	s := a.stores[kind]
 	switch {
+	case r.Method == http.MethodGet && id != "":
+		// GET /api/v2/<kind>/{id}: the one document in the data envelope, 404 when absent.
+		if s.docs[id] == nil {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		reply(map[string]any{"data": clone(s.docs[id])})
 	case r.Method == http.MethodGet:
 		out := []any{}
 		for _, o := range s.order {
@@ -249,6 +260,15 @@ func (a *API) ClearLists() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.lists = map[string]int{}
+	a.gets = map[string]int{}
+}
+
+// Gets is how many times one document of kind was read (GET /api/v2/<kind>/{id}), failed answers
+// included; ClearLists forgets them with the lists.
+func (a *API) Gets(kind string) int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.gets[kind]
 }
 
 // SetGate sets Gate under the fake's lock, so a test can change it while requests are served.
