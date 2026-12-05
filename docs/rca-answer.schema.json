@@ -2,12 +2,13 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/krateo-platformops/alert-provider/main/docs/rca-answer.schema.json",
   "title": "Incident RCA structured answer",
-  "description": "The structured block the RCA agent (incident-agent) ends its answer with, as alert-provider's parser (internal/report/report.go, Parse) reads it. Extraction: the block must sit inside a ```json fence or a bare ``` fence (a fence with any other language is skipped); bare JSON in the prose is not parsed. FENCE LINES: a fence line must start at column 0 (an indented fence is prose) and have nothing after its optional language tag but spaces and tabs. A line such as ```json title=x is NOT a fence line: it neither opens nor closes a block, so every later fence pairs differently (fences are paired in order, opener then closer; an unpaired last fence is ignored) and a block after it can be lost. The block must decode to a JSON object that names at least one of analyzedResources, sources, missingContext, assumptions, reasoningTrace, rootCause or howToFix. When several blocks qualify, the LAST one wins, where qualifying means USABLE: a later block that is not JSON, is not an object, names none of those keys or sanitizes to nothing (every field unusable) does not shadow an earlier usable one; the last usable candidate wins, not the last block. No key is mandatory: every property is optional, and an answer with no usable block degrades to a prose-only report. VALIDATION MEANS DEGRADED, NOT REJECTED: the parser never fails. A value that does not validate against this schema is dropped, coerced or replaced by an enum fallback, as each property's description says; the rest of the answer is kept. Unknown keys, at every level, are dropped (the schema leaves additionalProperties open for that reason). A string field accepts a number too, which the parser writes as a string; the schema describes the string form. Strings are stripped of surrounding whitespace and an empty one is dropped. USABLE CONTENT is decided per field. A list reads at most its first 64 items (evidenceRefs 32) BEFORE unusable items are discarded, so a usable item at a later position is never seen, even when every earlier one was discarded (ownerEvidence is the exception: it reads every item and keeps the first 8 usable). A string is usable when non-empty after stripping; a number counts, as its string, but a boolean, null, list or object does not (rootCause.statement too). A field with no usable content is left out; rootCause needs a usable statement, and howToFix needs all three scripts (precondition, apply, verify) or it is dropped whole. The parser then bounds rootCause.confidence by the evidence the writer saw the agent retrieve (internal/report/policy.go), which this schema does not express. ON INVALID VALUES, MACHINE-READABLE: every property or list item that a sanitizer can reject or alter carries \"x-on-invalid\", the class of what the parser does with a value of the right type that breaks that node's own limit, enum, pattern or range: \"drop\" (the value or item is removed and the rest is kept; for a list, the items past the cap are never read), \"coerce\" (converted to a valid form: cut to its length limit, clamped, a number written as a string, a step renumbered), \"fallback\" (an out-of-enum value is replaced by the default named in the sibling \"x-fallback\"), or \"drop-parent\" (the invalid value makes its containing object unusable: an ownerEvidence item, or an applyAction; a bad howToFix script drops howToFix, the object that requires it). A value of the wrong type, or an empty string, is dropped, and the node's description says so where it differs. The keywords are annotations: validators ignore them.",
+  "description": "The structured block the RCA agent (incident-agent) ends its answer with, as alert-provider's parser (internal/report/report.go, Parse) reads it. Extraction: the block must sit inside a ```json fence or a bare ``` fence (a fence with any other language is skipped); bare JSON in the prose is not parsed. FENCE LINES: a fence line must start at column 0 (an indented fence is prose) and have nothing after its optional language tag but spaces and tabs. A line such as ```json title=x is NOT a fence line: it neither opens nor closes a block, so every later fence pairs differently (fences are paired in order, opener then closer; an unpaired last fence is ignored) and a block after it can be lost. The block must decode to a JSON object that names at least one of analyzedResources, sources, missingContext, assumptions, reasoningTrace, rootCause or howToFix. When several blocks qualify, the LAST one wins, where qualifying means USABLE: a later block that is not JSON, is not an object, names none of those keys or sanitizes to nothing (every field unusable) does not shadow an earlier usable one; the last usable candidate wins, not the last block. No key is mandatory: every property is optional, and an answer with no usable block degrades to a prose-only report. VALIDATION MEANS DEGRADED, NOT REJECTED: the parser never fails. A value that does not validate against this schema is dropped, coerced or replaced by an enum fallback, as each property's description says; the rest of the answer is kept. Unknown keys, at every level, are dropped (the schema leaves additionalProperties open for that reason). A string field accepts a number too, which the parser writes as a string; the schema describes the string form. Strings are stripped of surrounding whitespace and an empty one is dropped. USABLE CONTENT is decided per field. A list reads at most its first 64 items (evidenceRefs 32) BEFORE unusable items are discarded, so a usable item at a later position is never seen, even when every earlier one was discarded (ownerEvidence is the exception: it reads every item and keeps the first 8 usable). A string is usable when non-empty after stripping; a number counts, as its string, but a boolean, null, list or object does not (rootCause.statement too). A field with no usable content is left out; rootCause needs a usable statement, and howToFix needs all three scripts (precondition, apply, verify) or it is dropped whole. The parser then bounds rootCause.confidence by the evidence the writer saw the agent retrieve (internal/report/policy.go), which this schema does not express. ON INVALID VALUES, MACHINE-READABLE: every property or list item that a sanitizer can reject or alter carries \"x-on-invalid\", the class of what the parser does with a value of the right type that breaks that node's own limit, enum, pattern or range: \"drop\" (the value or item is removed and the rest is kept; for a list, the items past the cap are never read), \"coerce\" (converted to a valid form: cut to its length limit, clamped, a number written as a string, a step renumbered), \"fallback\" (an out-of-enum value is replaced by the default named in the sibling \"x-fallback\"), or \"drop-parent\" (the invalid value makes its containing object unusable: an ownerEvidence item, or an applyAction; a bad howToFix script drops howToFix, the object that requires it). An empty string is dropped (minLength 1), whatever the node's class says. A SECOND keyword, \"x-on-wrong-type\", classifies a value of the WRONG TYPE (a list where a string is wanted, a string where an object is wanted, a boolean, null): it is carried by every property and list item the parser reads, with the same classes (\"drop\", \"coerce\", \"fallback\" with \"x-fallback\", \"drop-parent\"), and it is per node, not general: most nodes drop a value of the wrong type, but rootCause.statement drops rootCause, sources[].type and rootCause.owner and retrieval[].source and outcome fall back to their default, and reasoningTrace[].step is renumbered whatever it holds. A number is not a wrong type for a string field (it is written as its string, see $defs/text). The two keywords are independent: a node can coerce an out-of-limit value and drop a wrong-typed one (rootCause.confidence). A constraint that sits inside a conditional (if/then/else), where the object itself is not the node it breaks, carries x-on-invalid on the subschema that holds it (howToFix.applyAction: then and else, and the payload and resource they constrain). The keywords are annotations: validators ignore them.",
   "type": "object",
   "properties": {
     "analyzedResources": {
       "description": "The Kubernetes objects the agent read this run. Items past the first 64 are never read (the cut comes before unusable items are discarded); a non-list value is dropped; an item that is not an object, or has none of its four fields as a non-empty string, is dropped; unknown item keys are dropped; wrong-typed item fields are dropped alone.",
       "x-on-invalid": "drop",
+      "x-on-wrong-type": "drop",
       "type": "array",
       "maxItems": 64,
       "items": {
@@ -16,37 +17,44 @@
           "gvr": {
             "$ref": "#/$defs/text",
             "description": "Group/version/resource, such as apps/v1/deployments. A string over 4096 characters is cut.",
-            "x-on-invalid": "coerce"
+            "x-on-invalid": "coerce",
+            "x-on-wrong-type": "drop"
           },
           "name": {
             "$ref": "#/$defs/text",
             "description": "The object's name.",
-            "x-on-invalid": "coerce"
+            "x-on-invalid": "coerce",
+            "x-on-wrong-type": "drop"
           },
           "namespace": {
             "$ref": "#/$defs/text",
             "description": "The object's namespace; leave it out for a cluster-scoped object (an empty string is dropped).",
-            "x-on-invalid": "coerce"
+            "x-on-invalid": "coerce",
+            "x-on-wrong-type": "drop"
           },
           "whatWasRead": {
             "$ref": "#/$defs/text",
             "description": "What the agent read from the object.",
-            "x-on-invalid": "coerce"
+            "x-on-invalid": "coerce",
+            "x-on-wrong-type": "drop"
           }
-        }
+        },
+        "x-on-wrong-type": "drop"
       }
     },
     "sources": {
       "description": "The evidence shown to people, numbered from 0 in this order, as reasoningTrace[].evidenceRefs cite it. Items past the first 64 are never read (the cut comes before unusable items are discarded); an item with neither a non-empty ref nor a non-empty excerpt is dropped whole.",
       "x-on-invalid": "drop",
+      "x-on-wrong-type": "drop",
       "type": "array",
       "maxItems": 64,
       "items": {
         "type": "object",
         "properties": {
           "type": {
-            "description": "The kind of evidence. A missing or other value (the match is case-sensitive) is NOT dropped: it is written as \"object\", so the evidence is kept.",
+            "description": "The kind of evidence. A missing, non-string or other value (the match is case-sensitive) is NOT dropped: it is written as \"object\", so the evidence is kept.",
             "x-on-invalid": "fallback",
+            "x-on-wrong-type": "fallback",
             "x-fallback": "object",
             "enum": [
               "logs",
@@ -58,19 +66,23 @@
           "ref": {
             "$ref": "#/$defs/text",
             "description": "For type object, <gvr>/<namespace>/<name>; otherwise what was searched, in plain words. A string over 4096 characters is cut.",
-            "x-on-invalid": "coerce"
+            "x-on-invalid": "coerce",
+            "x-on-wrong-type": "drop"
           },
           "excerpt": {
             "$ref": "#/$defs/text",
             "description": "The verbatim line that matters. A string over 4096 characters is cut (the prompt asks for about 200).",
-            "x-on-invalid": "coerce"
+            "x-on-invalid": "coerce",
+            "x-on-wrong-type": "drop"
           }
-        }
+        },
+        "x-on-wrong-type": "drop"
       }
     },
     "retrieval": {
       "description": "The agent's own ledger of what each read it tried returned. It is not stored as given: it feeds the evidence policy, which merges it with the writer's tool-result ledger, lets the worst outcome per evidence class govern and may cap rootCause.confidence. Items past the first 64 are never read (the cut comes before unusable items are discarded); an item that is not an object is dropped.",
       "x-on-invalid": "drop",
+      "x-on-wrong-type": "drop",
       "type": "array",
       "maxItems": 64,
       "items": {
@@ -79,6 +91,7 @@
           "source": {
             "description": "The evidence class of the read. A missing or other value is NOT dropped: the class is derived from the words of source, scope and detail (k8s, logs, metrics, repo, else other). The match is case-insensitive.",
             "x-on-invalid": "fallback",
+            "x-on-wrong-type": "fallback",
             "x-fallback": "other",
             "enum": [
               "k8s",
@@ -91,11 +104,13 @@
           "scope": {
             "$ref": "#/$defs/text",
             "description": "What was read, such as \"pods in krateo-system\". A string over 4096 characters is cut.",
-            "x-on-invalid": "coerce"
+            "x-on-invalid": "coerce",
+            "x-on-wrong-type": "drop"
           },
           "outcome": {
             "description": "What came back. A missing or other value is NOT taken as success: the outcome is re-derived from the words of the value and of detail (denied, errored, empty, else success). The match is case-insensitive.",
             "x-on-invalid": "fallback",
+            "x-on-wrong-type": "fallback",
             "x-fallback": "success",
             "enum": [
               "success",
@@ -107,35 +122,42 @@
           "detail": {
             "description": "What came back, for anything but a success, such as \"Forbidden: cannot list pods\". A string over 4096 characters is cut; an empty one is dropped from the agent's entry (the writer's own ledger lines may carry an empty detail, which this schema allows).",
             "x-on-invalid": "coerce",
+            "x-on-wrong-type": "drop",
             "type": "string",
             "maxLength": 4096
           }
-        }
+        },
+        "x-on-wrong-type": "drop"
       }
     },
     "missingContext": {
       "description": "What the agent could NOT see. Items past the first 64 are never read (the cut comes before unusable items are discarded), as is any item that is not a non-empty string or number. The parser may append its own lines (evidence gaps, a missing howToFix or rollback or applyAction).",
       "x-on-invalid": "drop",
+      "x-on-wrong-type": "drop",
       "type": "array",
       "maxItems": 64,
       "items": {
         "$ref": "#/$defs/text",
-        "x-on-invalid": "coerce"
+        "x-on-invalid": "coerce",
+        "x-on-wrong-type": "drop"
       }
     },
     "assumptions": {
       "description": "What the agent assumed because of the gaps. Items past the first 64 are never read (the cut comes before unusable items are discarded), as is any item that is not a non-empty string or number.",
       "x-on-invalid": "drop",
+      "x-on-wrong-type": "drop",
       "type": "array",
       "maxItems": 64,
       "items": {
         "$ref": "#/$defs/text",
-        "x-on-invalid": "coerce"
+        "x-on-invalid": "coerce",
+        "x-on-wrong-type": "drop"
       }
     },
     "reasoningTrace": {
       "description": "The ordered reasoning. Items past the first 64 are never read (the cut comes before unusable items are discarded); an item that is not an object, or has no non-empty statement, is dropped whole. The kept steps are renumbered 1..N in the order given.",
       "x-on-invalid": "drop",
+      "x-on-wrong-type": "drop",
       "type": "array",
       "maxItems": 64,
       "items": {
@@ -144,40 +166,48 @@
           "step": {
             "description": "IGNORED by the parser: steps are renumbered 1..N in the order given, whatever this says.",
             "x-on-invalid": "coerce",
+            "x-on-wrong-type": "coerce",
             "type": "integer",
             "minimum": 1
           },
           "statement": {
             "$ref": "#/$defs/text",
             "description": "One reasoning step. A string over 4096 characters is cut.",
-            "x-on-invalid": "coerce"
+            "x-on-invalid": "coerce",
+            "x-on-wrong-type": "drop-parent"
           },
           "evidenceRefs": {
             "description": "0-based indices into sources. Only the first 32 entries are read, before unusable ones are discarded; an entry that is not a number, is not a whole number (1.0 counts as 1) or is not below the number of sources kept is dropped alone, and the step is kept without that citation. An empty list is kept (the prompt asks for at least one; the parser does not require it).",
             "x-on-invalid": "drop",
+            "x-on-wrong-type": "drop",
             "type": "array",
             "maxItems": 32,
             "items": {
               "type": "integer",
               "minimum": 0,
-              "x-on-invalid": "drop"
+              "x-on-invalid": "drop",
+              "x-on-wrong-type": "drop"
             }
           }
-        }
+        },
+        "x-on-wrong-type": "drop"
       }
     },
     "rootCause": {
       "description": "The root cause. The whole object is dropped unless statement is a non-empty string or number; unknown keys are dropped.",
+      "x-on-wrong-type": "drop",
       "type": "object",
       "properties": {
         "statement": {
           "$ref": "#/$defs/text",
           "description": "What broke and why. A number counts (written as its string); a boolean, null, list or object does not, and without a usable statement the whole rootCause is dropped. A string over 4096 characters is cut (the prompt asks for about 30 words).",
-          "x-on-invalid": "coerce"
+          "x-on-invalid": "coerce",
+          "x-on-wrong-type": "drop-parent"
         },
         "confidence": {
-          "description": "A number, or a decimal string, in [0,1]. A finite number or string that parses as a number outside [0,1] is clamped to 0 or 1, not dropped; anything else is dropped, including NaN and infinity (\"nan\", \"inf\", in any case). The parser writes it as a decimal string (\"0.85\", \"1\"), and then lowers it to the ceiling the retrieval evidence allows (never raises it).",
+          "description": "A number, or a decimal string, in [0,1]. Out of range (x-on-invalid coerce): a finite number, or a string that parses as a finite number, outside [0,1] is clamped to 0 or 1, not dropped. Wrong type (x-on-wrong-type drop): a string that is not a number (\"high\", \"85%\"), a boolean, null, a list, an object, NaN and an infinity (as a number, or as \"nan\", \"inf\", \"1e999\" in any case) are dropped, and the confidence is left out. The parser writes it as a decimal string rounded to two places (\"0.85\", \"1\"), and then lowers it to the ceiling the retrieval evidence allows (never raises it).",
           "x-on-invalid": "coerce",
+          "x-on-wrong-type": "drop",
           "anyOf": [
             {
               "type": "number",
@@ -193,6 +223,7 @@
         "category": {
           "description": "The kind of cause. Compared after lowercasing; a value outside the enum is NOT dropped: it is written as \"other\". A missing category stays missing.",
           "x-on-invalid": "fallback",
+          "x-on-wrong-type": "drop",
           "x-fallback": "other",
           "enum": [
             "config",
@@ -205,8 +236,9 @@
           ]
         },
         "owner": {
-          "description": "Who must act. Compared after lowercasing; a given value outside the enum (or one that is not a string) is written as \"unknown\". A missing or null owner means \"not assessed\": neither owner nor ownerEvidence is written.",
+          "description": "Who must act. Compared after lowercasing; a given value outside the enum, or one that is not a string, is written as \"unknown\" (x-on-invalid and x-on-wrong-type both fallback). A missing or null owner means \"not assessed\": neither owner nor ownerEvidence is written.",
           "x-on-invalid": "fallback",
+          "x-on-wrong-type": "fallback",
           "x-fallback": "unknown",
           "enum": [
             "customer",
@@ -217,6 +249,7 @@
         "ownerEvidence": {
           "description": "What owner rests on. Read only when an owner is given. Kept: the first 8 items that pass; a value that is not a list is dropped whole; an item that is not an object, has a kind outside the enum, or has no ref or a ref over 512 characters is dropped (and does not count toward the 8); a note over 300 characters is cut.",
           "x-on-invalid": "drop",
+          "x-on-wrong-type": "drop",
           "type": "array",
           "maxItems": 8,
           "items": {
@@ -225,6 +258,7 @@
               "kind": {
                 "description": "Compared after lowercasing; a value outside the enum drops the item.",
                 "x-on-invalid": "drop-parent",
+                "x-on-wrong-type": "drop-parent",
                 "enum": [
                   "component",
                   "config",
@@ -235,6 +269,7 @@
               "ref": {
                 "description": "The object as group/Kind/namespace/name (kind trace: the trace id), 1 to 512 characters after stripping; an empty or longer ref drops the item.",
                 "x-on-invalid": "drop-parent",
+                "x-on-wrong-type": "drop-parent",
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 512
@@ -242,11 +277,13 @@
               "note": {
                 "description": "Why it points to the owner. An empty note is left out; one over 300 characters is cut.",
                 "x-on-invalid": "coerce",
+                "x-on-wrong-type": "drop",
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 300
               }
-            }
+            },
+            "x-on-wrong-type": "drop"
           }
         }
       }
@@ -254,36 +291,43 @@
     "howToFix": {
       "description": "The fix as bash scripts. precondition, apply and verify are all required or the whole howToFix is dropped (the rest of the report is kept, and a line is added to missingContext); rollback and applyAction are each kept when usable and otherwise left out alone, with a missingContext line. Other keys are dropped. The writer also checks each script (it parses as bash, its jq programs parse, a precondition or verify reads the Alert CR only guarded, no .core kind suffix); a refused script drops howToFix the same way, which this schema does not express.",
       "x-on-invalid": "drop",
+      "x-on-wrong-type": "drop",
       "type": "object",
       "properties": {
         "precondition": {
           "$ref": "#/$defs/script",
           "description": "Holds (exit 1) while the incident does. Run by the controller in a read-only sandbox.",
-          "x-on-invalid": "drop-parent"
+          "x-on-invalid": "drop-parent",
+          "x-on-wrong-type": "drop-parent"
         },
         "apply": {
           "$ref": "#/$defs/script",
           "description": "The corrective write, run by a human.",
-          "x-on-invalid": "drop-parent"
+          "x-on-invalid": "drop-parent",
+          "x-on-wrong-type": "drop-parent"
         },
         "verify": {
           "$ref": "#/$defs/script",
           "description": "Exit 0 once the fix worked. Run by the controller in the sandbox.",
-          "x-on-invalid": "drop-parent"
+          "x-on-invalid": "drop-parent",
+          "x-on-wrong-type": "drop-parent"
         },
         "rollback": {
           "$ref": "#/$defs/script",
           "description": "Undoes apply. Optional: an unusable one is left out alone.",
-          "x-on-invalid": "drop"
+          "x-on-invalid": "drop",
+          "x-on-wrong-type": "drop"
         },
         "applyAction": {
           "description": "Apply as ONE Kubernetes API write, for the portal's Apply button. Optional: a missing value, null or {} means none; one that is not usable is left out alone (with a missingContext line) and the three scripts are kept. It is kept only alongside the three scripts.",
           "x-on-invalid": "drop",
+          "x-on-wrong-type": "drop",
           "type": "object",
           "properties": {
             "verb": {
               "description": "Exact match, lowercase. patch: payload is a JSON merge patch; create: payload is the whole new object; delete: no payload.",
               "x-on-invalid": "drop-parent",
+              "x-on-wrong-type": "drop-parent",
               "enum": [
                 "patch",
                 "create",
@@ -293,6 +337,7 @@
             "apiVersion": {
               "description": "v1 or <group>/<version>; a Krateo composition's version is dashed (composition.krateo.io/v1-12-36). At most 128 characters.",
               "x-on-invalid": "drop-parent",
+              "x-on-wrong-type": "drop-parent",
               "type": "string",
               "maxLength": 128,
               "pattern": "^([a-z0-9]([-a-z0-9.]*[a-z0-9])?/)?v[0-9]+((alpha|beta)[0-9]+|(-[0-9]+)+)?\\n?$"
@@ -300,6 +345,7 @@
             "resource": {
               "description": "The lowercase plural, such as deployments. At most 63 characters. For a delete it is never namespaces, nodes or customresourcedefinitions.",
               "x-on-invalid": "drop-parent",
+              "x-on-wrong-type": "drop-parent",
               "type": "string",
               "maxLength": 63,
               "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?\\n?$"
@@ -307,6 +353,7 @@
             "namespace": {
               "description": "The target's namespace; absent, null or \"\" for a cluster-scoped object. At most 63 characters.",
               "x-on-invalid": "drop-parent",
+              "x-on-wrong-type": "drop-parent",
               "anyOf": [
                 {
                   "type": "null"
@@ -324,12 +371,14 @@
             "name": {
               "description": "The target's name (for create, the new object's). At most 253 characters.",
               "x-on-invalid": "drop-parent",
+              "x-on-wrong-type": "drop-parent",
               "type": "string",
               "maxLength": 253,
               "pattern": "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?\\n?$"
             },
             "payload": {
-              "description": "An object. Required and non-empty for patch and create, absent or {} for delete. Serialized, at most 16384 characters (not expressible here). For create, its apiVersion, kind (a string) and metadata.name must match the target, and metadata.namespace the namespace (not expressible here).",
+              "description": "An object. Required and non-empty for patch and create (the conditionals below), absent or {} for delete (the parser also reads null as absent, which type object does not accept). Of any other type it makes the applyAction unusable, whatever the verb. Serialized, at most 16384 characters (not expressible here). For create, its apiVersion, kind (a string) and metadata.name must match the target, and metadata.namespace the namespace (not expressible here).",
+              "x-on-wrong-type": "drop-parent",
               "type": "object"
             }
           },
@@ -354,9 +403,13 @@
               "then": {
                 "properties": {
                   "payload": {
+                    "description": "A delete takes no payload: a non-empty payload leaves the applyAction out (null and {} are none).",
+                    "x-on-invalid": "drop-parent",
                     "maxProperties": 0
                   },
                   "resource": {
+                    "description": "For a delete the resource is never namespaces, nodes or customresourcedefinitions: one of those leaves the applyAction out.",
+                    "x-on-invalid": "drop-parent",
                     "not": {
                       "enum": [
                         "namespaces",
@@ -368,11 +421,15 @@
                 }
               },
               "else": {
+                "description": "A patch or create needs a payload: without one the applyAction is left out.",
+                "x-on-invalid": "drop-parent",
                 "required": [
                   "payload"
                 ],
                 "properties": {
                   "payload": {
+                    "description": "A patch's JSON merge patch or a create's whole new object: an empty payload leaves the applyAction out.",
+                    "x-on-invalid": "drop-parent",
                     "minProperties": 1
                   }
                 }
@@ -390,7 +447,7 @@
   },
   "$defs": {
     "text": {
-      "description": "A non-empty string after stripping, at most 4096 characters (longer is cut). A number is accepted and written as a string; any other type drops the value.",
+      "description": "A non-empty string after stripping, at most 4096 characters (longer is cut). A number is accepted and written as a string; any other type is a wrong type (see x-on-wrong-type on the node).",
       "type": "string",
       "minLength": 1,
       "maxLength": 4096

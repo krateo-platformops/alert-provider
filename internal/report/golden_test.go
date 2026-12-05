@@ -1,19 +1,43 @@
 package report
 
 import (
-	"math"
-	"regexp"
-	"strings"
+	"encoding/json"
 	"testing"
 
 	"github.com/krateo-platformops/alert-provider/internal/golden"
-	"github.com/krateo-platformops/alert-provider/internal/pyfmt"
 )
 
-// TestParseMatchesPython holds Parse to the Python implementation's output on the inputs its test
-// suite passed and on seeded random ones (hack/golden/generate.py).
-func TestParseMatchesPython(t *testing.T) {
+// The deliberate departures from the Python implementation's output, as the corpus names them
+// (testdata/README.md). The corpus holds the expected output of the CURRENT behavior; a case that
+// departs from the Python output says why and keeps what Python gave under "python".
+const (
+	departCategory  = "rootCause.category fitted to the Incident CRD enum (lowercased, or other)"
+	departNonFinite = "non-finite rootCause.confidence dropped (Python clamped an infinity and kept nan)"
+)
+
+// documentedDepartures is the set of departures, and how many corpus cases carry each. The set is
+// closed: a case with any other departure, or a count that moved, fails the test, so a new
+// departure is a deliberate, documented change to the corpus and to this table.
+var documentedDepartures = map[string]int{
+	departCategory:                          247,
+	departNonFinite:                         11,
+	departCategory + "; " + departNonFinite: 21,
+}
+
+// TestParseMatchesTheCorpus holds Parse to the expected output recorded in testdata/parse.json.gz:
+// the Python implementation's output on the inputs its test suite passed and on seeded random ones
+// (hack/golden/generate.py), with the documented departures applied. Expectations are read from
+// the file alone.
+func TestParseMatchesTheCorpus(t *testing.T) {
+	departures := map[string]int{}
 	for i, c := range golden.Load(t, "testdata/parse.json.gz") {
+		for k := range c {
+			switch k {
+			case "text", "ledger", "prose", "v2", "departure", "python":
+			default:
+				t.Errorf("case %d: unknown field %q", i, k)
+			}
+		}
 		text, _ := c["text"].(string)
 		var ledger []ToolResult
 		if l, ok := c["ledger"].([]any); ok {
@@ -27,78 +51,69 @@ func TestParseMatchesPython(t *testing.T) {
 		}
 		prose, v2 := Parse(text, ledger)
 		wantProse, _ := c["prose"].(string)
-		want := fittedToTheCRD(c["v2"])
-		if nonFiniteConfidence(text) {
-			wantProse = dropConfidence(want, wantProse)
-		}
 		if prose != wantProse {
 			t.Errorf("case %d: prose\n got %q\nwant %q\ntext %q", i, prose, wantProse, text)
 		}
-		if d := golden.Diff(want, v2); d != "" {
-			t.Errorf("case %d: fields (-python +go):\n%s\ntext %q", i, d, text)
+		if d := golden.Diff(c["v2"], v2); d != "" {
+			t.Errorf("case %d: fields (-want +go):\n%s\ntext %q", i, d, text)
 		}
-	}
-}
 
-// fittedToTheCRD is the Python implementation's fields with the one deliberate departure from it:
-// the root cause's category is fitted to incident-provider 0.10.0's Incident CRD, an enum (see
-// rootCause). The corpus inputs carry no owner, so no root cause gets one (not assessed). It edits
-// the case in place: each test loads its own corpus.
-func fittedToTheCRD(v any) any {
-	v2, _ := v.(map[string]any)
-	rc, ok := v2["rootCause"].(map[string]any)
-	if !ok {
-		return v
-	}
-	if c, ok := rc["category"].(string); ok {
-		if contains(categories, strings.ToLower(c)) {
-			rc["category"] = strings.ToLower(c)
-		} else {
-			rc["category"] = categoryOther
-		}
-	}
-	return v2
-}
-
-// nonFiniteConfidence says the answer's last usable block gives rootCause.confidence as a NaN or an
-// infinity (a number, or a string such as "inf" or "1e999"). The Python implementation clamped an
-// infinity to 0 or 1 and kept "nan"; Parse deliberately drops them (a departure from the corpus,
-// like the category fit above), so the expected fields lose the confidence.
-func nonFiniteConfidence(text string) bool {
-	for _, c := range candidateBlocks(pyfmt.Strip(text)) {
-		rc, _ := c.data["rootCause"].(map[string]any)
-		if _, usable := obj(rc, "statement")["statement"]; !usable {
+		// A departure is named and keeps what the Python implementation gave, and the other way
+		// round: a case that carries Python's output differs from it.
+		departure, hasDeparture := c["departure"].(string)
+		py, hasPython := c["python"].(map[string]any)
+		if hasDeparture != hasPython {
+			t.Errorf("case %d: departure (%v) and python (%v) go together", i, hasDeparture, hasPython)
 			continue
 		}
-		var f float64
-		switch x := rc["confidence"].(type) {
-		case string:
-			f, _ = pyfmt.Float(pyfmt.Strip(x))
-		case float64:
-			f = x
-		default:
-			if n, ok := x.(interface{ String() string }); ok {
-				f, _ = pyfmt.Float(n)
-			}
+		if !hasDeparture {
+			continue
 		}
-		return math.IsNaN(f) || math.IsInf(f, 0)
+		departures[departure]++
+		pyProse, _ := py["prose"].(string)
+		if _, ok := py["v2"]; !ok {
+			t.Errorf("case %d: python has no v2", i)
+		}
+		if pyProse == wantProse && golden.Diff(py["v2"], c["v2"]) == "" {
+			t.Errorf("case %d: departs from Python (%q) and gives the same output", i, departure)
+		}
 	}
-	return false
+	for reason, n := range departures {
+		if _, ok := documentedDepartures[reason]; !ok {
+			t.Errorf("%d cases depart for an undocumented reason: %q", n, reason)
+		}
+	}
+	for reason, want := range documentedDepartures {
+		if departures[reason] != want {
+			t.Errorf("departure %q: %d cases, documented %d", reason, departures[reason], want)
+		}
+	}
 }
 
-// boundedSentence is the banner's "Confidence bounded to 0.4 (the analysis declared 1)." clause,
-// which exists only when a confidence was declared.
-var boundedSentence = regexp.MustCompile(` Confidence bounded to [0-9.]+ \(the analysis declared [^)]*\)\.`)
-
-// dropConfidence removes what the dropped confidence takes with it from the expected output: the
-// root cause's confidence, the evidence's declaredConfidence and the banner's bounded-to clause.
-func dropConfidence(v any, prose string) string {
-	v2, _ := v.(map[string]any)
-	if rc, ok := v2["rootCause"].(map[string]any); ok {
-		delete(rc, "confidence")
+// The departures touch the fields they name and no other: in a departing case, what Python gave
+// and what the corpus expects agree outside rootCause.category, rootCause.confidence and the
+// evidence's declaredConfidence.
+func TestOnlyTheDocumentedFieldsDepart(t *testing.T) {
+	strip := func(v any) any {
+		b, _ := json.Marshal(v)
+		var m map[string]any
+		_ = json.Unmarshal(b, &m)
+		if rc, ok := m["rootCause"].(map[string]any); ok {
+			delete(rc, "category")
+			delete(rc, "confidence")
+		}
+		if ev, ok := m["evidence"].(map[string]any); ok {
+			delete(ev, "declaredConfidence")
+		}
+		return m
 	}
-	if ev, ok := v2["evidence"].(map[string]any); ok {
-		delete(ev, "declaredConfidence")
+	for i, c := range golden.Load(t, "testdata/parse.json.gz") {
+		py, ok := c["python"].(map[string]any)
+		if !ok {
+			continue
+		}
+		if d := golden.Diff(strip(py["v2"]), strip(c["v2"])); d != "" {
+			t.Errorf("case %d: fields other than category, confidence and declaredConfidence depart from Python:\n%s", i, d)
+		}
 	}
-	return boundedSentence.ReplaceAllString(prose, "")
 }

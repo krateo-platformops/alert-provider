@@ -460,6 +460,19 @@ func TestSchemaAndSanitizerAgreeOnEveryEnumAndLimit(t *testing.T) {
 		})},
 		{name: "a patch without a payload is left out", key: "howToFix", keep: false, mut: actionOf(func(x map[string]any) { delete(x, "payload") })},
 		{name: "a patch with an empty payload is left out", key: "howToFix", keep: false, mut: actionOf(func(x map[string]any) { x["payload"] = map[string]any{} })},
+		// the conditional's boundaries: a delete takes at most an empty payload, anything else at least one key
+		{name: "a delete with an empty payload is kept, without it", key: "howToFix", keep: true, same: sameWithoutEmptyPayload,
+			mut: actionOf(func(x map[string]any) { x["verb"] = "delete"; x["payload"] = map[string]any{} })},
+		{name: "a delete with a one-key payload is left out", key: "howToFix", keep: false,
+			mut: actionOf(func(x map[string]any) { x["verb"] = "delete"; x["payload"] = map[string]any{"a": 1} })},
+		{name: "a patch with a one-key payload", key: "howToFix", keep: true,
+			mut: actionOf(func(x map[string]any) { x["payload"] = map[string]any{"a": 1} })},
+		{name: "a create with an empty payload is left out", key: "howToFix", keep: false,
+			mut: actionOf(func(x map[string]any) { x["verb"] = "create"; x["payload"] = map[string]any{} })},
+		{name: "a patch whose payload is a list is left out", key: "howToFix", keep: false,
+			mut: actionOf(func(x map[string]any) { x["payload"] = []any{"a"} })},
+		{name: "a delete whose payload is a string is left out", key: "howToFix", keep: false,
+			mut: actionOf(func(x map[string]any) { x["verb"] = "delete"; x["payload"] = "x" })},
 		{name: "a dashed composition apiVersion", key: "howToFix", keep: true, mut: actionOf(func(x map[string]any) { x["apiVersion"] = "composition.krateo.io/v1-12-36" })},
 		{name: "apiVersion v1", key: "howToFix", keep: true, mut: actionOf(func(x map[string]any) { x["apiVersion"] = "v1" })},
 		{name: "apiVersion at 128", key: "howToFix", keep: true, mut: actionOf(func(x map[string]any) { x["apiVersion"] = rep("a", 125) + "/v1" })},
@@ -1056,22 +1069,110 @@ func TestParserBehaviorsTheSchemaDescriptionStates(t *testing.T) {
 	})
 }
 
-// --- x-on-invalid: what the parser does with an invalid value, machine-readable ---
+// --- x-on-invalid and x-on-wrong-type: what the parser does with a bad value, machine-readable ---
+//
+// Two keywords, because one marker cannot say both what happens to a value of the right type that
+// breaks the node's limit (x-on-invalid) and what happens to a value of the wrong type
+// (x-on-wrong-type). The tests below hold both to the sanitizer, on every subschema.
 
-// constraintKeys are the keywords that make a node something a sanitizer can reject or alter.
-var constraintKeys = []string{"enum", "const", "maxLength", "minLength", "maxItems", "minItems", "minimum", "maximum", "pattern", "required"}
+// constraintKeys are the keywords that make a node something a sanitizer can reject or alter. A
+// type is not one: a wrong type is x-on-wrong-type's business.
+var constraintKeys = []string{"enum", "const", "maxLength", "minLength", "maxItems", "minItems", "minimum", "maximum",
+	"exclusiveMinimum", "exclusiveMaximum", "multipleOf", "uniqueItems", "minProperties", "maxProperties", "pattern", "required"}
 
-var onInvalidClasses = []string{"drop", "coerce", "fallback", "drop-parent"}
+var markerClasses = []string{"drop", "coerce", "fallback", "drop-parent"}
 
-// schemaNode is a property or list item of the schema, by its path ("rootCause.owner",
-// "sources[].type"), with the JSON pointer of it.
-type schemaNode struct {
+// subschema is one subschema of the schema, by its path ("rootCause.owner", "sources[].type",
+// "howToFix.applyAction.allOf[0].then.payload") and the JSON pointer of it.
+type subschema struct {
 	path, pointer string
 	node          map[string]any
+	// kind: "slot" (a property, list item or additionalProperties value: where a value sits), "if",
+	// "then", "else", "branch" (an allOf, anyOf, oneOf or not subschema) or "def" ($defs).
+	kind string
+	// primary: a slot reached through properties and items alone, never through a combinator or a
+	// conditional: the one declaration of that value, where the parser's reading of it is stated.
+	primary bool
+	// inIf: at or under an "if", a predicate that constrains nothing. inDefs: at or under $defs,
+	// which the slots that $ref them carry the markers for.
+	inIf, inDefs bool
 }
 
-// constrained says the node, or what it refs or its anyOf, oneOf and allOf branches say, carries
-// one of constraintKeys. Nested properties and items are nodes of their own.
+func (s subschema) isSlot() bool { return s.kind == "slot" }
+
+// holdsConstraint says a marker belongs on the node: a slot, or the then or else of a conditional
+// (whose constraint, such as a required payload, is no slot's own).
+func (s subschema) holdsConstraint() bool {
+	return s.kind == "slot" || s.kind == "then" || s.kind == "else"
+}
+
+func joinPath(path, seg string) string {
+	if path == "" {
+		return strings.TrimPrefix(seg, ".")
+	}
+	return path + seg
+}
+
+// subschemas is EVERY subschema of the document, root excluded, sorted by path: properties,
+// patternProperties, items, prefixItems, additionalProperties, if/then/else, allOf, anyOf, oneOf,
+// not and $defs. A $ref is not walked into: its target is a $defs entry, walked as one.
+func subschemas(root map[string]any) []subschema {
+	var out []subschema
+	var walk func(s subschema)
+	walk = func(s subschema) {
+		if s.pointer != "#" {
+			out = append(out, s)
+		}
+		sub := func(seg, ptr string, v any, kind string, primary bool) {
+			m, ok := v.(map[string]any)
+			if !ok {
+				return
+			}
+			walk(subschema{path: joinPath(s.path, seg), pointer: s.pointer + "/" + ptr, node: m, kind: kind,
+				primary: primary, inIf: s.inIf || kind == "if", inDefs: s.inDefs || kind == "def"})
+		}
+		for _, k := range keysOf(m2(s.node["properties"])) {
+			sub("."+k, "properties/"+k, s.node["properties"].(map[string]any)[k], "slot", s.primary)
+		}
+		for _, k := range keysOf(m2(s.node["patternProperties"])) {
+			sub(".<"+k+">", "patternProperties/"+k, s.node["patternProperties"].(map[string]any)[k], "slot", false)
+		}
+		sub("[]", "items", s.node["items"], "slot", s.primary)
+		if l, ok := s.node["prefixItems"].([]any); ok {
+			for i, x := range l {
+				sub(fmt.Sprintf("[%d]", i), fmt.Sprintf("prefixItems/%d", i), x, "slot", s.primary)
+			}
+		}
+		sub(".<additionalProperties>", "additionalProperties", s.node["additionalProperties"], "slot", s.primary)
+		for _, k := range []string{"if", "then", "else"} {
+			sub("."+k, k, s.node[k], k, false)
+		}
+		for _, k := range []string{"allOf", "anyOf", "oneOf"} {
+			if l, ok := s.node[k].([]any); ok {
+				for i, x := range l {
+					sub(fmt.Sprintf(".%s[%d]", k, i), fmt.Sprintf("%s/%d", k, i), x, "branch", false)
+				}
+			}
+		}
+		sub(".not", "not", s.node["not"], "branch", false)
+		for _, k := range keysOf(m2(s.node["$defs"])) {
+			sub(".$defs."+k, "$defs/"+k, s.node["$defs"].(map[string]any)[k], "def", false)
+		}
+	}
+	walk(subschema{pointer: "#", node: root, primary: true})
+	sort.Slice(out, func(i, j int) bool { return out[i].path < out[j].path })
+	return out
+}
+
+// m2 is v as an object, or an empty one.
+func m2(v any) map[string]any {
+	m, _ := v.(map[string]any)
+	return m
+}
+
+// constrained says the node, or what it refs or its anyOf, oneOf, allOf and not subschemas say,
+// carries one of constraintKeys. Nested properties and items, and a conditional's then and else,
+// are nodes of their own.
 func constrained(root, n map[string]any) bool {
 	for _, k := range constraintKeys {
 		if _, ok := n[k]; ok {
@@ -1079,7 +1180,7 @@ func constrained(root, n map[string]any) bool {
 		}
 	}
 	if ref, ok := n["$ref"].(string); ok {
-		if def, ok := root["$defs"].(map[string]any)[strings.TrimPrefix(ref, "#/$defs/")].(map[string]any); ok && constrained(root, def) {
+		if def, ok := m2(root["$defs"])[strings.TrimPrefix(ref, "#/$defs/")].(map[string]any); ok && constrained(root, def) {
 			return true
 		}
 	}
@@ -1092,33 +1193,75 @@ func constrained(root, n map[string]any) bool {
 			}
 		}
 	}
+	if m, ok := n["not"].(map[string]any); ok && constrained(root, m) {
+		return true
+	}
 	return false
 }
 
-func schemaNodes(root map[string]any) []schemaNode {
-	var out []schemaNode
-	var walk func(path, ptr string, n map[string]any)
-	walk = func(path, ptr string, n map[string]any) {
-		if path != "" {
-			out = append(out, schemaNode{path, ptr, n})
+// markerProblems is what is wrong with the document's markers, one line per problem:
+//   - a constrained slot, or a constrained then or else, without x-on-invalid, wherever it sits;
+//   - a primary slot (a value the parser reads) without x-on-wrong-type;
+//   - a marker anywhere else (under an if, under $defs, on a combinator branch, x-on-wrong-type on
+//     a slot that is not the value's primary declaration);
+//   - a class outside markerClasses, a fallback class without x-fallback, x-fallback without one,
+//     or x-fallback outside the node's enum.
+func markerProblems(root map[string]any) []string {
+	var out []string
+	add := func(s subschema, format string, args ...any) {
+		out = append(out, s.path+": "+fmt.Sprintf(format, args...))
+	}
+	for _, s := range subschemas(root) {
+		inv, hasInv := s.node["x-on-invalid"]
+		wt, hasWT := s.node["x-on-wrong-type"]
+		fb, hasFB := s.node["x-fallback"]
+		if !hasInv && !hasWT && !hasFB && !(s.holdsConstraint() && !s.inIf && !s.inDefs) {
+			continue
 		}
-		if props, ok := n["properties"].(map[string]any); ok {
-			for k, p := range props {
-				if pm, ok := p.(map[string]any); ok {
-					next := k
-					if path != "" {
-						next = path + "." + k
-					}
-					walk(next, ptr+"/properties/"+k, pm)
-				}
+		switch {
+		case s.inIf || s.inDefs:
+			if hasInv || hasWT || hasFB {
+				add(s, "carries a marker under an if or $defs, where no value sits")
+			}
+			continue
+		case hasInv && !s.holdsConstraint():
+			add(s, "x-on-invalid on a node that is no slot, then or else")
+		case hasWT && !s.primary:
+			add(s, "x-on-wrong-type on a node that is not the value's primary declaration")
+		}
+		if s.holdsConstraint() && constrained(root, s.node) && !hasInv {
+			add(s, "is constrained and has no x-on-invalid")
+		}
+		if s.primary && !hasWT {
+			add(s, "is read by the parser and has no x-on-wrong-type")
+		}
+		usesFallback := false
+		for _, m := range []struct {
+			key string
+			v   any
+			has bool
+		}{{"x-on-invalid", inv, hasInv}, {"x-on-wrong-type", wt, hasWT}} {
+			if !m.has {
+				continue
+			}
+			cls, _ := m.v.(string)
+			if !contains(markerClasses, cls) {
+				add(s, "%s %q is none of %v", m.key, cls, markerClasses)
+			}
+			usesFallback = usesFallback || cls == "fallback"
+		}
+		switch {
+		case usesFallback && !hasFB:
+			add(s, "fallback without x-fallback")
+		case !usesFallback && hasFB:
+			add(s, "x-fallback without a fallback class")
+		case hasFB:
+			if enum := strs(s.node["enum"]); enum != nil && !contains(enum, fb.(string)) {
+				add(s, "x-fallback %q is not in its enum %v", fb, enum)
 			}
 		}
-		if it, ok := n["items"].(map[string]any); ok {
-			walk(path+"[]", ptr+"/items", it)
-		}
 	}
-	walk("", "#", root)
-	sort.Slice(out, func(i, j int) bool { return out[i].path < out[j].path })
+	sort.Strings(out)
 	return out
 }
 
@@ -1159,16 +1302,16 @@ func setAt(t *testing.T, a map[string]any, val any, path ...any) {
 	}
 }
 
-// onInvalidCase gives a value that breaks one limit of the node at path, and where the value sits
-// in the answer and in what Parse keeps. The class the schema states is then checked against what
-// the sanitizer did:
+// probe gives a value that is bad in one way (out of its limit, or of the wrong type) for the node
+// at path, and where the value sits in the answer and in what Parse keeps. The class the schema
+// states is then checked against what the sanitizer did:
 //
 //	drop:        gone(kept) holds (the value or item is removed), and the rest is kept
 //	coerce:      the value is still there, differs from the one given and validates against the node
 //	fallback:    the value is the node's x-fallback
 //	drop-parent: gone(kept) holds for the containing object, and the rest is kept
-type onInvalidCase struct {
-	bad  func(a map[string]any) // makes the value invalid
+type probe struct {
+	bad  func(a map[string]any) // makes the value bad
 	at   []any                  // the value's place in the answer and in the kept output
 	gone func(kept map[string]any) bool
 	rest []any // a place in the output that must survive
@@ -1176,84 +1319,183 @@ type onInvalidCase struct {
 	parse func(a map[string]any) map[string]any
 }
 
-func TestEveryConstrainedNodeStatesWhatHappensToAnInvalidValue(t *testing.T) {
-	root := schemaDoc(t)
-	cases := onInvalidCases(t)
-	seen := map[string]bool{}
-	for _, n := range schemaNodes(root) {
-		cls, has := n.node["x-on-invalid"].(string)
-		if constrained(root, n.node) && !has {
-			t.Errorf("%s is constrained and has no x-on-invalid", n.path)
-		}
-		if !has {
-			if _, ok := n.node["x-fallback"]; ok {
-				t.Errorf("%s has x-fallback without x-on-invalid", n.path)
-			}
-			continue
-		}
-		seen[n.path] = true
-		if !contains(onInvalidClasses, cls) {
-			t.Errorf("%s: x-on-invalid %q is none of %v", n.path, cls, onInvalidClasses)
-		}
-		fb, hasFB := n.node["x-fallback"].(string)
-		switch {
-		case cls == "fallback" && !hasFB:
-			t.Errorf("%s: fallback without x-fallback", n.path)
-		case cls != "fallback" && hasFB:
-			t.Errorf("%s: x-fallback on %s", n.path, cls)
-		case cls == "fallback":
-			if enum := strs(n.node["enum"]); !contains(enum, fb) {
-				t.Errorf("%s: x-fallback %q is not in its enum %v", n.path, fb, enum)
-			}
-		}
-		c, ok := cases[n.path]
-		if !ok {
-			t.Errorf("%s has x-on-invalid and no boundary case", n.path)
-			continue
-		}
-		t.Run(n.path, func(t *testing.T) {
-			a := deep(t, fullAnswer())
-			c.bad(a)
-			given, _ := lookup(jsonRound(t, a), c.at...)
-			var out map[string]any
-			if c.parse != nil {
-				out = c.parse(a)
-			} else {
-				_, v2 := Parse(answerText(t, a), nil)
-				out = jsonRound(t, forSchema(v2)).(map[string]any)
-			}
-			kept, present := lookup(out, c.at...)
-			if c.rest != nil {
-				if _, ok := lookup(out, c.rest...); !ok {
-					t.Errorf("the rest of the answer (%v) was not kept: %v", c.rest, out)
-				}
-			}
-			switch cls {
-			case "drop", "drop-parent":
-				if !c.gone(out) {
-					t.Errorf("%s: the sanitizer did not drop (given %v)\n kept %v", cls, given, kept)
-				}
-			case "coerce":
-				if !present || sameJSON(given, kept) {
-					t.Errorf("coerce: the value must be kept and changed; given %v, kept %v (present %v)", given, kept, present)
-				} else if err := compileSchema(t, n.pointer).Validate(jsonValue(t, kept)); err != nil {
-					t.Errorf("coerce: the converted value %v does not validate: %v", kept, err)
-				}
-			case "fallback":
-				if !present || kept != fb {
-					t.Errorf("fallback: kept %v (present %v), want x-fallback %q", kept, present, fb)
-				}
-			}
-		})
+// nodeCase is a node's two probes: invalid (a value of the right type outside the limit; nil where
+// the node has no limit) and wrong (a value of the wrong type).
+type nodeCase struct {
+	invalid *probe
+	wrong   probe
+}
+
+func (p probe) run(t *testing.T, s subschema, cls, fb string) {
+	t.Helper()
+	a := deep(t, fullAnswer())
+	p.bad(a)
+	given, _ := lookup(jsonRound(t, a), p.at...)
+	var out map[string]any
+	if p.parse != nil {
+		out = p.parse(a)
+	} else {
+		_, v2 := Parse(answerText(t, a), nil)
+		out = jsonRound(t, forSchema(v2)).(map[string]any)
 	}
-	for p := range cases {
-		if !seen[p] {
-			t.Errorf("boundary case for %s, which has no x-on-invalid", p)
+	kept, present := lookup(out, p.at...)
+	if p.rest != nil {
+		if _, ok := lookup(out, p.rest...); !ok {
+			t.Errorf("the rest of the answer (%v) was not kept: %v", p.rest, out)
+		}
+	}
+	switch cls {
+	case "drop", "drop-parent":
+		if p.gone == nil {
+			t.Fatalf("the case has no gone check for %s", cls)
+		}
+		if !p.gone(out) {
+			t.Errorf("%s: the sanitizer did not drop (given %v)\n kept %v", cls, given, kept)
+		}
+	case "coerce":
+		if !present || sameJSON(given, kept) {
+			t.Errorf("coerce: the value must be kept and changed; given %v, kept %v (present %v)", given, kept, present)
+		} else if err := compileSchema(t, s.pointer).Validate(jsonValue(t, kept)); err != nil {
+			t.Errorf("coerce: the converted value %v does not validate: %v", kept, err)
+		}
+	case "fallback":
+		if !present || kept != fb {
+			t.Errorf("fallback: kept %v (present %v), want x-fallback %q", kept, present, fb)
 		}
 	}
 }
 
-func onInvalidCases(t *testing.T) map[string]onInvalidCase {
+func TestEverySubschemaStatesWhatHappensToABadValue(t *testing.T) {
+	root := schemaDoc(t)
+	if p := markerProblems(root); len(p) > 0 {
+		t.Errorf("the markers are incomplete or inconsistent:\n%s", strings.Join(p, "\n"))
+	}
+	cases := nodeCases(t)
+	nodes := map[string]subschema{}
+	for _, s := range subschemas(root) {
+		nodes[s.path] = s
+		inv, _ := s.node["x-on-invalid"].(string)
+		wt, _ := s.node["x-on-wrong-type"].(string)
+		fb, _ := s.node["x-fallback"].(string)
+		c, ok := cases[s.path]
+		if inv != "" {
+			if !ok || c.invalid == nil {
+				t.Errorf("%s has x-on-invalid and no out-of-limit case", s.path)
+			} else {
+				t.Run(s.path+" out of limit", func(t *testing.T) { c.invalid.run(t, s, inv, fb) })
+			}
+		}
+		if wt != "" {
+			if !ok || c.wrong.bad == nil {
+				t.Errorf("%s has x-on-wrong-type and no wrong-type case", s.path)
+			} else {
+				t.Run(s.path+" wrong type", func(t *testing.T) { c.wrong.run(t, s, wt, fb) })
+			}
+		}
+	}
+	for p, c := range cases {
+		s, ok := nodes[p]
+		switch {
+		case !ok:
+			t.Errorf("a case for %s, which is no subschema", p)
+		case c.invalid != nil && s.node["x-on-invalid"] == nil:
+			t.Errorf("an out-of-limit case for %s, which has no x-on-invalid", p)
+		case c.wrong.bad != nil && s.node["x-on-wrong-type"] == nil:
+			t.Errorf("a wrong-type case for %s, which has no x-on-wrong-type", p)
+		}
+	}
+}
+
+// The walk must see a constraint wherever it sits: a marker removed from a node under a
+// conditional, or a primary slot, is reported.
+func TestTheMarkerWalkSeesEverySubschema(t *testing.T) {
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(`{
+	  "properties": {
+	    "p": {"type": "array", "x-on-wrong-type": "drop", "prefixItems": [{"type": "string"}, {"minimum": 1}], "items": {"type": "string"}},
+	    "o": {"type": "object", "x-on-wrong-type": "drop", "additionalProperties": {"type": "string"},
+	      "allOf": [{"properties": {"q": {"type": "string"}}}], "anyOf": [{"required": ["z"]}], "oneOf": [{"type": "null"}],
+	      "not": {"required": ["w"]},
+	      "if": {"properties": {"k": {"const": 1}}},
+	      "then": {"properties": {"t": {"minLength": 1}}},
+	      "else": {"required": ["e"], "properties": {"e": {"maxLength": 2}}}},
+	    "r": {"$ref": "#/$defs/d", "x-on-wrong-type": "drop"}
+	  },
+	  "$defs": {"d": {"minLength": 1, "properties": {"x": {"minimum": 1}}}}
+	}`), &doc); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, s := range subschemas(doc) {
+		got = append(got, s.path)
+	}
+	want := []string{"$defs.d", "$defs.d.x", "o", "o.<additionalProperties>", "o.allOf[0]", "o.allOf[0].q", "o.anyOf[0]", "o.else", "o.else.e",
+		"o.if", "o.if.k", "o.not", "o.oneOf[0]", "o.then", "o.then.t", "p", "p[0]", "p[1]", "p[]", "r"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("the walk visits\n got  %v\n want %v", got, want)
+	}
+	problems := strings.Join(markerProblems(doc), "\n")
+	for _, p := range []string{"o.then.t: is constrained", "o.else: is constrained", "o.else.e: is constrained", "p[1]: is constrained", "r: is constrained",
+		"o.<additionalProperties>: is read by the parser", "p[]: is read by the parser"} {
+		if !strings.Contains(problems, p) {
+			t.Errorf("no problem %q in\n%s", p, problems)
+		}
+	}
+	for _, p := range []string{"o.if.k", "o.anyOf[0]", "o.oneOf[0]", "o.not", "$defs.d"} {
+		if strings.Contains(problems, "\n"+p+": ") || strings.HasPrefix(problems, p+": ") {
+			t.Errorf("a problem for %s, which holds no value and needs no marker:\n%s", p, problems)
+		}
+	}
+}
+
+// Removing a marker from a node the real schema holds under a conditional is reported by the walk.
+func TestAnUnmarkedNodeUnderAConditionalFailsTheMarkerCheck(t *testing.T) {
+	const act = "howToFix.applyAction.allOf[0]."
+	for _, c := range []struct{ path, key, want string }{
+		{act + "then.payload", "x-on-invalid", "is constrained and has no x-on-invalid"},
+		{act + "then.resource", "x-on-invalid", "is constrained and has no x-on-invalid"},
+		{act + "else", "x-on-invalid", "is constrained and has no x-on-invalid"},
+		{act + "else.payload", "x-on-invalid", "is constrained and has no x-on-invalid"},
+		{"howToFix.applyAction.payload", "x-on-wrong-type", "has no x-on-wrong-type"},
+		{"rootCause.confidence", "x-on-wrong-type", "has no x-on-wrong-type"},
+	} {
+		t.Run(c.path+" without "+c.key, func(t *testing.T) {
+			doc := deep(t, schemaDoc(t))
+			if p := markerProblems(doc); len(p) > 0 {
+				t.Fatalf("the unmodified schema has problems: %v", p)
+			}
+			found := false
+			for _, s := range subschemas(doc) {
+				if s.path == c.path {
+					found = true
+					delete(s.node, c.key)
+				}
+			}
+			if !found {
+				t.Fatalf("no subschema %s", c.path)
+			}
+			problems := markerProblems(doc)
+			if len(problems) != 1 || !strings.HasPrefix(problems[0], c.path+": ") || !strings.Contains(problems[0], c.want) {
+				t.Errorf("problems %v, want exactly one for %s (%s)", problems, c.path, c.want)
+			}
+		})
+	}
+	t.Run("a marker under an if", func(t *testing.T) {
+		doc := deep(t, schemaDoc(t))
+		for _, s := range subschemas(doc) {
+			if s.path == act+"if.verb" {
+				s.node["x-on-invalid"] = "drop"
+			}
+		}
+		if p := markerProblems(doc); len(p) != 1 || !strings.Contains(p[0], "if.verb: carries a marker under an if") {
+			t.Errorf("problems %v", p)
+		}
+	})
+}
+
+func onePayload(m map[string]any) []any { return []any{m} }
+
+func nodeCases(t *testing.T) map[string]nodeCase {
 	t.Helper()
 	lenIs := func(n int, path ...any) func(map[string]any) bool {
 		return func(o map[string]any) bool {
@@ -1280,31 +1522,35 @@ func onInvalidCases(t *testing.T) map[string]onInvalidCase {
 	srcList := func(n int) []any {
 		return many(n, func(i int) any { return map[string]any{"type": "logs", "ref": fmt.Sprint("r", i)} })
 	}
-	text := func(top string, item int, field string) onInvalidCase {
-		return onInvalidCase{
+	aList := []any{"a"}             // a list where a scalar is wanted
+	anObj := map[string]any{"a": 1} // an object where a scalar is wanted
+
+	// Out-of-limit probes.
+	text := func(top string, item int, field string) *probe {
+		return &probe{
 			bad:  func(a map[string]any) { setAt(t, a, long(4097), top, item, field) },
 			at:   []any{top, item, field},
 			rest: []any{top, item},
 		}
 	}
-	action := func(field string, bad any) onInvalidCase {
-		return onInvalidCase{
+	action := func(field string, bad any) *probe {
+		return &probe{
 			bad:  func(a map[string]any) { setAt(t, a, bad, "howToFix", "applyAction", field) },
 			at:   []any{"howToFix", "applyAction", field},
 			gone: absent("howToFix", "applyAction"),
 			rest: []any{"howToFix", "apply"},
 		}
 	}
-	script := func(field string) onInvalidCase {
-		return onInvalidCase{
-			bad:  func(a map[string]any) { setAt(t, a, long(16385), "howToFix", field) },
+	script := func(field string, bad any) *probe {
+		return &probe{
+			bad:  func(a map[string]any) { setAt(t, a, bad, "howToFix", field) },
 			at:   []any{"howToFix", field},
 			gone: absent("howToFix"),
 			rest: []any{"rootCause"},
 		}
 	}
-	oe := func(field string, bad any) onInvalidCase {
-		return onInvalidCase{
+	oe := func(field string, bad any) *probe {
+		return &probe{
 			bad: func(a map[string]any) {
 				ev := a["rootCause"].(map[string]any)["ownerEvidence"].([]any)
 				ev[0].(map[string]any)[field] = bad
@@ -1316,141 +1562,363 @@ func onInvalidCases(t *testing.T) map[string]onInvalidCase {
 			rest: []any{"rootCause", "ownerEvidence", 0, "ref"},
 		}
 	}
-	return map[string]onInvalidCase{
+	// A conditional's constraint breaks: the applyAction is left out and the scripts are kept.
+	conditional := func(bad func(x map[string]any), field string) *probe {
+		return &probe{
+			bad:  func(a map[string]any) { bad(a["howToFix"].(map[string]any)["applyAction"].(map[string]any)) },
+			at:   []any{"howToFix", "applyAction", field},
+			gone: absent("howToFix", "applyAction"),
+			rest: []any{"howToFix", "apply"},
+		}
+	}
+
+	// Wrong-type probes.
+	setTo := func(val any, path ...any) func(a map[string]any) {
+		return func(a map[string]any) { setAt(t, a, val, path...) }
+	}
+	// topWrong: a list-valued top key of the wrong type is dropped whole.
+	topWrong := func(key string, rest ...any) probe {
+		return probe{bad: setTo("x", key), at: []any{key}, gone: absent(key), rest: rest}
+	}
+	// itemWrong: the first item is not an object (or not a string): that item is dropped, the rest kept.
+	itemWrong := func(key string, bad any, keep int) probe {
+		return probe{
+			bad:  func(a map[string]any) { a[key] = append([]any{bad}, a[key].([]any)...) },
+			at:   []any{key, 0},
+			gone: lenIs(keep, key),
+		}
+	}
+	fieldWrong := func(top string, field, restField string) probe {
+		return probe{
+			bad: setTo(anObj, top, 0, field), at: []any{top, 0, field},
+			gone: absent(top, 0, field), rest: []any{top, 0, restField},
+		}
+	}
+	retrievalItem := map[string]any{"source": "k8s", "outcome": "empty", "scope": "pods in shop"}
+	retrievalWith := func(k string, v any) func(a map[string]any) {
+		return func(a map[string]any) {
+			it := map[string]any{"source": "k8s", "outcome": "empty", "scope": "pods in shop"}
+			it[k] = v
+			a["retrieval"] = []any{it}
+		}
+	}
+	retrievalGone := lenIs(0, "retrieval")
+
+	return map[string]nodeCase{
 		"analyzedResources": {
-			bad: func(a map[string]any) { a["analyzedResources"] = named(65) }, at: []any{"analyzedResources"},
-			gone: lenIs(64, "analyzedResources"), rest: []any{"sources"},
+			invalid: &probe{bad: func(a map[string]any) { a["analyzedResources"] = named(65) }, at: []any{"analyzedResources"},
+				gone: lenIs(64, "analyzedResources"), rest: []any{"sources"}},
+			wrong: topWrong("analyzedResources", "sources"),
 		},
-		"analyzedResources[].gvr":         text("analyzedResources", 0, "gvr"),
-		"analyzedResources[].name":        text("analyzedResources", 0, "name"),
-		"analyzedResources[].namespace":   text("analyzedResources", 0, "namespace"),
-		"analyzedResources[].whatWasRead": text("analyzedResources", 0, "whatWasRead"),
+		"analyzedResources[]":             {wrong: itemWrong("analyzedResources", "x", 1)},
+		"analyzedResources[].gvr":         {invalid: text("analyzedResources", 0, "gvr"), wrong: fieldWrong("analyzedResources", "gvr", "name")},
+		"analyzedResources[].name":        {invalid: text("analyzedResources", 0, "name"), wrong: fieldWrong("analyzedResources", "name", "gvr")},
+		"analyzedResources[].namespace":   {invalid: text("analyzedResources", 0, "namespace"), wrong: fieldWrong("analyzedResources", "namespace", "name")},
+		"analyzedResources[].whatWasRead": {invalid: text("analyzedResources", 0, "whatWasRead"), wrong: fieldWrong("analyzedResources", "whatWasRead", "name")},
 		"sources": {
-			bad: func(a map[string]any) { a["sources"] = srcList(65); a["reasoningTrace"] = []any{} }, at: []any{"sources"},
-			gone: lenIs(64, "sources"), rest: []any{"rootCause"},
+			invalid: &probe{bad: func(a map[string]any) { a["sources"] = srcList(65); a["reasoningTrace"] = []any{} }, at: []any{"sources"},
+				gone: lenIs(64, "sources"), rest: []any{"rootCause"}},
+			wrong: topWrong("sources", "rootCause"),
 		},
+		"sources[]": {wrong: itemWrong("sources", "x", 2)},
 		"sources[].type": {
-			bad: func(a map[string]any) { setAt(t, a, "pods", "sources", 0, "type") }, at: []any{"sources", 0, "type"},
+			invalid: &probe{bad: setTo("pods", "sources", 0, "type"), at: []any{"sources", 0, "type"}},
+			wrong:   probe{bad: setTo(aList, "sources", 0, "type"), at: []any{"sources", 0, "type"}},
 		},
-		"sources[].ref":     text("sources", 0, "ref"),
-		"sources[].excerpt": text("sources", 0, "excerpt"),
+		"sources[].ref":     {invalid: text("sources", 0, "ref"), wrong: fieldWrong("sources", "ref", "excerpt")},
+		"sources[].excerpt": {invalid: text("sources", 0, "excerpt"), wrong: fieldWrong("sources", "excerpt", "ref")},
 		"retrieval": {
-			parse: retrieval,
-			bad: func(a map[string]any) {
-				a["retrieval"] = many(65, func(i int) any { return map[string]any{"scope": fmt.Sprint("s", i)} })
+			invalid: &probe{
+				parse: retrieval,
+				bad: func(a map[string]any) {
+					a["retrieval"] = many(65, func(i int) any { return map[string]any{"scope": fmt.Sprint("s", i)} })
+				},
+				at: []any{"retrieval"}, gone: lenIs(64, "retrieval"),
 			},
-			at: []any{"retrieval"}, gone: lenIs(64, "retrieval"),
+			wrong: probe{parse: retrieval, bad: setTo("x", "retrieval"), at: []any{"retrieval"}, gone: retrievalGone},
 		},
+		"retrieval[]": {wrong: probe{
+			parse: retrieval, bad: func(a map[string]any) { a["retrieval"] = []any{"x", retrievalItem} },
+			at: []any{"retrieval", 0}, gone: lenIs(1, "retrieval"),
+		}},
 		"retrieval[].source": {
-			parse: retrieval, at: []any{"retrieval", 0, "source"},
-			bad: func(a map[string]any) { a["retrieval"] = []any{map[string]any{"source": "zzz", "scope": "zzz"}} },
+			invalid: &probe{parse: retrieval, at: []any{"retrieval", 0, "source"},
+				bad: func(a map[string]any) { a["retrieval"] = []any{map[string]any{"source": "zzz", "scope": "zzz"}} }},
+			wrong: probe{parse: retrieval, at: []any{"retrieval", 0, "source"},
+				bad: func(a map[string]any) { a["retrieval"] = []any{map[string]any{"source": aList, "scope": "zzz"}} }},
 		},
 		"retrieval[].outcome": {
-			parse: retrieval, at: []any{"retrieval", 0, "outcome"},
-			bad: func(a map[string]any) { a["retrieval"] = []any{map[string]any{"source": "k8s", "outcome": "zzz"}} },
+			invalid: &probe{parse: retrieval, at: []any{"retrieval", 0, "outcome"},
+				bad: func(a map[string]any) { a["retrieval"] = []any{map[string]any{"source": "k8s", "outcome": "zzz"}} }},
+			wrong: probe{parse: retrieval, at: []any{"retrieval", 0, "outcome"},
+				bad: func(a map[string]any) { a["retrieval"] = []any{map[string]any{"source": "k8s", "outcome": aList}} }},
 		},
 		"retrieval[].scope": {
-			parse: retrieval, at: []any{"retrieval", 0, "scope"},
-			bad: func(a map[string]any) {
-				a["retrieval"] = []any{map[string]any{"source": "k8s", "outcome": "empty", "scope": long(4097)}}
-			},
+			invalid: &probe{parse: retrieval, at: []any{"retrieval", 0, "scope"},
+				bad: func(a map[string]any) {
+					a["retrieval"] = []any{map[string]any{"source": "k8s", "outcome": "empty", "scope": long(4097)}}
+				}},
+			wrong: probe{parse: retrieval, at: []any{"retrieval", 0, "scope"}, bad: retrievalWith("scope", aList),
+				gone: absent("retrieval", 0, "scope"), rest: []any{"retrieval", 0, "source"}},
 		},
 		"retrieval[].detail": {
-			parse: retrieval, at: []any{"retrieval", 0, "detail"},
-			bad: func(a map[string]any) {
-				a["retrieval"] = []any{map[string]any{"source": "k8s", "outcome": "empty", "detail": long(4097)}}
-			},
+			invalid: &probe{parse: retrieval, at: []any{"retrieval", 0, "detail"},
+				bad: func(a map[string]any) {
+					a["retrieval"] = []any{map[string]any{"source": "k8s", "outcome": "empty", "detail": long(4097)}}
+				}},
+			wrong: probe{parse: retrieval, at: []any{"retrieval", 0, "detail"}, bad: retrievalWith("detail", aList),
+				gone: absent("retrieval", 0, "detail"), rest: []any{"retrieval", 0, "source"}},
 		},
 		"missingContext": {
-			bad: func(a map[string]any) { a["missingContext"] = strList(65) }, at: []any{"missingContext"},
-			gone: func(o map[string]any) bool {
-				// the parser may append its own lines after the 64 read ones, but never the 65th read one
-				l, _ := lookup(o, "missingContext")
-				for _, x := range l.([]any) {
-					if x == "m64" {
-						return false
+			invalid: &probe{
+				bad: func(a map[string]any) { a["missingContext"] = strList(65) }, at: []any{"missingContext"},
+				gone: func(o map[string]any) bool {
+					// the parser may append its own lines after the 64 read ones, but never the 65th read one
+					l, _ := lookup(o, "missingContext")
+					for _, x := range l.([]any) {
+						if x == "m64" {
+							return false
+						}
 					}
-				}
-				return true
+					return true
+				},
+				rest: []any{"rootCause"},
 			},
-			rest: []any{"rootCause"},
+			wrong: topWrong("missingContext", "rootCause"),
 		},
 		"missingContext[]": {
-			bad: func(a map[string]any) { a["missingContext"] = []any{long(4097)} }, at: []any{"missingContext", 0},
+			invalid: &probe{bad: func(a map[string]any) { a["missingContext"] = []any{long(4097)} }, at: []any{"missingContext", 0}},
+			wrong:   itemWrong("missingContext", anObj, 1),
 		},
 		"assumptions": {
-			bad: func(a map[string]any) { a["assumptions"] = strList(65) }, at: []any{"assumptions"},
-			gone: lenIs(64, "assumptions"), rest: []any{"rootCause"},
+			invalid: &probe{bad: func(a map[string]any) { a["assumptions"] = strList(65) }, at: []any{"assumptions"},
+				gone: lenIs(64, "assumptions"), rest: []any{"rootCause"}},
+			wrong: topWrong("assumptions", "rootCause"),
 		},
 		"assumptions[]": {
-			bad: func(a map[string]any) { a["assumptions"] = []any{long(4097)} }, at: []any{"assumptions", 0},
+			invalid: &probe{bad: func(a map[string]any) { a["assumptions"] = []any{long(4097)} }, at: []any{"assumptions", 0}},
+			wrong:   itemWrong("assumptions", anObj, 1),
 		},
 		"reasoningTrace": {
-			bad: func(a map[string]any) {
-				a["reasoningTrace"] = many(65, func(i int) any { return map[string]any{"step": i + 1, "statement": "s", "evidenceRefs": []any{0}} })
+			invalid: &probe{
+				bad: func(a map[string]any) {
+					a["reasoningTrace"] = many(65, func(i int) any { return map[string]any{"step": i + 1, "statement": "s", "evidenceRefs": []any{0}} })
+				},
+				at: []any{"reasoningTrace"}, gone: lenIs(64, "reasoningTrace"), rest: []any{"rootCause"},
 			},
-			at: []any{"reasoningTrace"}, gone: lenIs(64, "reasoningTrace"), rest: []any{"rootCause"},
+			wrong: topWrong("reasoningTrace", "rootCause"),
 		},
+		"reasoningTrace[]": {wrong: itemWrong("reasoningTrace", "x", 2)},
 		"reasoningTrace[].step": {
-			bad: func(a map[string]any) { setAt(t, a, 0, "reasoningTrace", 0, "step") }, at: []any{"reasoningTrace", 0, "step"},
+			invalid: &probe{bad: setTo(0, "reasoningTrace", 0, "step"), at: []any{"reasoningTrace", 0, "step"}},
+			wrong:   probe{bad: setTo("x", "reasoningTrace", 0, "step"), at: []any{"reasoningTrace", 0, "step"}},
 		},
-		"reasoningTrace[].statement": text("reasoningTrace", 0, "statement"),
+		"reasoningTrace[].statement": {
+			invalid: text("reasoningTrace", 0, "statement"),
+			// a step without a usable statement is dropped whole: the second step is renumbered 1
+			wrong: probe{bad: setTo(aList, "reasoningTrace", 0, "statement"), at: []any{"reasoningTrace", 0, "statement"},
+				gone: lenIs(1, "reasoningTrace"), rest: []any{"reasoningTrace", 0, "statement"}},
+		},
 		"reasoningTrace[].evidenceRefs": {
-			bad: func(a map[string]any) {
-				setAt(t, a, many(33, func(i int) any { return i % 2 }), "reasoningTrace", 0, "evidenceRefs")
+			invalid: &probe{
+				bad: func(a map[string]any) {
+					setAt(t, a, many(33, func(i int) any { return i % 2 }), "reasoningTrace", 0, "evidenceRefs")
+				},
+				at: []any{"reasoningTrace", 0, "evidenceRefs"}, gone: lenIs(32, "reasoningTrace", 0, "evidenceRefs"), rest: []any{"reasoningTrace", 0, "statement"},
 			},
-			at: []any{"reasoningTrace", 0, "evidenceRefs"}, gone: lenIs(32, "reasoningTrace", 0, "evidenceRefs"), rest: []any{"reasoningTrace", 0, "statement"},
+			// the step is kept, with no citations
+			wrong: probe{bad: setTo("x", "reasoningTrace", 0, "evidenceRefs"), at: []any{"reasoningTrace", 0, "evidenceRefs"},
+				gone: lenIs(0, "reasoningTrace", 0, "evidenceRefs"), rest: []any{"reasoningTrace", 0, "statement"}},
 		},
 		"reasoningTrace[].evidenceRefs[]": {
-			bad: func(a map[string]any) { setAt(t, a, []any{-1, 1}, "reasoningTrace", 0, "evidenceRefs") },
-			at:  []any{"reasoningTrace", 0, "evidenceRefs", 0}, gone: lenIs(1, "reasoningTrace", 0, "evidenceRefs"),
-			rest: []any{"reasoningTrace", 0, "statement"},
+			invalid: &probe{bad: setTo([]any{-1, 1}, "reasoningTrace", 0, "evidenceRefs"),
+				at: []any{"reasoningTrace", 0, "evidenceRefs", 0}, gone: lenIs(1, "reasoningTrace", 0, "evidenceRefs"),
+				rest: []any{"reasoningTrace", 0, "statement"}},
+			wrong: probe{bad: setTo([]any{"0", 1}, "reasoningTrace", 0, "evidenceRefs"),
+				at: []any{"reasoningTrace", 0, "evidenceRefs", 0}, gone: lenIs(1, "reasoningTrace", 0, "evidenceRefs"),
+				rest: []any{"reasoningTrace", 0, "statement"}},
 		},
+		"rootCause": {wrong: probe{bad: setTo("x", "rootCause"), at: []any{"rootCause"}, gone: absent("rootCause"), rest: []any{"howToFix"}}},
 		"rootCause.statement": {
-			bad: func(a map[string]any) { setAt(t, a, long(4097), "rootCause", "statement") }, at: []any{"rootCause", "statement"},
+			invalid: &probe{bad: setTo(long(4097), "rootCause", "statement"), at: []any{"rootCause", "statement"}},
+			wrong: probe{bad: setTo(aList, "rootCause", "statement"), at: []any{"rootCause", "statement"},
+				gone: absent("rootCause"), rest: []any{"howToFix"}},
 		},
 		"rootCause.confidence": {
-			bad: func(a map[string]any) { setAt(t, a, 1.5, "rootCause", "confidence") }, at: []any{"rootCause", "confidence"},
+			invalid: &probe{bad: setTo(1.5, "rootCause", "confidence"), at: []any{"rootCause", "confidence"}},
+			wrong: probe{bad: setTo("high", "rootCause", "confidence"), at: []any{"rootCause", "confidence"},
+				gone: absent("rootCause", "confidence"), rest: []any{"rootCause", "statement"}},
 		},
 		"rootCause.category": {
-			bad: func(a map[string]any) { setAt(t, a, "weather", "rootCause", "category") }, at: []any{"rootCause", "category"},
+			invalid: &probe{bad: setTo("weather", "rootCause", "category"), at: []any{"rootCause", "category"}},
+			wrong: probe{bad: setTo(aList, "rootCause", "category"), at: []any{"rootCause", "category"},
+				gone: absent("rootCause", "category"), rest: []any{"rootCause", "statement"}},
 		},
 		"rootCause.owner": {
-			bad: func(a map[string]any) { setAt(t, a, "martian", "rootCause", "owner") }, at: []any{"rootCause", "owner"},
+			invalid: &probe{bad: setTo("martian", "rootCause", "owner"), at: []any{"rootCause", "owner"}},
+			wrong:   probe{bad: setTo(aList, "rootCause", "owner"), at: []any{"rootCause", "owner"}},
 		},
 		"rootCause.ownerEvidence": {
-			bad: func(a map[string]any) {
-				a["rootCause"].(map[string]any)["ownerEvidence"] = many(9, func(i int) any {
-					return map[string]any{"kind": "log", "ref": fmt.Sprintf("v1/Pod/shop/p%d", i), "note": "n"}
-				})
+			invalid: &probe{
+				bad: func(a map[string]any) {
+					a["rootCause"].(map[string]any)["ownerEvidence"] = many(9, func(i int) any {
+						return map[string]any{"kind": "log", "ref": fmt.Sprintf("v1/Pod/shop/p%d", i), "note": "n"}
+					})
+				},
+				at: []any{"rootCause", "ownerEvidence"}, gone: lenIs(8, "rootCause", "ownerEvidence"), rest: []any{"rootCause", "owner"},
 			},
-			at: []any{"rootCause", "ownerEvidence"}, gone: lenIs(8, "rootCause", "ownerEvidence"), rest: []any{"rootCause", "owner"},
+			wrong: probe{bad: setTo("x", "rootCause", "ownerEvidence"), at: []any{"rootCause", "ownerEvidence"},
+				gone: absent("rootCause", "ownerEvidence"), rest: []any{"rootCause", "owner"}},
 		},
-		"rootCause.ownerEvidence[].kind": oe("kind", "bogus"),
-		"rootCause.ownerEvidence[].ref":  oe("ref", long(513)),
+		"rootCause.ownerEvidence[]": {wrong: probe{
+			bad: func(a map[string]any) {
+				rc := a["rootCause"].(map[string]any)
+				rc["ownerEvidence"] = append([]any{"x"}, rc["ownerEvidence"].([]any)...)
+			},
+			at: []any{"rootCause", "ownerEvidence", 0}, gone: lenIs(1, "rootCause", "ownerEvidence"), rest: []any{"rootCause", "owner"},
+		}},
+		"rootCause.ownerEvidence[].kind": {invalid: oe("kind", "bogus"), wrong: *oe("kind", aList)},
+		"rootCause.ownerEvidence[].ref":  {invalid: oe("ref", long(513)), wrong: *oe("ref", aList)},
 		"rootCause.ownerEvidence[].note": {
-			bad: func(a map[string]any) { setAt(t, a, long(301), "rootCause", "ownerEvidence", 0, "note") },
-			at:  []any{"rootCause", "ownerEvidence", 0, "note"},
+			invalid: &probe{bad: setTo(long(301), "rootCause", "ownerEvidence", 0, "note"), at: []any{"rootCause", "ownerEvidence", 0, "note"}},
+			wrong: probe{bad: setTo(aList, "rootCause", "ownerEvidence", 0, "note"), at: []any{"rootCause", "ownerEvidence", 0, "note"},
+				gone: absent("rootCause", "ownerEvidence", 0, "note"), rest: []any{"rootCause", "ownerEvidence", 0, "ref"}},
 		},
 		"howToFix": {
-			bad: func(a map[string]any) { delete(a["howToFix"].(map[string]any), "precondition") }, at: []any{"howToFix"},
-			gone: absent("howToFix"), rest: []any{"rootCause"},
+			invalid: &probe{
+				bad: func(a map[string]any) { delete(a["howToFix"].(map[string]any), "precondition") }, at: []any{"howToFix"},
+				gone: absent("howToFix"), rest: []any{"rootCause"},
+			},
+			wrong: probe{bad: setTo("x", "howToFix"), at: []any{"howToFix"}, gone: absent("howToFix"), rest: []any{"rootCause"}},
 		},
-		"howToFix.precondition": script("precondition"),
-		"howToFix.apply":        script("apply"),
-		"howToFix.verify":       script("verify"),
+		"howToFix.precondition": {invalid: script("precondition", long(16385)), wrong: *script("precondition", 5)},
+		"howToFix.apply":        {invalid: script("apply", long(16385)), wrong: *script("apply", 5)},
+		"howToFix.verify":       {invalid: script("verify", long(16385)), wrong: *script("verify", anObj)},
 		"howToFix.rollback": {
-			bad: func(a map[string]any) { setAt(t, a, long(16385), "howToFix", "rollback") }, at: []any{"howToFix", "rollback"},
-			gone: absent("howToFix", "rollback"), rest: []any{"howToFix", "apply"},
+			invalid: &probe{bad: setTo(long(16385), "howToFix", "rollback"), at: []any{"howToFix", "rollback"},
+				gone: absent("howToFix", "rollback"), rest: []any{"howToFix", "apply"}},
+			wrong: probe{bad: setTo(5, "howToFix", "rollback"), at: []any{"howToFix", "rollback"},
+				gone: absent("howToFix", "rollback"), rest: []any{"howToFix", "apply"}},
 		},
 		"howToFix.applyAction": {
-			bad: func(a map[string]any) { delete(a["howToFix"].(map[string]any)["applyAction"].(map[string]any), "name") },
-			at:  []any{"howToFix", "applyAction"}, gone: absent("howToFix", "applyAction"), rest: []any{"howToFix", "apply"},
+			invalid: &probe{
+				bad: func(a map[string]any) { delete(a["howToFix"].(map[string]any)["applyAction"].(map[string]any), "name") },
+				at:  []any{"howToFix", "applyAction"}, gone: absent("howToFix", "applyAction"), rest: []any{"howToFix", "apply"},
+			},
+			wrong: probe{bad: setTo("x", "howToFix", "applyAction"), at: []any{"howToFix", "applyAction"},
+				gone: absent("howToFix", "applyAction"), rest: []any{"howToFix", "apply"}},
 		},
-		"howToFix.applyAction.verb":       action("verb", "put"),
-		"howToFix.applyAction.apiVersion": action("apiVersion", "apps/V1"),
-		"howToFix.applyAction.resource":   action("resource", "Deployments"),
-		"howToFix.applyAction.name":       action("name", "Web"),
-		"howToFix.applyAction.namespace":  action("namespace", "Shop"),
+		"howToFix.applyAction.verb":       {invalid: action("verb", "put"), wrong: *action("verb", aList)},
+		"howToFix.applyAction.apiVersion": {invalid: action("apiVersion", "apps/V1"), wrong: *action("apiVersion", aList)},
+		"howToFix.applyAction.resource":   {invalid: action("resource", "Deployments"), wrong: *action("resource", aList)},
+		"howToFix.applyAction.name":       {invalid: action("name", "Web"), wrong: *action("name", aList)},
+		"howToFix.applyAction.namespace":  {invalid: action("namespace", "Shop"), wrong: *action("namespace", 5)},
+		// A patch or create takes a payload that is an object; a wrong-typed one leaves the applyAction out.
+		"howToFix.applyAction.payload": {wrong: *action("payload", "x")},
+		// The conditional: what a delete takes, and what any other verb needs.
+		"howToFix.applyAction.allOf[0].then.payload": {invalid: conditional(func(x map[string]any) {
+			x["verb"] = "delete" // the full answer's payload stays: a delete takes none
+		}, "payload")},
+		"howToFix.applyAction.allOf[0].then.resource": {invalid: conditional(func(x map[string]any) {
+			x["verb"], x["resource"] = "delete", "nodes"
+			delete(x, "payload")
+		}, "resource")},
+		"howToFix.applyAction.allOf[0].else": {invalid: conditional(func(x map[string]any) { delete(x, "payload") }, "payload")},
+		"howToFix.applyAction.allOf[0].else.payload": {invalid: conditional(func(x map[string]any) {
+			x["payload"] = map[string]any{}
+		}, "payload")},
+	}
+}
+
+// sameWithoutEmptyPayload is the given howToFix and the kept one being the same once the given
+// applyAction's empty payload is left out: a delete takes none, and the sanitizer does not store one.
+func sameWithoutEmptyPayload(given, kept any) bool {
+	g, ok := jsonCopy(given).(map[string]any)
+	if !ok {
+		return false
+	}
+	if act, ok := g[howToFixAction].(map[string]any); ok {
+		if isEmptyDict(act["payload"]) {
+			delete(act, "payload")
+		}
+	}
+	return sameJSON(g, kept)
+}
+
+func jsonCopy(v any) any {
+	b, _ := json.Marshal(v)
+	var out any
+	_ = json.Unmarshal(b, &out)
+	return out
+}
+
+// A null payload on a delete is read as none, which the schema (type object) does not accept: the
+// one place the parser is more lenient than the schema, stated in the payload's description.
+func TestANullPayloadOnADeleteIsReadAsNone(t *testing.T) {
+	a := deep(t, fullAnswer())
+	x := a["howToFix"].(map[string]any)["applyAction"].(map[string]any)
+	x["verb"], x["payload"] = "delete", nil
+	_, v2 := Parse(answerText(t, a), nil)
+	act, _ := v2["howToFix"].(map[string]any)[howToFixAction].(map[string]any)
+	if act == nil || act["verb"] != "delete" {
+		t.Fatalf("the sanitizer left the applyAction out: %v", v2["howToFix"])
+	}
+	if _, has := act["payload"]; has {
+		t.Errorf("a payload was stored: %v", act)
+	}
+	if compileSchema(t, "").Validate(jsonValue(t, a)) == nil {
+		t.Error("the schema accepts a null payload; its description says it does not")
+	}
+}
+
+// rootCause.confidence: a finite number outside [0,1] is clamped (x-on-invalid coerce), and
+// anything that is not a finite number is dropped (x-on-wrong-type drop).
+func TestConfidenceClampsOutOfRangeAndDropsWrongTypes(t *testing.T) {
+	confidenceOf := func(raw string) (string, bool) {
+		text := "```json\n{\"rootCause\": {\"statement\": \"s\", \"confidence\": " + raw + "}, \"sources\": [{\"ref\": \"r\"}]}\n```"
+		_, v2 := Parse(text, nil)
+		rc, _ := v2["rootCause"].(map[string]any)
+		c, ok := rc["confidence"].(string)
+		return c, ok
+	}
+	node := at(t, schemaDoc(t), "properties", "rootCause", "properties", "confidence")
+	if node["x-on-invalid"] != "coerce" || node["x-on-wrong-type"] != "drop" {
+		t.Fatalf("confidence markers: %v, %v", node["x-on-invalid"], node["x-on-wrong-type"])
+	}
+	for raw, want := range map[string]string{
+		"1.5": "1", "100": "1", "-3": "0", "-0.001": "0", `"2"`: "1", `"-0.5"`: "0", "1e308": "1", "-1e308": "0",
+		"0": "0", "1": "1", "0.5": "0.5", "0.857": "0.86", `" .5 "`: "0.5",
+	} {
+		if got, ok := confidenceOf(raw); !ok || got != want {
+			t.Errorf("confidence %s: kept %q (%v), want %q", raw, got, ok, want)
+		}
+	}
+	for _, raw := range []string{`"high"`, `"85%"`, `""`, "true", "false", "null", "[0.5]", `{"v": 0.5}`,
+		`"nan"`, `"NaN"`, `"inf"`, `"-Infinity"`, `"1e999"`, "1e999", "-1e999"} {
+		if got, ok := confidenceOf(raw); ok {
+			t.Errorf("confidence %s kept as %q: a value that is not a finite number is dropped", raw, got)
+		}
+	}
+}
+
+// sources[].type: a value that is not a string, and a string outside the enum, both become "object",
+// so x-on-invalid and x-on-wrong-type are both fallback to object.
+func TestSourceTypeFallsBackToObjectWhateverIsWrongWithIt(t *testing.T) {
+	node := at(t, schemaDoc(t), "properties", "sources", "items", "properties", "type")
+	if node["x-on-invalid"] != "fallback" || node["x-on-wrong-type"] != "fallback" || node["x-fallback"] != "object" {
+		t.Fatalf("sources[].type markers: %v", node)
+	}
+	for _, v := range []any{5, true, nil, []any{"logs"}, map[string]any{"a": 1}, "", "pods", "Logs", " logs"} {
+		a := deep(t, fullAnswer())
+		a["sources"].([]any)[0].(map[string]any)["type"] = v
+		_, v2 := Parse(answerText(t, a), nil)
+		got := v2["sources"].([]map[string]any)[0]["type"]
+		want := "object"
+		if v == " logs" {
+			want = "logs" // stripped, then in the enum: not a bad value at all
+		}
+		if got != want {
+			t.Errorf("type %v: kept %v, want %q", v, got, want)
+		}
 	}
 }
