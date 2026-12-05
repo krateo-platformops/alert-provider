@@ -210,7 +210,8 @@ func pyMin(a, b float64) float64 {
 	return a
 }
 
-// confidence is a number-or-string in 0..1 as a clamped decimal string ("0.85"), else false.
+// confidence is a number-or-string in 0..1 as a clamped decimal string ("0.85"), else false. A NaN
+// or infinite value, as a number or a string ("nan", "inf"), is unusable and dropped like any other.
 func confidence(v any) (string, bool) {
 	var f float64
 	switch x := v.(type) {
@@ -229,14 +230,14 @@ func confidence(v any) (string, bool) {
 	default:
 		return "", false
 	}
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return "", false
+	}
 	return formatConfidence(f), true
 }
 
 func formatConfidence(f float64) string {
 	c := pyMin(pyMax(f, 0), 1)
-	if math.IsNaN(c) {
-		return "nan"
-	}
 	out := strings.TrimRight(strings.TrimRight(fmt.Sprintf("%.2f", c), "0"), ".")
 	if out == "" {
 		return "0"

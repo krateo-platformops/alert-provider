@@ -43,6 +43,18 @@ the parser keeps validates, every enum and limit behaves the same on both sides,
 property set for each object equals the fields the sanitizer reads, so a field added to one side
 alone fails the test. A change to the sanitizers is a change to the schema, in the same PR.
 
+What the parser does with an invalid value is also machine-readable. Every property or list item
+a sanitizer can reject or alter carries `x-on-invalid`, one of: `drop` (the value or item is
+removed and the rest is kept; for a list, items past the cap are never read), `coerce` (converted
+to a valid form: cut to its length limit, clamped, a number written as a string, a step
+renumbered), `fallback` (an out-of-enum value is replaced by the default in the sibling
+`x-fallback`: `other`, `unknown`, `object`, `success`) or `drop-parent` (the invalid value makes its
+containing object unusable: an `ownerEvidence` item, an `applyAction`). It classifies a value of
+the right type that breaks the node's own limit, enum, pattern or range; a wrong type or an empty
+string is dropped. A bad `howToFix` script drops `howToFix` itself, the object that requires it.
+The keywords are annotations, ignored by validators. `schema_test.go` fails when a constrained
+node lacks the keyword, and checks a boundary value for each against what the sanitizer does.
+
 `howToFix` is the fix as four bash scripts:
 
 | Script | Run by | Exit codes |
