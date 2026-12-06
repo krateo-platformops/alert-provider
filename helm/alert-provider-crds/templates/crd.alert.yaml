@@ -339,6 +339,13 @@ spec:
                         type: string
                       type:
                         type: string
+                observedGeneration:
+                  type: integer
+                  format: int64
+                  description: >
+                    The metadata.generation the provider last observed and recorded a verdict for. A
+                    refused Alert carries it too (Ready False, BlockedUntilSpecChange), so it reads as
+                    current, not stale. Lags until the next pass after a spec change is applied.
                 hyperdxAlertId:
                   type: string
                 hyperdxDashboardId:
