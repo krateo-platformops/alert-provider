@@ -8,6 +8,9 @@ timestamp: 2026-08-20T00:00:00Z
 
 # Log
 
+## 2026-12-06
+- provider-runtime v1.32.0 (from v1.30.0): Alert also opts in to `resource.AnnotationsDigestObserver` (v1.31.0) over its own `status.observedAnnotationsDigest`, so a reader can tell that a `Ready` postdates an edit of a judged annotation. The CRD gains the status field (roll `alert-provider-crds` first: an older CRD prunes the stamp, harmlessly), and the Alert controller's `For` predicate is ORed with `reconciler.JudgedAnnotationsChangedPredicate`. A paused Alert with a spec change pending now reads `Ready=Unknown/ReconcilePaused`, and an unparsable `krateo.io/management-policy` or `krateo.io/deletion-policy` reads `Ready=False` with that reason. Needs core-provider 2.13.162 or later on the cluster, whose composition rollup reads those `Ready` writes.
+
 ## 2026-08-20
 - Moved `krateo-agentiko` -> `krateo-platformops` (observability plumbing, not an agent) and standardized: wrapped the raw manifests in a helm chart, bare-semver + `CHART_VERSION`, owner-derived image build (was pinned at `krateo-agentiko` `v0.2.17`), public security caller, preflight, OKF docs.
 

@@ -11,6 +11,7 @@ import (
 
 	plconditions "github.com/krateo-platformops/plumbing/conditions"
 	prv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
+	"github.com/krateo-platformops/provider-runtime/pkg/resource"
 
 	"github.com/krateo-platformops/alert-provider/apis/alert/v1alpha1"
 )
@@ -110,4 +111,31 @@ func TestADeferredPassDoesNotRecordTheObservedGeneration(t *testing.T) {
 	a := h.get("deferred-gen")
 	eq(t, "deferred", a.GetCondition(prv1.TypeSynced).Reason, prv1.ReasonReconcileDeferred)
 	eq(t, "observedGeneration", a.Status.ObservedGeneration, int64(1))
+}
+
+// status.observedAnnotationsDigest (provider-runtime v1.31.0): for a kind implementing
+// resource.AnnotationsDigestObserver the runtime stamps the digest of the judged annotations its
+// Ready was decided with, so a rollup can tell an edit it has not yet seen judged.
+
+// An Alert's reconcile stamps the digest of its judged annotations, and a changed annotation
+// changes the stamp. The control: the Alert implements the opt-in interface and the stamp is
+// absent before the first pass, so the assertion cannot pass on a zero value (the digest of a
+// non-empty judged set is never empty), and removing the opt-in (the setter) makes it fail.
+func TestAnAlertRecordsTheDigestOfItsJudgedAnnotations(t *testing.T) {
+	var _ resource.AnnotationsDigestObserver = &v1alpha1.Alert{}
+	a := alertCR("digest", "SeverityText = 'error'", v1alpha1.AlertStatus{})
+	a.Annotations = map[string]string{"krateo.io/deletion-policy": "orphan"}
+	want := plconditions.JudgedAnnotationsDigest(a.Annotations)
+	empty := plconditions.JudgedAnnotationsDigest(nil)
+	if want == empty {
+		t.Fatalf("control: the judged annotation does not change the digest (%q)", want)
+	}
+	eq(t, "digest before any pass", a.Status.ObservedAnnotationsDigest, "")
+
+	h := newHarness(t, a)
+	h.reconcileRuntime("digest")
+	h.reconcileRuntime("digest")
+	got := h.get("digest")
+	eq(t, "ready "+string(got.GetCondition(prv1.TypeReady).Reason), got.GetCondition(prv1.TypeReady).Status, metav1.ConditionTrue)
+	eq(t, "observedAnnotationsDigest", got.Status.ObservedAnnotationsDigest, want)
 }

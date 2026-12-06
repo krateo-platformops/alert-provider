@@ -202,6 +202,13 @@ type AlertStatus struct {
 	// until the next pass after a spec change is applied. provider-runtime stamps it (v1.30.0).
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 
+	// ObservedAnnotationsDigest is the digest of the judged annotations (krateo.io/paused,
+	// krateo.io/management-policy, ...) the Ready condition was decided with, so a reader can tell
+	// that a Ready postdates an annotation edit, which does not bump metadata.generation.
+	// provider-runtime stamps it (v1.31.0); readers compare it with plumbing's
+	// conditions.JudgedAnnotationsDigest of the live annotations.
+	ObservedAnnotationsDigest string `json:"observedAnnotationsDigest,omitempty"`
+
 	HyperdxAlertID     string `json:"hyperdxAlertId,omitempty"`
 	HyperdxDashboardID string `json:"hyperdxDashboardId,omitempty"`
 
@@ -271,7 +278,8 @@ var (
 	_ resource.Managed     = &Alert{}
 	_ resource.ManagedList = &AlertList{}
 
-	_ resource.GenerationObserver = &Alert{}
+	_ resource.GenerationObserver        = &Alert{}
+	_ resource.AnnotationsDigestObserver = &Alert{}
 )
 
 // GetObservedGeneration is status.observedGeneration (resource.GenerationObserver).
@@ -279,6 +287,12 @@ func (mg *Alert) GetObservedGeneration() int64 { return mg.Status.ObservedGenera
 
 // SetObservedGeneration sets status.observedGeneration (resource.GenerationObserver).
 func (mg *Alert) SetObservedGeneration(g int64) { mg.Status.ObservedGeneration = g }
+
+// GetObservedAnnotationsDigest is status.observedAnnotationsDigest (resource.AnnotationsDigestObserver).
+func (mg *Alert) GetObservedAnnotationsDigest() string { return mg.Status.ObservedAnnotationsDigest }
+
+// SetObservedAnnotationsDigest sets status.observedAnnotationsDigest (resource.AnnotationsDigestObserver).
+func (mg *Alert) SetObservedAnnotationsDigest(d string) { mg.Status.ObservedAnnotationsDigest = d }
 
 // IsMetric says the Alert aggregates a metric rather than reading log rows.
 func (mg *Alert) IsMetric() bool {
