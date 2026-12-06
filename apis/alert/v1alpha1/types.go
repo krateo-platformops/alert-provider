@@ -196,6 +196,12 @@ type AlertGroup struct {
 type AlertStatus struct {
 	prv1.ConditionedStatus `json:",inline"`
 
+	// ObservedGeneration is the metadata.generation the provider last observed and recorded a
+	// verdict for. A refused Alert (Ready False, BlockedUntilSpecChange) carries it too, so a
+	// reader comparing it with metadata.generation sees a refusal as current, not stale. It lags
+	// until the next pass after a spec change is applied. provider-runtime stamps it (v1.30.0).
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+
 	HyperdxAlertID     string `json:"hyperdxAlertId,omitempty"`
 	HyperdxDashboardID string `json:"hyperdxDashboardId,omitempty"`
 
@@ -264,7 +270,15 @@ type AlertList struct {
 var (
 	_ resource.Managed     = &Alert{}
 	_ resource.ManagedList = &AlertList{}
+
+	_ resource.GenerationObserver = &Alert{}
 )
+
+// GetObservedGeneration is status.observedGeneration (resource.GenerationObserver).
+func (mg *Alert) GetObservedGeneration() int64 { return mg.Status.ObservedGeneration }
+
+// SetObservedGeneration sets status.observedGeneration (resource.GenerationObserver).
+func (mg *Alert) SetObservedGeneration(g int64) { mg.Status.ObservedGeneration = g }
 
 // IsMetric says the Alert aggregates a metric rather than reading log rows.
 func (mg *Alert) IsMetric() bool {
