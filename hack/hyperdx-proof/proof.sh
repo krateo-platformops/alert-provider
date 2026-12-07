@@ -93,7 +93,8 @@ bad4=$(printf '%s\n' 'apiVersion: observability.krateo.io/v1alpha1' 'kind: Alert
 cel "$bad4" 'at least threshold' && pass "CRD refuses thresholdMax below threshold" || fail "CEL: thresholdMax < threshold admitted"
 
 echo "== port-forwards ($(ts))"
-k -n $NS port-forward deploy/hdx-clickstack-app 13000:3000 18000:8000 >/dev/null 2>&1 & PIDS+=($!)
+pf_app() { k -n $NS port-forward deploy/hdx-clickstack-app 13000:3000 18000:8000 >/dev/null 2>&1 & PF_APP=$!; PIDS+=($PF_APP); }
+pf_app
 k -n $NS port-forward svc/otel-collector 14318:4318 >/dev/null 2>&1 & PIDS+=($!)
 k -n $NS port-forward svc/clickhouse 18123:8123 >/dev/null 2>&1 & PIDS+=($!)
 for i in $(seq 1 60); do curl -s -o /dev/null http://127.0.0.1:18000/health && curl -s -o /dev/null http://127.0.0.1:18123/ping && break; sleep 2; done
@@ -387,11 +388,31 @@ echo "== HyperDX's totals vs ClickHouse's K and N over one fixed 5m window ($(ts
 END=$(( ($(date +%s) / 300) * 300 )); START=$((END - 300))
 kn=$(curl -s "http://127.0.0.1:18123/" --data-binary "SELECT sumIf(Value, Attributes['krateo.sli.error']='true'), sum(Value) FROM otel_metrics_sum WHERE MetricName='traces.span.metrics.calls' AND Attributes['service.name']='snowplow' AND TimeUnix >= toDateTime64($START,9) AND TimeUnix < toDateTime64($END,9) FORMAT TSV")
 K=$(echo "$kn" | cut -f1); NN=$(echo "$kn" | cut -f2)
-src=$(hdx_curl http://127.0.0.1:18000/api/v2/sources | python3 -I -c 'import json,sys; d=json.load(sys.stdin); d=d.get("data",d); print([s["id"] for s in d if s.get("kind")=="metric"][0])')
+# hdx_json reads one HyperDX answer into $2 only when it is HTTP 200 and has the shape asked for ($3, a
+# python expression over d, the parsed body). curl exits 0 on a 429 or 5xx once its retries run out, and
+# prints nothing when the last retry's connection is dropped, so the exit status, the HTTP code and the shape
+# are all checked. Anything else prints the code and the first 300 bytes of the body (the access key is only
+# in the header), restarts the app port-forward if it died, waits for the 100-a-minute window and tries
+# again, at most 5 times; then it fails the harness with that diagnostic. $4 is a POST body, if any.
+hdx_json() { local path=$1 out=$2 shape=$3 body=${4:-} code rc n
+  for n in 1 2 3 4 5; do
+    kill -0 $PF_APP 2>/dev/null || { echo "hdx_json: the app port-forward (pid $PF_APP) has exited, restarting it" >&2; pf_app; sleep 3; }
+    if [ -n "$body" ]; then
+      code=$(printf 'header = "Authorization: Bearer %s"\nheader = "Content-Type: application/json"\n' "$(key)" \
+        | curl -s -K - --retry 5 --retry-max-time 300 -o $out -w '%{http_code}' -X POST --data-binary "$body" http://127.0.0.1:18000$path); rc=$?
+    else code=$(hdx_curl -o $out -w '%{http_code}' http://127.0.0.1:18000$path); rc=$?; fi
+    if [ "$code" = 200 ] && python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if ('"$shape"') else 1)' $out 2>/dev/null; then return 0; fi
+    echo "hdx_json: $path attempt $n: curl exit $rc, HTTP $code, body ($(wc -c < $out 2>/dev/null || echo 0) bytes): $(head -c 300 $out 2>/dev/null | tr '\n' ' ')" >&2
+    sleep 20
+  done
+  echo "hdx_json: $path: no HTTP 200 with the expected shape after 5 attempts (last: HTTP $code)" >&2; return 1; }
+hdx_json /api/v2/sources $W/sources.json 'any(isinstance(s, dict) and s.get("kind") == "metric" for s in (d.get("data", d) if isinstance(d, dict) else d))' \
+  && src=$(python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); d=d.get("data",d) if isinstance(d,dict) else d; print([s["id"] for s in d if isinstance(s,dict) and s.get("kind")=="metric"][0])' $W/sources.json) || src=""
 body=$(python3 -I $P/series-body.py "$src" "$START" "$END")
-got=$(printf 'header = "Authorization: Bearer %s"\nheader = "Content-Type: application/json"\n' "$(key)" \
-  | curl -s -K - --retry 5 --retry-max-time 300 -X POST --data-binary "$body" http://127.0.0.1:18000/api/v2/charts/series \
-  | python3 -I -c 'import json,sys; d=json.load(sys.stdin)["data"]; b=[r for r in d if r.get("ts_bucket")==int(sys.argv[1])*1000]; print(b[0].get("series_0.data"), b[0].get("series_1.data")) if b else print("no-bucket")' "$START")
+got=""
+if [ -n "$src" ] && hdx_json /api/v2/charts/series $W/series.json 'isinstance(d, dict) and isinstance(d.get("data"), list)' "$body"; then
+  got=$(python3 -I -c 'import json,sys; d=json.load(open(sys.argv[2]))["data"]; b=[r for r in d if r.get("ts_bucket")==int(sys.argv[1])*1000]; print(b[0].get("series_0.data"), b[0].get("series_1.data")) if b else print("no-bucket")' "$START" $W/series.json)
+fi
 echo "window [$START,$END): ClickHouse K=$K N=$NN; HyperDX K,N=$got"
 [ "$got" = "$K $NN" ] && python3 -I -c "import sys; K,N=float(sys.argv[1]),float(sys.argv[2]); sys.exit(0 if N>0 and abs(K/N-0.03)<1e-12 else 1)" "$K" "$NN" \
   && pass "HyperDX's totals are exactly ClickHouse's K=$K, N=$NN (K/N = 0.03)" || fail "HyperDX totals '$got' vs ClickHouse '$K $NN'"
