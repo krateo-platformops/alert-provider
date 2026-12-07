@@ -133,7 +133,7 @@ func Setup(mgr ctrl.Manager, o Options) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		Named(name).
 		WithOptions(opts).
-		For(&v1alpha1.Alert{}, builder.WithPredicates(changed)).
+		For(&v1alpha1.Alert{}, builder.WithPredicates(predicate.Or[client.Object](changed, reconciler.JudgedAnnotationsChangedPredicate))).
 		Complete(ratelimiter.New(name, r, o.Controller.GlobalRateLimiter))
 }
 

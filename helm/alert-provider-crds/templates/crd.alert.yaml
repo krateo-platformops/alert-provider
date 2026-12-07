@@ -346,6 +346,12 @@ spec:
                     The metadata.generation the provider last observed and recorded a verdict for. A
                     refused Alert carries it too (Ready False, BlockedUntilSpecChange), so it reads as
                     current, not stale. Lags until the next pass after a spec change is applied.
+                observedAnnotationsDigest:
+                  type: string
+                  description: >
+                    The digest of the judged annotations (krateo.io/paused, krateo.io/management-policy,
+                    ...) the Ready condition was decided with. Stamped by provider-runtime, so a reader
+                    can tell that a Ready postdates an annotation edit. Absent on an older provider.
                 hyperdxAlertId:
                   type: string
                 hyperdxDashboardId:
