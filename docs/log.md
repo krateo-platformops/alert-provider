@@ -8,6 +8,9 @@ timestamp: 2026-08-20T00:00:00Z
 
 # Log
 
+## 2026-12-08
+- The four shared reusable-workflow calls (release-oci, release-notes, component-image-build, security) move from `.github` 3.5.1 to 3.10.2, pinned by commit. The reusables' new inputs (`index_charts`, `values_schema_strip`) and output (`derivation`) are optional and unused here; `dry_run` stays a string, `index_channel` stays `none`. No chart change.
+
 ## 2026-12-06
 - provider-runtime v1.32.0 (from v1.30.0): Alert also opts in to `resource.AnnotationsDigestObserver` (v1.31.0) over its own `status.observedAnnotationsDigest`, so a reader can tell that a `Ready` postdates an edit of a judged annotation. The CRD gains the status field (roll `alert-provider-crds` first: an older CRD prunes the stamp, harmlessly), and the Alert controller's `For` predicate is ORed with `reconciler.JudgedAnnotationsChangedPredicate`. A paused Alert with a spec change pending now reads `Ready=Unknown/ReconcilePaused`, and an unparsable `krateo.io/management-policy` or `krateo.io/deletion-policy` reads `Ready=False` with that reason. Needs core-provider 2.13.162 or later on the cluster, whose composition rollup reads those `Ready` writes.
 
