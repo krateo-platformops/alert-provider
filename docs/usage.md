@@ -49,8 +49,8 @@ spec:
 
 An Alert can aggregate a value read from each log row instead of counting the rows: set `value`
 (a ClickHouse SQL expression over the row) and `aggregation` (`avg`, `max`, `min`, `sum`, `p95`).
-For example, a tenant's daily LLM spend, from the gateway's access-log lines, which carry their
-cost and the tenant:
+For example, a tenant's daily LLM spend, from the agentgateway access log (exported over OTLP to
+`default.otel_logs`), whose rows carry the cost and the tenant as attributes:
 
 ```yaml
 apiVersion: observability.krateo.io/v1alpha1
@@ -61,9 +61,9 @@ metadata:
 spec:
   displayName: LLM spend of tenant acme
   where: >-
-    ServiceName = 'krateo-gateway' AND Body LIKE '%route=krateo-system/llm%'
-    AND Body LIKE '%tenant="acme"%'
-  value: toFloat64OrZero(extract(Body, 'agw\\.ai\\.usage\\.cost\\.total=([0-9.]+)'))
+    ScopeName = 'agentgateway.access' AND ServiceName = 'krateo-gateway'
+    AND LogAttributes['tenant'] = 'acme'
+  value: toFloat64OrNull(LogAttributes['cost_usd'])
   aggregation: sum
   interval: 1d
   threshold: 5
@@ -72,6 +72,11 @@ spec:
 ```
 
 - `value` requires `aggregation`, and `increase` is refused (it is a counter metric's).
+- `ServiceName` is the Gateway whose proxy served the request: `krateo-gateway` for the public LLM
+  route, `krateo-agent-gateway` for agent traffic. `LogAttributes['cost_usd']` is a string, and it
+  is absent when the model is unpriced, so read it with `toFloat64OrNull`: an absent cost means
+  unpriced, not free, and `sum`, `avg`, `max` and `min` skip the NULL rows instead of counting them
+  as 0 (`toFloat64OrZero` would drag `avg` and `min` down).
 - The count rules under `threshold` do not apply, and the firing opens no Incident, as for a
   metric.
 
