@@ -400,7 +400,7 @@ func withScript(name, src string) map[string]any {
 	return out
 }
 
-// The four failures seen on krateo-057, one per rule.
+// The four failures seen on a production cluster, one per rule.
 var brokenFixes = []struct {
 	name, script, src, says string
 }{

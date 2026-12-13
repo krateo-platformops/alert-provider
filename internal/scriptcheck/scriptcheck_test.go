@@ -72,7 +72,7 @@ func TestValidScriptsPassUntouched(t *testing.T) {
 	}
 }
 
-// The four failures from krateo-057, each refused with its rule. MUTATION: skipping any one rule
+// The four failures from a production cluster, each refused with its rule. MUTATION: skipping any one rule
 // in Script fails its case here.
 func TestEachRuleRefusesItsFixture(t *testing.T) {
 	for _, c := range []struct {

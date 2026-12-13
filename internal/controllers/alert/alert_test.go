@@ -710,7 +710,7 @@ func compareAlert(name, where string) compare.Alert {
 // status.stateObservedAt records a change of state, not a read: it is set on the create path, kept
 // on a pass that re-reads the same state, and set again when the state changes or the field is
 // empty. A heartbeat in status would wake every watcher of Alerts once a pass (33 UPDATEs a
-// minute on krateo-057).
+// minute on a production cluster).
 func TestStateObservedAtMovesOnlyOnChange(t *testing.T) {
 	h := newHarness(t, alertCR(k, "w", v1alpha1.AlertStatus{}))
 	h.pass(1) // the create path
