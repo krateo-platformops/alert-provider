@@ -44,7 +44,7 @@ func (l errorLog) got() []string {
 
 // A normal deletion ends with a pass whose Get finds the Alert gone: its finalizer was released
 // and the apiserver removed it. That pass is no error, so nothing is logged at ERROR (it inflated
-// error counts and could trip log-based alerts on krateo-057), and it neither fails nor requeues.
+// error counts and could trip log-based alerts on a production cluster), and it neither fails nor requeues.
 // provider-runtime v1.17.1 logs it at Debug; v1.15.0 logged "Cannot get managed resource" at ERROR.
 // MUTATION: provider-runtime v1.15.0 fails this.
 func TestAReconcileAfterAFinalizedDeleteLogsNoError(t *testing.T) {

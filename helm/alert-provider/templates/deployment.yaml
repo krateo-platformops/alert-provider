@@ -108,7 +108,7 @@ metadata:
 rules:
   # CLUSTER-WIDE READ. The RCA is asked to explain arbitrary cluster failures, so it must be able to
   # READ arbitrary cluster objects. Without this it could read nothing but its own CRDs, and every
-  # k8s tool call in an analysis came back Forbidden — on krateo-057 three separate reports recorded
+  # k8s tool call in an analysis came back Forbidden — on a production cluster three separate reports recorded
   # it in status.missingContext ("User krateo-alert-troubleshooter cannot get/list ..."), and the
   # analysis silently fell back to ClickHouse logs alone while still publishing 0.95-0.98 confidence.
   # An RCA that never read a live object is indistinguishable from a grounded one unless you open
