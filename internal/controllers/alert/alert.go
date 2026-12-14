@@ -335,12 +335,13 @@ func (e *external) rowSource(a *v1alpha1.Alert) (map[string]any, error) {
 	return hyperdx.OfKind(e.sources, kind)
 }
 
-// describe sets status.type and the OpensIncidents condition. Both follow from the spec, the pause
+// describe sets status.type, status.severity (the spec's, absent when it has none) and the OpensIncidents condition. Both follow from the spec, the pause
 // annotation and the namespace, so every pass sets them, and Update sets them again: a status
 // Observe sets is lost when provider-runtime adds the finalizer to a new Alert, which reloads it.
 // An unchanged condition keeps its lastTransitionTime.
 func describe(home string, a *v1alpha1.Alert) {
 	a.Status.Type = a.AlertType()
+	a.Status.Severity = a.Spec.Severity
 	a.SetConditions(a.OpensIncidents(home))
 }
 
@@ -930,7 +931,7 @@ func (f *firings) start(ctx context.Context, a *v1alpha1.Alert, source map[strin
 		Name: a.Name, DisplayName: a.Spec.DisplayName, Where: a.Spec.Where, Interval: a.Spec.Interval,
 		Threshold: pyfmt.NumberStr(threshold(a.Spec)), ThresholdType: a.Spec.ThresholdType, Description: a.Spec.Description,
 		Runbook: a.Spec.Runbook, Source: a.Spec.Source,
-	}}
+	}, Severity: a.Spec.Severity}
 	hdx, sourceID, group := f.hdx(), hyperdx.ID(source), compare.GroupOf(a.Spec.Source)
 	records := func(ctx context.Context, where string, seconds int) ([]compare.Row, error) {
 		return hdx.RecordCounts(ctx, sourceID, where, seconds, group)

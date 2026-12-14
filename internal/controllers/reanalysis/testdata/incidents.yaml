@@ -19,4 +19,8 @@ spec:
           type: object
           properties:
             spec: {type: object, x-kubernetes-preserve-unknown-fields: true}
-            status: {type: object, x-kubernetes-preserve-unknown-fields: true}
+            status:
+              type: object
+              x-kubernetes-preserve-unknown-fields: true
+              properties:
+                severity: {type: string, enum: [Critical, High, Medium, Low]}

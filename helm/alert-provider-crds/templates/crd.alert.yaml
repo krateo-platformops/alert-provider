@@ -306,6 +306,14 @@ spec:
                     with aggregation increase, and a histogram Metric's Alert is Invalid with it. A
                     key that is a column name of HyperDX's metric query (Attributes, Value,
                     ServiceName, ...) is refused: the tile aliases each key as itself.
+                severity:
+                  type: string
+                  enum: [Critical, High, Medium, Low]
+                  description: >
+                    How serious a firing of this Alert is. Optional, with no default: an Alert
+                    that sets none has none. The incident the Alert opens copies it once, into
+                    its status.severity and its observability.krateo.io/severity label, and keeps
+                    it whatever the Alert becomes; incidents already open are not changed.
                 consecutiveWindows:
                   type: integer
                   minimum: 1
@@ -317,6 +325,12 @@ spec:
             status:
               type: object
               properties:
+                severity:
+                  type: string
+                  enum: [Critical, High, Medium, Low]
+                  description: >
+                    Mirror of spec.severity, written by the provider on each pass; absent while the
+                    spec has none.
                 conditions:
                   type: array
                   description: >
