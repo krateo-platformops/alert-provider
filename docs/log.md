@@ -8,6 +8,9 @@ timestamp: 2026-08-20T00:00:00Z
 
 # Log
 
+## 2026-12-14
+- `Alert.spec.severity` (optional `Critical | High | Medium | Low`, no default) and its mirror `status.severity`. The incident an Alert opens copies the severity once into `status.severity` and the label `observability.krateo.io/severity`, and never rewrites either; no backfill. Roll `alert-provider-crds` first (an older CRD refuses the field on an Alert and prunes the mirror), and the Incident CRD must carry `status.severity` with the same enum, or the apiserver prunes it from the Incident.
+
 ## 2026-12-08
 - The four shared reusable-workflow calls (release-oci, release-notes, component-image-build, security) move from `.github` 3.5.1 to 3.10.2, pinned by commit. The reusables' new inputs (`index_charts`, `values_schema_strip`) and output (`derivation`) are optional and unused here; `dry_run` stays a string, `index_channel` stays `none`. No chart change.
 

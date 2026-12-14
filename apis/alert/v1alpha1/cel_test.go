@@ -238,3 +238,32 @@ func TestTheReservedGroupKeysAreTheRulesList(t *testing.T) {
 		t.Fatalf("rule\n got %s\nwant %s", got, want)
 	}
 }
+
+// TestSeverityAdmitsTheFourLevelsAndNothingElse holds spec.severity to its enum, with no default:
+// an Alert that sets none stays without one.
+func TestSeverityAdmitsTheFourLevelsAndNothingElse(t *testing.T) {
+	s := specSchema(t)
+	const base = "interval: 5m\nthreshold: 1\nthresholdType: above\n"
+	for _, v := range []string{"Critical", "High", "Medium", "Low"} {
+		if got := admit(t, s, base+"severity: "+v+"\n"); len(got) != 0 {
+			t.Errorf("%s refused: %v", v, got)
+		}
+	}
+	if got := admit(t, s, base); len(got) != 0 {
+		t.Errorf("no severity refused: %v", got)
+	}
+	for _, v := range []string{"critical", "Urgent", "Sev1", "\"\""} {
+		got := admit(t, s, base+"severity: "+v+"\n")
+		if len(got) == 0 || !strings.Contains(strings.Join(got, "\n"), "severity") {
+			t.Errorf("%s admitted, or refused for another reason: %v", v, got)
+		}
+	}
+	var obj map[string]any
+	if err := yaml.Unmarshal([]byte(base), &obj); err != nil {
+		t.Fatal(err)
+	}
+	structuraldefaulting.Default(obj, s.structural)
+	if _, ok := obj["severity"]; ok {
+		t.Error("the CRD defaults spec.severity")
+	}
+}

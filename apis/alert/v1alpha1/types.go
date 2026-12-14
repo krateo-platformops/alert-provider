@@ -51,6 +51,15 @@ const (
 	SourceTraces = "traces"
 )
 
+// Severities of an Alert (spec.severity), mirrored on status.severity and copied once onto the
+// incident an Alert opens.
+const (
+	SeverityCritical = "Critical"
+	SeverityHigh     = "High"
+	SeverityMedium   = "Medium"
+	SeverityLow      = "Low"
+)
+
 // Types of an Alert (status.type): what it evaluates, which follows from its spec.
 const (
 	// AlertTypeLogs counts log rows.
@@ -175,6 +184,13 @@ type AlertSpec struct {
 	// ConsecutiveWindows is how many consecutive intervals the condition must hold before the
 	// alert fires; HyperDX counts them per group. 1 when unset.
 	ConsecutiveWindows int32 `json:"consecutiveWindows,omitempty"`
+
+	// Severity is how serious the Alert's firing is: Critical, High, Medium or Low. Optional, and
+	// never defaulted: an Alert that sets none has none. The incident the Alert opens carries it
+	// from then on (status.severity and the observability.krateo.io/severity label).
+	// +kubebuilder:validation:Enum=Critical;High;Medium;Low
+	// +optional
+	Severity string `json:"severity,omitempty"`
 }
 
 // MaxGroups caps status.groups: the groups past it are counted in status.groupsTruncated.
@@ -252,6 +268,11 @@ type AlertStatus struct {
 	GroupsTruncated int32 `json:"groupsTruncated,omitempty"`
 
 	Error string `json:"error,omitempty"`
+
+	// Severity mirrors spec.severity, written on each pass; absent while the spec has none.
+	// +kubebuilder:validation:Enum=Critical;High;Medium;Low
+	// +optional
+	Severity string `json:"severity,omitempty"`
 }
 
 // +kubebuilder:object:root=true
