@@ -12,8 +12,16 @@ on:
     tags: ["[0-9]+.[0-9]+.[0-9]+"]
   workflow_dispatch:
     inputs:
+      # chart_version is the one input a manual run MUST fill in, and both tempting values are refused.
+      # Left empty it resolves to github.ref_name, which on a dispatch is the BRANCH, not a version, and the
+      # run is refused before anything is packaged. Set to the latest tag it is refused by the
+      # chart-version guard: that version is published, a published chart version is immutable, and main has
+      # moved on since the tag, so the run would repackage different contents under a published number. The
+      # guard fires in a dry run on purpose — a rehearsal that passed it would be a false reassurance about
+      # the release that follows (run 48084138490 is the worked example: a rehearsal dispatched at 0.2.93).
+      # Pass the NEXT UNPUBLISHED X.Y.Z; docs/release.md says how to check that it is free.
       chart_version:
-        description: "Chart version (CHART_VERSION). Default: the git tag."
+        description: "The X.Y.Z this run releases or rehearses. A tag push takes it from the tag; a manual run must set it to the NEXT UNPUBLISHED version (empty = the branch name, the latest tag = already published; both are refused)."
         required: false
       app_version:
         description: "App image version (APP_VERSION). Default: latest tag of the app repo."

@@ -9,8 +9,9 @@ type: application
 # bump no longer triggers a CRD-version migration of this CRD, so it can never re-migrate or (on a
 # handover mis-fire) tear it down. See core-provider#89.
 #
-# Versioned with the SAME release tag as the main chart (alert-provider): release-tag.yaml
+# Versioned with the SAME release tag as the main chart (alert-provider): release-oci.yaml
 # substitutes the CHART_VERSION placeholder with the git tag, so one repo tag publishes both charts.
+# (release-tag.yaml stamped it before the move to the shared reusable; it builds the IMAGE now.)
 version: CHART_VERSION
 
 home: https://krateo.io

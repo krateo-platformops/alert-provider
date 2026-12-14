@@ -8,6 +8,10 @@ timestamp: 2026-08-20T00:00:00Z
 
 # Log
 
+## 2026-12-14
+- `docs/release.md` described the release as it was before the move to the shared reusables: it credited `release-image.yaml` (deleted) with the image and `release-tag.yaml` with stamping `CHART_VERSION` and publishing the chart. `release-tag.yaml` builds the IMAGE; `release-oci.yaml` stamps and publishes BOTH charts. The `-crds` chart's own comment named the same stale workflow. No behaviour change — the runbook and a comment had drifted from the workflows.
+- The runbook now states the dispatch contract, which is where a manual run goes wrong: `release-oci.yaml`'s `chart_version` must be the NEXT UNPUBLISHED `X.Y.Z`. Empty resolves to the branch name and is refused as non-semver; the latest tag is refused as immutable, in a dry run too. The input's own description said only "Default: the git tag", which on a branch dispatch is not a version at all.
+
 ## 2026-12-08
 - The four shared reusable-workflow calls (release-oci, release-notes, component-image-build, security) move from `.github` 3.5.1 to 3.10.2, pinned by commit. The reusables' new inputs (`index_charts`, `values_schema_strip`) and output (`derivation`) are optional and unused here; `dry_run` stays a string, `index_channel` stays `none`. No chart change.
 
