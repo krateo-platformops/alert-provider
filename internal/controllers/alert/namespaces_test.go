@@ -353,14 +353,19 @@ func TestATenantFiringNeverReachesTheComparisonOrTheRCAOfAnAgentThatCannotConfin
 
 // --- reference labels ---
 
-// The provider writes the validated reference labels on the Alert, removes the ones that point
-// out of a tenant's namespace, and hands them to the writer, which puts them on the Incident.
+// The provider hands the validated reference labels to the writer, which puts them on the
+// Incident, and leaves the Alert's own labels exactly as they were (they are the composition
+// controller's, not the provider's).
 func TestAnAlertCarriesItsReferenceLabelsToTheWriter(t *testing.T) {
+	stamped := map[string]string{v1alpha1.LabelCompositionNamespace: teamA, v1alpha1.LabelCompositionName: "shop",
+		v1alpha1.LabelCompositionKind: "FireworksApp", v1alpha1.LabelCompositionGroup: "composition.krateo.io",
+		v1alpha1.LabelCompositionResource: "fireworksapps", "krateo.io/composition-id": "0b6f",
+		"krateo.io/composition-installed-version": "1.0.0"}
 	good := tenantCR(teamA, "shop-down", "w1")
-	good.Labels = map[string]string{v1alpha1.LabelCompositionName: "shop", v1alpha1.LabelCompositionKind: "FireworksApp",
-		v1alpha1.LabelCompositionAPIGroup: "composition.krateo.io", v1alpha1.LabelService: "openstack"}
+	good.Labels = copyMap(stamped)
 	foreign := tenantCR(teamA, "foreign", "w2")
-	foreign.Labels = map[string]string{v1alpha1.LabelCompositionNamespace: "team-b", v1alpha1.LabelCompositionName: "shop"}
+	foreign.Labels = map[string]string{v1alpha1.LabelCompositionNamespace: "team-b", v1alpha1.LabelCompositionName: "shop",
+		"krateo.io/composition-id": "9"}
 	h := newHarness(t, good, foreign)
 	var got []incident.Alert
 	h.conn.firings.fire = func(_ context.Context, a incident.Alert, _ incident.Records) { got = append(got, a) }
@@ -370,17 +375,24 @@ func TestAnAlertCarriesItsReferenceLabelsToTheWriter(t *testing.T) {
 	}
 	h.pass(1)
 
-	eq(t, "labels on the Alert", h.getIn(teamA, "shop-down").Labels, map[string]string{
-		v1alpha1.LabelCompositionNamespace: teamA, v1alpha1.LabelCompositionName: "shop", v1alpha1.LabelCompositionKind: "FireworksApp",
-		v1alpha1.LabelCompositionAPIGroup: "composition.krateo.io", v1alpha1.LabelService: "openstack"})
-	eq(t, "a foreign reference is removed", len(h.getIn(teamA, "foreign").Labels), 0)
+	eq(t, "the Alert keeps all seven labels", h.getIn(teamA, "shop-down").Labels, stamped)
+	eq(t, "the foreign Alert keeps its labels too", h.getIn(teamA, "foreign").Labels, map[string]string{
+		v1alpha1.LabelCompositionNamespace: "team-b", v1alpha1.LabelCompositionName: "shop", "krateo.io/composition-id": "9"})
 	refs := map[string]map[string]string{}
 	for _, a := range got {
 		refs[a.Name] = a.References
 	}
 	eq(t, "references to the writer", refs, map[string]map[string]string{
 		"shop-down": {v1alpha1.LabelCompositionNamespace: teamA, v1alpha1.LabelCompositionName: "shop",
-			v1alpha1.LabelCompositionKind: "FireworksApp", v1alpha1.LabelCompositionAPIGroup: "composition.krateo.io",
-			v1alpha1.LabelService: "openstack"},
+			v1alpha1.LabelCompositionKind: "FireworksApp", v1alpha1.LabelCompositionGroup: "composition.krateo.io",
+			v1alpha1.LabelCompositionResource: "fireworksapps"},
 		"foreign": nil})
+}
+
+func copyMap(m map[string]string) map[string]string {
+	out := map[string]string{}
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
 }

@@ -211,8 +211,10 @@ reason `AnalysisNotConfined`). Its `metricRef` names a Metric in its own namespa
 
 ### Linking an Alert to a composition or a service
 
-Label the Alert with what it is about; the provider validates the labels, keeps them on the Alert
-and copies them onto every Incident it opens (see [Reference labels](overview.md#reference-labels)):
+An Alert made by the composition controller already carries the composition's labels. For one
+written by hand, label it with what it is about; the provider validates the labels and copies them
+onto every Incident it opens, leaving the Alert's own untouched (see
+[Reference labels](overview.md#reference-labels)):
 
 ```yaml
 apiVersion: observability.krateo.io/v1alpha1
@@ -223,7 +225,8 @@ metadata:
   labels:
     krateo.io/composition-name: shop
     krateo.io/composition-kind: FireworksApp
-    krateo.io/composition-apigroup: composition.krateo.io
+    krateo.io/composition-group: composition.krateo.io
+    krateo.io/composition-resource: fireworksapps
     # krateo.io/composition-namespace defaults to the Alert's namespace; a tenant's Alert may name no other
     krateo.io/service: openstack        # optional: an external service, for a console link
 spec:
@@ -232,5 +235,5 @@ spec:
 ```
 
 A metric Alert may put the same keys in `spec.labels`, the attribute values its points carry.
-The portal links `/compositions/<namespace>/<name>?apiVersion=<apigroup>/<version>&kind=<kind>` from
+The portal links `/compositions/<namespace>/<name>?apiVersion=<group>/<version>&kind=<kind>` from
 them, and a service's console from `krateo.io/service`.

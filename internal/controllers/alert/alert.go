@@ -18,7 +18,6 @@ package alert
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -538,7 +537,6 @@ func (e *external) observe(ctx context.Context, mg resource.Managed) (reconciler
 		return reconciler.ExternalObservation{ResourceExists: a.Status.HyperdxAlertID != "" || a.Status.HyperdxDashboardID != ""}, nil
 	}
 	e.describe(a)
-	e.writeReferences(ctx, a)
 	if e.throttled != nil {
 		obs, _ := e.throttle(ctx, a, e.throttled)
 		return obs, nil
@@ -940,49 +938,4 @@ func (f *firings) forget(uid types.UID) {
 	f.mu.Lock()
 	delete(f.last, uid)
 	f.mu.Unlock()
-}
-
-// writeReferences makes the Alert's reference labels (v1alpha1.References) the validated ones: the
-// valid labels stay or are added (a metric Alert's from its spec.labels), the invalid and the ones
-// that point out of a tenant's namespace are removed. One merge patch, only when something differs;
-// a failure is logged and the next pass retries, nothing else depends on it.
-func (e *external) writeReferences(ctx context.Context, a *v1alpha1.Alert) {
-	want := a.References(e.home)
-	patch := map[string]any{}
-	for _, k := range v1alpha1.ReferenceLabels {
-		have, has := a.Labels[k]
-		switch w, ok := want[k]; {
-		case ok && (!has || have != w):
-			patch[k] = w
-		case !ok && has:
-			patch[k] = nil
-		}
-	}
-	if len(patch) == 0 || e.kube == nil {
-		return
-	}
-	// A copy that holds only the identity: a patch reads the server's whole object back into its
-	// target, which would overwrite the status this pass has set on a.
-	target := &v1alpha1.Alert{ObjectMeta: metav1.ObjectMeta{Namespace: a.Namespace, Name: a.Name}}
-	body, err := json.Marshal(map[string]any{"metadata": map[string]any{"labels": patch}})
-	if err == nil {
-		err = e.kube.Patch(ctx, target, client.RawPatch(types.MergePatchType, body))
-	}
-	if err != nil {
-		e.log.Info(fmt.Sprintf("[reconciler] Alert %s/%s: reference labels not written (%s)", a.Namespace, a.Name, err))
-		return
-	}
-	// The patch moved the object on: the writes provider-runtime makes from a must follow it, or
-	// they conflict.
-	a.ResourceVersion = target.ResourceVersion
-	if a.Labels == nil {
-		a.Labels = map[string]string{}
-	}
-	for k, v := range patch {
-		if s, ok := v.(string); ok {
-			a.Labels[k] = s
-		} else {
-			delete(a.Labels, k)
-		}
-	}
 }
