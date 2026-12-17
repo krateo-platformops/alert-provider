@@ -285,10 +285,11 @@ label on the Alert.
 | `krateo.io/composition-resource` | its plural resource name, e.g. `fireworksapps` |
 | `krateo.io/service` | an external service the Alert is about, e.g. `openstack` (optional, independent of the composition) |
 
-The rule: the composition name and namespace are required for a link (the namespace defaults to
-the Alert's own); the kind, group and resource are each copied when present and simply absent on
-the Incident when they are not. `-id` and `-installed-version` are not copied. Each value must be a
-valid label value, or it is left out. The Alert's author, or the composition controller, sets the
+The rule: the five composition labels are all-or-none, copied only when all five have a valid
+value (the namespace defaults to the Alert's own when absent, the group may come from `-apigroup`),
+else none of them, so a reader never sees a partial set; `krateo.io/service` is independent of them.
+`-id` and `-installed-version` are not copied. Each value must be a
+valid label value, or the set is not copied. The Alert's author, or the composition controller, sets the
 labels on the Alert; a metric Alert may instead declare them as the attribute values its
 `spec.labels` keep, under the same keys (the points of one composition). The Alert's label wins. An
 Alert outside the home namespace gets composition labels on its Incident only when the

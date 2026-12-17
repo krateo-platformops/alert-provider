@@ -27,6 +27,47 @@ func copied(m map[string]string, drop ...string) map[string]string {
 	return out
 }
 
+func withKV(m map[string]string, k, v string) map[string]string { o := copied(m); o[k] = v; return o }
+func withNS(m map[string]string, ns string) map[string]string {
+	return withKV(m, LabelCompositionNamespace, ns)
+}
+func withAPIGroup(m map[string]string, g string) map[string]string {
+	o := copied(m, "krateo.io/composition-id", "krateo.io/composition-installed-version")
+	o[LabelCompositionAPIGroup] = g
+	if g != "composition.krateo.io" { // -group is present and wins
+		return o
+	}
+	delete(o, LabelCompositionGroup)
+	return o
+}
+
+// The five are all-or-none: each one missing or invalid drops all five and keeps the service.
+func TestReferencesAreAllOrNone(t *testing.T) {
+	five := copied(stamped, "krateo.io/composition-id", "krateo.io/composition-installed-version")
+	in := withKV(five, LabelService, "openstack")
+	if got := labelled("team-a", in, logCount).References(home); !reflect.DeepEqual(got, in) {
+		t.Fatalf("control, a complete set: %v", got)
+	}
+	for _, k := range ReferenceLabels[:5] {
+		for _, how := range []string{"missing", "invalid"} {
+			l := copied(in)
+			if how == "missing" {
+				delete(l, k)
+			} else {
+				l[k] = "bad value!"
+			}
+			got := labelled("team-a", l, logCount).References(home)
+			want := map[string]string{LabelService: "openstack"}
+			if k == LabelCompositionNamespace && how == "missing" { // the Alert's own
+				want = in
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("%s %s: %v, want %v", k, how, got, want)
+			}
+		}
+	}
+}
+
 func TestReferences(t *testing.T) {
 	five := copied(stamped, "krateo.io/composition-id", "krateo.io/composition-installed-version")
 	withService := copied(five)
@@ -42,14 +83,11 @@ func TestReferences(t *testing.T) {
 		{"a service alone", labelled("team-a", map[string]string{LabelService: "openstack"}, logCount),
 			map[string]string{LabelService: "openstack"}},
 		{"a service rides along", labelled("team-a", copied(withService), logCount), withService},
-		{"-apigroup alone is the group", labelled("team-a", map[string]string{LabelCompositionName: "shop",
-			LabelCompositionAPIGroup: "composition.krateo.io"}, logCount),
-			map[string]string{LabelCompositionNamespace: "team-a", LabelCompositionName: "shop", LabelCompositionGroup: "composition.krateo.io"}},
-		{"-group wins over -apigroup", labelled("team-a", map[string]string{LabelCompositionName: "shop",
-			LabelCompositionGroup: "right.io", LabelCompositionAPIGroup: "wrong.io"}, logCount),
-			map[string]string{LabelCompositionNamespace: "team-a", LabelCompositionName: "shop", LabelCompositionGroup: "right.io"}},
-		{"kind, group and resource may each be absent", labelled("team-a", map[string]string{LabelCompositionName: "shop"}, logCount),
-			map[string]string{LabelCompositionNamespace: "team-a", LabelCompositionName: "shop"}},
+		{"control: no group at all, none", labelled("team-a", copied(stamped, LabelCompositionGroup, "krateo.io/composition-id",
+			"krateo.io/composition-installed-version"), logCount), nil}, // control: no group at all, none
+		{"-apigroup fills the group", labelled("team-a", withAPIGroup(stamped, "composition.krateo.io"), logCount), five},
+		{"-group wins over -apigroup", labelled("team-a", withAPIGroup(stamped, "wrong.io"), logCount), five},
+		{"an absent namespace is the alert's own", labelled("team-a", copied(stamped, LabelCompositionNamespace), logCount), five},
 		{"no name, no composition", labelled("team-a", map[string]string{LabelCompositionNamespace: "team-a",
 			LabelCompositionKind: "FireworksApp"}, logCount), nil},
 		{"a tenant cannot point at another namespace", labelled("team-a", copied(stamped, LabelCompositionNamespace,
@@ -57,22 +95,15 @@ func TestReferences(t *testing.T) {
 		{"a tenant pointing elsewhere gets none of them", labelled("team-a", map[string]string{LabelCompositionNamespace: "team-b",
 			LabelCompositionName: "shop", LabelCompositionKind: "FireworksApp", LabelService: "openstack"}, logCount),
 			map[string]string{LabelService: "openstack"}},
-		{"home may point anywhere", labelled(home, map[string]string{LabelCompositionNamespace: "team-b",
-			LabelCompositionName: "shop", LabelCompositionGroup: "composition.krateo.io"}, logCount),
-			map[string]string{LabelCompositionNamespace: "team-b", LabelCompositionName: "shop", LabelCompositionGroup: "composition.krateo.io"}},
-		{"an invalid value is left out", labelled("team-a", map[string]string{LabelCompositionName: "shop",
-			LabelCompositionKind: "bad kind!", LabelService: "openstack"}, logCount),
-			map[string]string{LabelCompositionNamespace: "team-a", LabelCompositionName: "shop", LabelService: "openstack"}},
+		{"home may point anywhere", labelled(home, withNS(stamped, "team-b"), logCount), withNS(five, "team-b")},
+		{"an invalid kind drops all five, not the service", labelled("team-a", withKV(withService, LabelCompositionKind, "bad kind!"), logCount),
+			map[string]string{LabelService: "openstack"}},
 		{"an invalid name drops the composition", labelled("team-a", map[string]string{LabelCompositionName: "bad name!",
 			LabelService: "openstack"}, logCount), map[string]string{LabelService: "openstack"}},
 		{"a metric alert declares them as the points it keeps", labelled("team-a", nil, AlertSpec{
-			MetricRef: metric.MetricRef, Aggregation: AggregationMin,
-			Labels: map[string]string{LabelCompositionName: "shop", LabelCompositionKind: "FireworksApp", LabelCompositionAPIGroup: "composition.krateo.io"}}),
-			map[string]string{LabelCompositionNamespace: "team-a", LabelCompositionName: "shop", LabelCompositionKind: "FireworksApp",
-				LabelCompositionGroup: "composition.krateo.io"}},
+			MetricRef: metric.MetricRef, Aggregation: AggregationMin, Labels: copied(stamped)}), five},
 		{"the author's label wins over the metric's", labelled("team-a", map[string]string{LabelCompositionName: "mine"},
-			AlertSpec{Labels: map[string]string{LabelCompositionName: "points"}}),
-			map[string]string{LabelCompositionNamespace: "team-a", LabelCompositionName: "mine"}},
+			AlertSpec{Labels: copied(stamped)}), withKV(five, LabelCompositionName, "mine")},
 	} {
 		if got := c.a.References(home); !reflect.DeepEqual(got, c.want) {
 			t.Errorf("%s: %v, want %v", c.what, got, c.want)

@@ -46,10 +46,10 @@ var compositionLabels = ReferenceLabels[:5]
 // Alert is not changed.
 //
 //   - A value that is not a valid label value is left out.
-//   - The composition labels are copied only when krateo.io/composition-name is valid; name and
-//     namespace are what a link needs. The kind, group and resource may each be absent (a hand-
-//     authored Alert), and that one label is then absent on the Incident.
-//   - An absent composition namespace is the Alert's own.
+//   - The five composition labels are all-or-none: they are copied only when all five have a valid
+//     value, else none of them is (a reader builds a link from all five and never sees a partial
+//     set). krateo.io/service is independent of them.
+//   - An absent composition namespace is the Alert's own; an invalid one is not defaulted.
 //   - An Alert outside home may point only into its own namespace: another namespace's
 //     composition is dropped whole (none of the composition labels), so a tenant Incident never
 //     links outside its namespace. The home namespace may point anywhere.
@@ -87,10 +87,14 @@ func (mg *Alert) References(home string) (out map[string]string) {
 	pick(LabelCompositionKind)
 	pick(LabelCompositionGroup, LabelCompositionAPIGroup)
 	pick(LabelCompositionResource)
-	if out[LabelCompositionNamespace] == "" {
-		out[LabelCompositionNamespace] = mg.Namespace
+	if out[LabelCompositionNamespace] == "" && mg.Labels[LabelCompositionNamespace] == "" && mg.Spec.Labels[LabelCompositionNamespace] == "" {
+		out[LabelCompositionNamespace] = mg.Namespace // absent, not invalid: the Alert's own
 	}
-	if mg.Namespace != home && out[LabelCompositionNamespace] != mg.Namespace {
+	complete := true
+	for _, k := range compositionLabels {
+		complete = complete && out[k] != ""
+	}
+	if !complete || (mg.Namespace != home && out[LabelCompositionNamespace] != mg.Namespace) {
 		for _, k := range compositionLabels {
 			delete(out, k)
 		}
