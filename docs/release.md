@@ -28,13 +28,14 @@ A rehearsal still has to be told **which version it is pretending to release**, 
 So pass the **next unpublished** `X.Y.Z`, and confirm it is free first. Check the `-crds` chart as well as the app chart — they share one version line, and a version is free only if it is free in both:
 
 ```console
-$ helm show chart oci://ghcr.io/krateo-platformops/charts/alert-provider-crds --version 0.2.94
-Error: failed to perform "FetchReference" on source: ...alert-provider-crds:0.2.94: not found
+$ NEXT=X.Y.Z   # the version you are about to release or rehearse
+$ helm show chart oci://ghcr.io/krateo-platformops/charts/alert-provider-crds --version "$NEXT"
+Error: failed to perform "FetchReference" on source: ...alert-provider-crds:X.Y.Z: not found
 $ echo $?
 1
 ```
 
-A non-zero exit with `not found` means the version is free. Always pair it with a version you know *is* published, so that a registry fault answering "not found" to everything cannot read as free:
+A non-zero exit with `not found` means the version is free. Always pair it with a version you know *is* published (the latest tag will do; `0.2.92` here), so that a registry fault answering "not found" to everything cannot read as free:
 
 ```console
 $ helm show chart oci://ghcr.io/krateo-platformops/charts/alert-provider-crds --version 0.2.92 >/dev/null

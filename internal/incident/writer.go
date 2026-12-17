@@ -39,6 +39,10 @@ const (
 	// means a person: no comparison, no RCA and no reanalysis, so no model reads what the alert
 	// matched. For an alert whose records are the leak, such as a token in telemetry.
 	LabelAnalysis = "observability.krateo.io/analysis"
+
+	// LabelSeverity is the Alert's severity, on an Incident, set when the incident opens and never
+	// changed; absent when the Alert had none. status.severity carries the same value.
+	LabelSeverity = "observability.krateo.io/severity"
 	AnalysisHuman = "human"
 	// AnnotationLastCoveredAt, on an open incident, is the RFC 3339 time it last covered a firing
 	// of its alert (see recordCover). With its creation it says whether the incident is still fresh
@@ -111,6 +115,9 @@ type Alert struct {
 	Namespace string
 	// HumanAnalysis is the Alert's LabelAnalysis saying AnalysisHuman.
 	HumanAnalysis bool
+	// Severity is the Alert's spec.severity ("" when it has none): copied once onto an incident
+	// this firing opens, never onto one it only joins.
+	Severity string
 }
 
 // HumanOnly is status.error on an incident no model analyses: it says why it has no scripts.
@@ -713,6 +720,9 @@ func (w *Writer) openOrCover(ctx context.Context, ns string, alert Alert, prompt
 	if alert.HumanAnalysis {
 		labels[LabelAnalysis] = AnalysisHuman
 	}
+	if alert.Severity != "" {
+		labels[LabelSeverity] = alert.Severity
+	}
 	meta := map[string]any{"name": name, "namespace": ns, "labels": labels}
 	ann := map[string]any{}
 	if len(stale) > 0 {
@@ -756,11 +766,21 @@ func (w *Writer) openOrCover(ctx context.Context, ns string, alert Alert, prompt
 	case alert.HumanAnalysis:
 		first = map[string]any{"state": "Open", "error": HumanOnly, "completedAt": now}
 	case w.cfg.NoAgent:
+		// openForAPerson writes the state conditionally and may find the incident moved on, so the
+		// severity, written once and only here, goes first on its own.
+		if alert.Severity != "" {
+			if err := w.kube.PatchStatus(ctx, ns, name, map[string]any{"status": map[string]any{"severity": alert.Severity}}); err != nil {
+				return nil, len(stale), err
+			}
+		}
 		if err := w.openForAPerson(ctx, ns, name); err != nil {
 			return nil, len(stale), err
 		}
 		logging.WithContext(w.log, ctx).Info(fmt.Sprintf("[incident] %s/%s: opened, no analysis agent", ns, name))
 		return created, len(stale), nil
+	}
+	if alert.Severity != "" {
+		first["severity"] = alert.Severity
 	}
 	if err := w.kube.PatchStatus(ctx, ns, name, map[string]any{"status": first}); err != nil {
 		return nil, len(stale), err
