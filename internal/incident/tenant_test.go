@@ -53,7 +53,7 @@ func (c *scopedCase) fireTenant(refs map[string]string) {
 func TestATenantAlertOpensItsIncidentInTheTenantNamespace(t *testing.T) {
 	c := newScopedCase(t)
 	refs := map[string]string{"krateo.io/composition-namespace": tenant, "krateo.io/composition-name": "shop",
-		"krateo.io/composition-kind": "FireworksApp", "krateo.io/composition-apigroup": "composition.krateo.io",
+		"krateo.io/composition-kind": "FireworksApp", "krateo.io/composition-group": "composition.krateo.io", "krateo.io/composition-resource": "fireworksapps",
 		"krateo.io/service": "openstack"}
 	c.fireTenant(refs)
 

@@ -270,25 +270,33 @@ confinement, which the card and the attestation make a condition, not an assumpt
 
 ### Reference labels
 
-An Alert and the Incidents it opens carry labels that say what they are about, so a reader links
-them without parsing a query:
+The `krateo.io/composition-*` labels are the platform's composition controller's: it stamps them on
+every object a composition renders (also `-id` and `-installed-version`). The provider reads them
+from the Alert and copies a validated subset onto every Incident the Alert opens, so a reader (the
+portal) links an Incident to its composition without parsing a query. It never writes or removes a
+label on the Alert.
 
-| Label | Value |
+| Label on the Incident | Value |
 |---|---|
 | `krateo.io/composition-namespace` | the composition's namespace (the Alert's own when absent) |
-| `krateo.io/composition-name` | the composition's name; **without it no composition label is written** |
+| `krateo.io/composition-name` | the composition's name |
 | `krateo.io/composition-kind` | its kind, e.g. `FireworksApp` |
-| `krateo.io/composition-apigroup` | its API group, e.g. `composition.krateo.io` |
+| `krateo.io/composition-group` | its API group, e.g. `composition.krateo.io` (`krateo.io/composition-apigroup` on the Alert is read only as a fallback, for an Alert written by hand following 0.2.95's docs; it is never written) |
+| `krateo.io/composition-resource` | its plural resource name, e.g. `fireworksapps` |
 | `krateo.io/service` | an external service the Alert is about, e.g. `openstack` (optional, independent of the composition) |
 
-The Alert's author declares them as labels on the Alert; a metric Alert may instead declare them
-as the attribute values its `spec.labels` keep, under the same keys (the points of one
-composition). The author's label wins. Each value must be a valid label value, or it is left out.
-An Alert outside the home namespace may point only into its own namespace: another namespace's
-composition is removed. Every pass the provider writes the validated set back on the Alert and
-removes the rest of these keys; an Incident takes the set when it opens, and never changes it. A
-grouped Alert has one composition per series, which `status.groups[].group` carries; the Alert-level
-labels are for an Alert about one composition.
+The rule: the five composition labels are all-or-none, copied only when all five have a valid
+value (the namespace defaults to the Alert's own when absent, the group may come from `-apigroup`),
+else none of them, so a reader never sees a partial set; `krateo.io/service` is independent of them.
+`-id` and `-installed-version` are not copied. Each value must be a
+valid label value, or the set is not copied. The Alert's author, or the composition controller, sets the
+labels on the Alert; a metric Alert may instead declare them as the attribute values its
+`spec.labels` keep, under the same keys (the points of one composition). The Alert's label wins. An
+Alert outside the home namespace gets composition labels on its Incident only when the
+composition's namespace is the Incident's own, otherwise none of them (a tenant Incident never links
+outside its namespace); the home namespace may point anywhere. An Incident takes the set when it
+opens, and never changes it. A grouped Alert has one composition per series, which
+`status.groups[].group` carries; the Alert-level labels are for an Alert about one composition.
 
 ## Incidents
 
