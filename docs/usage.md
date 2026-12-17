@@ -202,8 +202,35 @@ kubectl create rolebinding krateo-alert-viewer -n team-a --clusterrole=krateo-al
 ```
 
 Only the platform creates them: the tenant needs no write on Alerts. A tenant's Alert is pushed to
-HyperDX as `<namespace>/<name>` and mirrors its state (`status.state`, `status.phase`), but a
-firing opens no Incident and runs no RCA: incident-agent reads the whole platform, and its analysis
-could quote other tenants' data. Its `OpensIncidents` condition says so: `False`, reason
-`OutsideHomeNamespace`. Its `metricRef` names a Metric in its own namespace. Only the release
-namespace's Alerts are root-caused.
+HyperDX as `<namespace>/<name>` and mirrors its state (`status.state`, `status.phase`). A firing
+opens its Incident in the tenant's namespace, so the tenant reads it where it reads its Alerts
+(the incident-provider's `krateo-incident-viewer`, bound in the namespace). The analysis is
+confined to that namespace: see [Confined analysis](overview.md#confined-analysis). Where the
+analysis agent cannot confine it, the Incident opens without an analysis (`AnalysisUnavailable`,
+reason `AnalysisNotConfined`). Its `metricRef` names a Metric in its own namespace.
+
+### Linking an Alert to a composition or a service
+
+Label the Alert with what it is about; the provider validates the labels, keeps them on the Alert
+and copies them onto every Incident it opens (see [Reference labels](overview.md#reference-labels)):
+
+```yaml
+apiVersion: observability.krateo.io/v1alpha1
+kind: Alert
+metadata:
+  name: shop-not-ready
+  namespace: team-a
+  labels:
+    krateo.io/composition-name: shop
+    krateo.io/composition-kind: FireworksApp
+    krateo.io/composition-apigroup: composition.krateo.io
+    # krateo.io/composition-namespace defaults to the Alert's namespace; a tenant's Alert may name no other
+    krateo.io/service: openstack        # optional: an external service, for a console link
+spec:
+  where: "ServiceName = 'shop' AND SeverityText = 'error'"
+  threshold: 1
+```
+
+A metric Alert may put the same keys in `spec.labels`, the attribute values its points carry.
+The portal links `/compositions/<namespace>/<name>?apiVersion=<apigroup>/<version>&kind=<kind>` from
+them, and a service's console from `krateo.io/service`.

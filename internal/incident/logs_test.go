@@ -39,7 +39,7 @@ func TestAFiringsLinesNameTheirOwnSpans(t *testing.T) {
 	}
 }
 
-// A firing Fire refuses itself logs under its own incident.fire, not the caller's span.
+// A tenant firing Fire opens without an analysis logs under its own incident.fire, not the caller's span.
 // MUTATION: binding Fire's own lines to the context it is given, before tracing.Start, fails this.
 func TestARefusedFiringsLineNamesIncidentFire(t *testing.T) {
 	rec := tracingtest.Install(t)
@@ -53,7 +53,7 @@ func TestARefusedFiringsLineNamesIncidentFire(t *testing.T) {
 	parent.End()
 
 	obs, fire := rec.One("observe"), rec.One("incident.fire")
-	refused := logs.One("no incident and no RCA")
+	refused := logs.One("cannot be confined")
 	refused.In(t, fire)
 	if refused.SpanID == obs.SpanContext.SpanID().String() {
 		t.Errorf("log %q names the caller's observe", refused.Msg)

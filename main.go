@@ -18,9 +18,11 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/kubernetes"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -69,6 +71,17 @@ func envInt(key string, fallback, min int) int {
 		return min
 	}
 	return n
+}
+
+// envList is the comma-separated list in key, without blanks; nil when it is unset or empty.
+func envList(key string) []string {
+	var out []string
+	for _, v := range strings.Split(os.Getenv(key), ",") {
+		if v = strings.TrimSpace(v); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 // envDuration is the Go duration in key (e.g. "24h"), or fallback when it is unset. A malformed or
@@ -159,6 +172,7 @@ func run(log logging.Logger) error {
 		AnalysisRetries:       envInt("ANALYSIS_RETRIES", 2, 0),
 		AnalysisRetryDelay:    time.Duration(envInt("ANALYSIS_RETRY_DELAY", 120, 1)) * time.Second,
 		NoAgent:               a2a.URL == "",
+		TenantTools:           envList("TENANT_ANALYSIS_TOOLS"),
 	}
 	compareModelConfig := getenv("COMPARE_MODEL_CONFIG", "gemini-flash")
 	compareTimeout := time.Duration(envInt("COMPARE_TIMEOUT", 60, 0)) * time.Second
@@ -177,7 +191,7 @@ func run(log logging.Logger) error {
 		return fmt.Errorf("cannot add APIs to scheme: %w", err)
 	}
 	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
-		Cache:                  cacheOptions(namespace),
+		Cache:                  cacheOptions(namespace, servesIncidents(cfg)),
 		Metrics:                metricsserver.Options{BindAddress: "0"},
 		HealthProbeBindAddress: "0",
 	})
@@ -264,20 +278,38 @@ func run(log logging.Logger) error {
 }
 
 // cacheOptions caches the Alerts, and the Metrics their metricRef names, in every namespace: a
-// tenant's Alerts live in its own namespace, where Kubernetes RBAC decides who reads them. All else
-// (Incidents, Secrets, the ModelConfig) is cached in the release namespace only, which the
-// namespaced Role covers; the chart's ClusterRole grants the Alerts and Metrics cluster-wide.
-func cacheOptions(namespace string) cache.Options {
+// tenant's Alerts live in its own namespace, where Kubernetes RBAC decides who reads them. So are
+// the Incidents' metadata (the reanalysis controller's watch): a tenant's Incidents open in its
+// namespace. All else (Secrets, the ModelConfig) is cached in the release namespace only, which
+// the namespaced Role covers; the chart's ClusterRoles grant the rest cluster-wide.
+func cacheOptions(namespace string, incidentCRD bool) cache.Options {
 	everywhere := func() cache.ByObject { // one map each: the cache defaults the configs in place
 		return cache.ByObject{Namespaces: map[string]cache.Config{cache.AllNamespaces: {}}}
 	}
-	return cache.Options{
-		DefaultNamespaces: map[string]cache.Config{namespace: {}},
-		ByObject: map[client.Object]cache.ByObject{
-			&v1alpha1.Alert{}:  everywhere(),
-			&v1alpha1.Metric{}: everywhere(),
-		},
+	by := map[client.Object]cache.ByObject{
+		&v1alpha1.Alert{}:  everywhere(),
+		&v1alpha1.Metric{}: everywhere(),
 	}
+	// Only when the CRD is served: the cache resolves its kinds when it is created, and a cluster
+	// without it must still start (the reanalysis controller then skips itself).
+	if incidentCRD {
+		incidents := &metav1.PartialObjectMetadata{}
+		incidents.SetGroupVersionKind(incident.IncidentGVK)
+		by[incidents] = everywhere()
+	}
+	return cache.Options{DefaultNamespaces: map[string]cache.Config{namespace: {}}, ByObject: by}
+}
+
+// servesIncidents says the apiserver serves the Incident CRD. An apiserver that cannot be asked
+// serves none as far as the cache is concerned: the reanalysis controller then watches nothing
+// outside the home namespace, where the Role covers it.
+func servesIncidents(cfg *rest.Config) bool {
+	d, err := discovery.NewDiscoveryClientForConfig(cfg)
+	if err != nil {
+		return false
+	}
+	_, err = d.ServerResourcesForGroupVersion(incident.IncidentGVK.GroupVersion().String())
+	return err == nil
 }
 
 func runBootstrap() int {

@@ -2,6 +2,7 @@ package alert
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 
@@ -86,8 +87,9 @@ func TestTheWebhookResetLineNamesTheConnectSpan(t *testing.T) {
 func TestAFiringsLinesNameIncidentFireNotTheReconcile(t *testing.T) {
 	h := newHarness(t, alertCR(k, "w", v1alpha1.AlertStatus{}))
 	logs := h.captureLogs()
-	// A writer homed elsewhere refuses the firing right after opening its span, with one line.
-	writer := incident.NewWriter(incident.Config{Namespace: "elsewhere"}, nil, &incident.A2A{}, &incident.Comparer{}, logs.Logger)
+	// A writer whose apiserver refuses the firing's first read says so, with one line, right
+	// after it opens its span.
+	writer := incident.NewWriter(incident.Config{Namespace: "elsewhere"}, failingKube{}, &incident.A2A{}, &incident.Comparer{}, logs.Logger)
 	var wg sync.WaitGroup
 	h.conn.firings.run = func(f func()) { wg.Add(1); go func() { defer wg.Done(); f() }() }
 	h.conn.firings.fire = writer.Fire
@@ -98,9 +100,28 @@ func TestAFiringsLinesNameIncidentFireNotTheReconcile(t *testing.T) {
 	wg.Wait()
 
 	root, fire := rec.One("reconcile"), rec.One("incident.fire")
-	line := logs.One("no incident and no RCA")
+	line := logs.One("firing not recorded")
 	line.In(t, fire)
 	if line.TraceID == root.SpanContext.TraceID().String() {
 		t.Errorf("the firing's line %q is in the reconcile's trace", line.Msg)
 	}
 }
+
+// failingKube is an Incident apiserver that refuses every call.
+type failingKube struct{}
+
+var errRefused = errors.New("refused")
+
+func (failingKube) Get(context.Context, string, string) (map[string]any, error) {
+	return nil, errRefused
+}
+func (failingKube) List(context.Context, string, string) ([]map[string]any, error) {
+	return nil, errRefused
+}
+func (failingKube) Create(context.Context, map[string]any) (map[string]any, error) {
+	return nil, errRefused
+}
+func (failingKube) PatchStatus(context.Context, string, string, map[string]any) error {
+	return errRefused
+}
+func (failingKube) Patch(context.Context, string, string, map[string]any) error { return errRefused }

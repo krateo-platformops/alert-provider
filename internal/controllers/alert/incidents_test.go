@@ -80,7 +80,7 @@ func TestEveryAlertSaysWhetherItOpensIncidentsAndTheGateAgrees(t *testing.T) {
 		ns + "/trace-value":   {v1alpha1.AlertTypeTraceValue, metav1.ConditionFalse, v1alpha1.ReasonAggregatedValue},
 		ns + "/paused":        {v1alpha1.AlertTypeLogs, metav1.ConditionFalse, v1alpha1.ReasonPaused},
 		ns + "/paused-metric": {v1alpha1.AlertTypeMetric, metav1.ConditionFalse, v1alpha1.ReasonAggregatedValue},
-		teamA + "/tenant":     {v1alpha1.AlertTypeLogs, metav1.ConditionFalse, v1alpha1.ReasonOutsideHomeNamespace},
+		teamA + "/tenant":     {v1alpha1.AlertTypeLogs, metav1.ConditionTrue, v1alpha1.ReasonCountsRecords},
 	}
 	rows, opens := map[string]row{}, []firing{}
 	for n, w := range want {

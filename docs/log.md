@@ -8,6 +8,12 @@ timestamp: 2026-08-20T00:00:00Z
 
 # Log
 
+## 2026-12-18
+- An Alert in a tenant namespace opens its Incident in that namespace instead of being refused: the same comparison, an Incident in the Alert's own namespace, which the tenant reads with `krateo-incident-viewer` bound there. The `OutsideHomeNamespace` reason of the `OpensIncidents` condition is gone: a tenant's Alert reads `True` (`CountsRecords`), and its message says the analysis is confined to the namespace. Home-namespace behaviour is unchanged.
+- The analysis of a tenant's incident is confined to its namespace, or there is none. The A2A request names the `namespace-scope` extension and carries the namespace (and `config.tenantAnalysisTools`, when set); the agent must declare the extension in its agent card and attest it in its answer, else the incident opens with `AnalysisUnavailable` (reason `AnalysisNotConfined`) and no analysis; and whatever comes back is filtered to the namespace (analyzed resources, object sources, owner evidence, a `howToFix` that leaves it). Until incident-agent declares the extension, every tenant incident opens without an analysis. See `docs/overview.md#confined-analysis`.
+- `krateo.io/composition-namespace`, `-name`, `-kind`, `-apigroup` and `krateo.io/service` labels on an Alert and its Incidents, validated and written by the provider (`docs/overview.md#reference-labels`). A tenant's Alert cannot point at another namespace.
+- The chart adds the ClusterRole `krateo-alert-provider-incidents` (Incidents and their status, everywhere) for the controller's ServiceAccount, and `config.tenantAnalysisTools`. Incident recovery at startup and reanalysis now cover tenant namespaces.
+
 ## 2026-12-17
 - `docs/release.md` described the release as it was before the move to the shared reusables: it credited `release-image.yaml` (deleted) with the image and `release-tag.yaml` with stamping `CHART_VERSION` and publishing the chart. `release-tag.yaml` builds the IMAGE; `release-oci.yaml` stamps and publishes BOTH charts. The `-crds` chart's own comment named the same stale workflow. No behaviour change — the runbook and a comment had drifted from the workflows.
 - The runbook now states the dispatch contract, which is where a manual run goes wrong: `release-oci.yaml`'s `chart_version` must be the NEXT UNPUBLISHED `X.Y.Z`. Empty resolves to the branch name and is refused as non-semver; the latest tag is refused as immutable, in a dry run too. The input's own description said only "Default: the git tag", which on a branch dispatch is not a version at all.

@@ -33,6 +33,10 @@ config:
   # observability.krateo.io/last-covered-at on its incident, so a problem that keeps firing stays
   # covered. "0" disables it: every open incident is compared, however old.
   incidentCoverWindow: 24h
+  # Comma-separated tools the analysis agent may call when it analyses a tenant's incident (sent
+  # as `tools` in the namespace-scope extension; docs/overview.md). Empty sends none, which leaves
+  # the choice of read tools to the agent, still confined to the tenant's namespace.
+  tenantAnalysisTools: ""
   # Seconds an incident whose RCA failed keeps taking its alert's firings, counted from the
   # failure. A failed analysis is closed (observability.krateo.io/closed-reason: analysis-failed),
   # never left Open with nothing to check; only an automatic reanalysis (cause ApplyActionStale)

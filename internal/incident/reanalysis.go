@@ -65,7 +65,7 @@ func (w *Writer) Reanalyze(ctx, run context.Context, ns, name string) (err error
 			return nil
 		}
 		// The drop rule; incident-provider's writerAnswers mirrors it (see answers).
-		if w.cfg.NoAgent || !answers(incident) {
+		if w.cfg.NoAgent || !answers(incident) || (ns != w.cfg.Namespace && !w.canConfine(ctx)) {
 			if err := w.dropRequest(ctx, ns, name); err != nil {
 				return err
 			}
@@ -73,6 +73,8 @@ func (w *Writer) Reanalyze(ctx, run context.Context, ns, name string) (err error
 			why := "state " + s
 			if w.cfg.NoAgent {
 				why = "no analysis agent"
+			} else if ns != w.cfg.Namespace && !w.canConfine(ctx) {
+				why = "the analysis cannot be confined to " + ns
 			}
 			log.Info(fmt.Sprintf("[incident] %s/%s: reanalysis not run (%s)", ns, name, why))
 			return nil

@@ -75,14 +75,13 @@ const (
 )
 
 // TypeOpensIncidents is the condition that says whether an Alert's firings open incidents, and
-// its reason why. One reason when they do, three when they do not.
+// its reason why. One reason when they do, two when they do not.
 const (
 	TypeOpensIncidents prv1.ConditionType = "OpensIncidents"
 
-	ReasonCountsRecords        prv1.ConditionReason = "CountsRecords"
-	ReasonOutsideHomeNamespace prv1.ConditionReason = "OutsideHomeNamespace"
-	ReasonAggregatedValue      prv1.ConditionReason = "AggregatedValue"
-	ReasonPaused               prv1.ConditionReason = "Paused"
+	ReasonCountsRecords   prv1.ConditionReason = "CountsRecords"
+	ReasonAggregatedValue prv1.ConditionReason = "AggregatedValue"
+	ReasonPaused          prv1.ConditionReason = "Paused"
 )
 
 // TypeEmptyWindowSafe is the condition on a metric Alert whose rule is `below` or `below_or_equal`:
@@ -377,9 +376,6 @@ func (mg *Alert) AlertType() string {
 func (mg *Alert) OpensIncidents(home string) prv1.Condition {
 	c := prv1.Condition{Type: TypeOpensIncidents, Status: metav1.ConditionFalse, LastTransitionTime: metav1.Now()}
 	switch {
-	case mg.Namespace != home:
-		c.Reason = ReasonOutsideHomeNamespace
-		c.Message = "Only the Alerts in " + home + " open incidents: the analysis reads every namespace, so it could quote another tenant's data."
 	case mg.Aggregated():
 		c.Reason = ReasonAggregatedValue
 		c.Message = "It compares an aggregated value; only an alert that counts log lines or spans opens incidents."
@@ -393,6 +389,10 @@ func (mg *Alert) OpensIncidents(home string) prv1.Condition {
 			records = "spans"
 		}
 		c.Message = "A firing opens an incident, analysed from the " + records + " the alert counts."
+		if mg.Namespace != home {
+			c.Message = "A firing opens an incident in " + mg.Namespace + ", analysed from the " + records +
+				" the alert counts, and only from that namespace."
+		}
 	}
 	return c
 }

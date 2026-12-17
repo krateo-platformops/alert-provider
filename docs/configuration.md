@@ -16,6 +16,7 @@ timestamp: 2026-08-20T00:00:00Z
 | `config.compareModelConfig` | `gemini-flash` | the kagent ModelConfig whose model names the open incident that covers a firing; provider OpenAI or Gemini |
 | `config.maxCompareCandidates` | `50` | how many of an alert's newest open, analyzed incidents one comparison weighs |
 | `config.incidentCoverWindow` | `24h` | Go duration an open, analyzed incident stays a comparison candidate after it opened or last covered a firing; past it, a firing it would have covered opens a new incident with a fresh RCA. `"0"` disables it |
+| `config.tenantAnalysisTools` | `""` | comma-separated tools the agent may call when it analyses a tenant namespace's incident (`TENANT_ANALYSIS_TOOLS`), sent as `tools` in the namespace-scope extension; empty sends no list |
 | `config.failedAnalysisHold` | `1800` | seconds an incident whose RCA failed keeps taking its alert's firings, though it is closed; past it, a new incident gets a fresh RCA and supersedes it |
 | `config.maxConcurrentAnalyses` | `2` | how many RCAs run at once; more wait, `Analyzing`, for a free slot (`MAX_CONCURRENT_ANALYSES`) |
 | `config.analysisRetries` | `2` | how many more times an RCA that failed transiently runs |

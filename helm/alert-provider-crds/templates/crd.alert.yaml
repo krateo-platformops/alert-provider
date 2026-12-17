@@ -336,8 +336,9 @@ spec:
                   description: >
                     Ready and Synced, written by provider-runtime, and OpensIncidents, written by the
                     provider each pass: True (reason CountsRecords) when a firing opens an incident,
-                    False when it does not, with reason OutsideHomeNamespace, AggregatedValue or
-                    Paused, in that order of precedence, and a message saying why.
+                    False when it does not, with reason AggregatedValue or Paused, in that order of
+                    precedence, and a message saying why. An Alert in a tenant namespace opens its
+                    incident in that namespace.
                   items:
                     type: object
                     required: [lastTransitionTime, reason, status, type]

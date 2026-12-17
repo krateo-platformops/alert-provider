@@ -218,25 +218,84 @@ home namespace, the release namespace (`NAMESPACE`).
   they are. Any other Alert is `<namespace>/<name>`: neither a namespace nor an object name holds
   `/`, so two namespaces' `llm-budget` are `team-a/llm-budget` and `team-b/llm-budget` and never
   a home Alert's name. The longest is 63 + 1 + 253 = 317 characters, under HyperDX's 512.
-- **No incident outside home.** A firing of an Alert outside the home namespace mirrors `ALERT`
-  on its status and notifies through the webhook, and that is all: no comparison, no Incident, no
-  RCA. incident-agent reads the whole platform, so an analysis of a tenant's alert could quote other
-  tenants' data. The incident writer refuses such a firing too, whatever hands it one. An Alert
-  outside home with no `spec.description` gets `<namespace>/<name> threshold crossed.`, without the
-  default's promise of a triage.
-- **What stays home.** Incidents, the `hyperdx-api-token` Secret, the comparison's ModelConfig,
+- **A tenant's incident opens in the tenant's namespace.** A firing of an Alert outside the home
+  namespace runs the same comparison and writes its Incident in the Alert's own namespace, so the
+  tenant reads it where it reads its Alerts. Its analysis is confined to that namespace, or there
+  is none (see [Confined analysis](#confined-analysis)). An Alert outside home with no
+  `spec.description` gets `<namespace>/<name> threshold crossed.`, without the default's promise of
+  a triage.
+- **What stays home.** The `hyperdx-api-token` Secret, the comparison's ModelConfig,
   the seeded default Alerts, the webhook and its Service.
-- **Cache and RBAC.** The manager caches Alerts and Metrics in every namespace, everything else
-  in the home one. The Role `krateo-alert-provider` keeps the home namespace's grants; the
-  ClusterRole `krateo-alert-provider-alerts` reads and writes Alerts and their status, reads
-  Metrics and writes Events everywhere, bound to the controller's own ServiceAccount.
+- **Cache and RBAC.** The manager caches Alerts, Metrics and the Incidents' metadata (the
+  reanalysis watch, when the Incident CRD is served) in every namespace, everything else in the
+  home one. The Role `krateo-alert-provider` keeps the home namespace's grants; the ClusterRole
+  `krateo-alert-provider-alerts` reads and writes Alerts and their status, reads Metrics and writes
+  Events everywhere, and `krateo-alert-provider-incidents` reads and writes Incidents and their
+  status everywhere, both bound to the controller's own ServiceAccount.
+
+### Confined analysis
+
+The analysis agent can read the whole platform, so an analysis of a tenant's incident must not be
+able to quote another tenant's data. The provider does not rely on the agent behaving; it asks for
+confinement, checks that it was given, and enforces it on what comes back.
+
+1. **What is sent.** The A2A request of a tenant's analysis names the extension
+   `https://krateo.io/a2a/extensions/namespace-scope/v1` (`X-A2A-Extensions`) and carries, in
+   `params.message.metadata`, `{"namespaces": ["<ns>"], "allNamespaces": false,
+   "clusterScoped": false}` and, when `config.tenantAnalysisTools` is set, `"tools": [...]`, the
+   only tools the agent may call. The prompt also states the scope. The stored `spec.prompt` is the
+   unscoped one, so a reanalysis does not stack scopes.
+2. **Whether to send it.** The agent must declare the extension in its agent card
+   (`<A2A URL>/.well-known/agent-card.json`, `capabilities.extensions[].uri`). An agent that does
+   not, or whose card cannot be read, is never sent a tenant's firing: the incident opens with
+   `AnalysisUnavailable` True, reason `AnalysisNotConfined`, and no analysis, comparison or
+   supersede (one open incident per alert takes its firings, as with no agent).
+3. **What is accepted back.** The answer must attest the scope: a message of the stream carries
+   `metadata["https://krateo.io/a2a/extensions/namespace-scope/v1"] = {"enforced": {"namespaces":
+   ["<ns>"]}}`. Without it, or for other namespaces, the whole answer is discarded and the incident
+   opens as in 2.
+4. **What is kept.** Whatever the agent says it read is filtered to the namespace
+   (`internal/report/confine.go`): `analyzedResources` of another namespace, or of none
+   (cluster-scoped), are dropped; so are object `sources` and `rootCause.ownerEvidence` that name
+   another namespace (the trace's `evidenceRefs` renumbered); a `howToFix` whose script names
+   another namespace (`-n`, `--namespace`), reads all of them (`-A`, `--all-namespaces`), or whose
+   `applyAction` targets another namespace or none, is not stored and goes back to the agent once
+   as an unusable fix. A `missingContext` line says how many items were left out.
+
+Reanalysis and the recovery of an interrupted analysis take the same path. The home namespace's
+analysis is the plain call, unchanged. The limits: free text (the report, `rootCause.statement`)
+is not filtered, only the structured fields are; and reading the cluster-scoped objects a script
+names without `-n` is not detected. Both are why the first line of defence is the agent's own
+confinement, which the card and the attestation make a condition, not an assumption.
+
+### Reference labels
+
+An Alert and the Incidents it opens carry labels that say what they are about, so a reader links
+them without parsing a query:
+
+| Label | Value |
+|---|---|
+| `krateo.io/composition-namespace` | the composition's namespace (the Alert's own when absent) |
+| `krateo.io/composition-name` | the composition's name; **without it no composition label is written** |
+| `krateo.io/composition-kind` | its kind, e.g. `FireworksApp` |
+| `krateo.io/composition-apigroup` | its API group, e.g. `composition.krateo.io` |
+| `krateo.io/service` | an external service the Alert is about, e.g. `openstack` (optional, independent of the composition) |
+
+The Alert's author declares them as labels on the Alert; a metric Alert may instead declare them
+as the attribute values its `spec.labels` keep, under the same keys (the points of one
+composition). The author's label wins. Each value must be a valid label value, or it is left out.
+An Alert outside the home namespace may point only into its own namespace: another namespace's
+composition is removed. Every pass the provider writes the validated set back on the Alert and
+removes the rest of these keys; an Incident takes the set when it opens, and never changes it. A
+grouped Alert has one composition per series, which `status.groups[].group` carries; the Alert-level
+labels are for an Alert about one composition.
 
 ## Incidents
 
 An alert has an incident per problem, and several may be open at once; an incident is open in any
 state but `Resolved` and `Closed`. For each firing, the incident writer (`internal/incident`):
 
-1. lists the Incidents in the home namespace, the only one whose Alerts reach the writer (see [Namespaces](#namespaces)), labelled with the Alert's name;
+1. lists the Incidents in the Alert's namespace (the home one, or a tenant's; see [Namespaces](#namespaces)), labelled with the Alert's name;
 2. asks the comparison model, in one call over the open incidents that have an analysis (a root
    cause, or a report from an RCA that did not fail) and are not stale, which one causes the
    alert's current records (see [Incident comparison](#incident-comparison)). That one covers the
@@ -468,8 +527,7 @@ to tell them apart. `kubectl get alerts` shows both, as the `Type` and `Incident
   that aggregates a metric, and `LogValue` or `TraceValue` for one that aggregates a value read
   from log rows or spans.
 - The `OpensIncidents` condition is `True` (reason `CountsRecords`) when a firing opens an
-  incident, else `False` with the first reason that holds: `OutsideHomeNamespace` (see
-  [Namespaces](#namespaces)), `AggregatedValue` (a metric or a value has no records to compare and
+  incident, else `False` with the first reason that holds: `AggregatedValue` (a metric or a value has no records to compare and
   root-cause), `Paused` (`krateo.io/paused`). The reasons a person cannot lift come first, so a
   paused metric Alert reads `AggregatedValue`: resuming it would open no incident either. Its
   message says why in a sentence.

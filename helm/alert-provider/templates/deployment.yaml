@@ -2,8 +2,8 @@
 # Alert's HyperDX state every pass; a firing is covered by the open incident the comparison model
 # (config.compareModelConfig) names as its cause, or opens an Incident CR
 # (incident-controller's CRD) whose RCA the RCA agent (config.autopilotA2aUrl, incident-agent by
-# default) writes. It reconciles the Alerts of every namespace; only the release namespace's open
-# Incidents, a tenant namespace's Alert mirrors its state with no Incident and no RCA. HyperDX's
+# default) writes. It reconciles the Alerts of every namespace; an Alert in a tenant namespace
+# opens its Incident in that namespace, and its RCA is confined to it (or there is none). HyperDX's
 # webhook posts to
 # http://krateo-alert-provider.krateo-system.svc:8080/webhook, which only acknowledges. Image is
 # tag-driven (values.image.tag = chart appVersion), multi-arch (linux/amd64 + linux/arm64). Bump
@@ -60,9 +60,8 @@ subjects:
 ---
 # The Alerts of every namespace. A tenant's Alerts live in its own namespace, where Kubernetes RBAC
 # decides who reads them (people get krateo-alert-viewer, or a namespaced copy of it); this
-# controller is platform, not a tenant, and reconciles them all into HyperDX. An Alert outside the
-# release namespace only mirrors its state: it never opens an Incident or an RCA, so nothing here
-# reaches past the Alerts, their Metrics and their Events.
+# controller is platform, not a tenant, and reconciles them all into HyperDX. The Incidents an
+# Alert opens in its own namespace are the ClusterRole krateo-alert-provider-incidents below.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -93,6 +92,31 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
   name: krateo-alert-provider-alerts
+subjects:
+  - kind: ServiceAccount
+    name: krateo-alert-provider
+    namespace: krateo-system
+---
+# The Incidents of every namespace: a tenant's Alert opens its Incident in the tenant's namespace,
+# where the provider writes its analysis and answers its reanalysis requests. A tenant never gets
+# this: it reads its own namespace's Incidents with krateo-incident-viewer, bound there.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: krateo-alert-provider-incidents
+rules:
+  - apiGroups: ["observability.krateo.io"]
+    resources: ["incidents", "incidents/status"]
+    verbs: ["create", "get", "list", "watch", "patch", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: krateo-alert-provider-incidents
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: krateo-alert-provider-incidents
 subjects:
   - kind: ServiceAccount
     name: krateo-alert-provider
@@ -203,6 +227,9 @@ spec:
             # A Go duration: how long an open incident covers firings after it opened or last covered one.
             - name: INCIDENT_COVER_WINDOW
               value: {{ .Values.config.incidentCoverWindow | quote }}
+            # The tools a tenant's analysis may call; empty sends no list.
+            - name: TENANT_ANALYSIS_TOOLS
+              value: {{ .Values.config.tenantAnalysisTools | quote }}
             - name: FAILED_ANALYSIS_HOLD
               value: {{ .Values.config.failedAnalysisHold | quote }}
             - name: MAX_CONCURRENT_ANALYSES

@@ -6,17 +6,20 @@ import (
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 
 	"github.com/krateo-platformops/alert-provider/apis"
 	"github.com/krateo-platformops/alert-provider/apis/alert/v1alpha1"
+	"github.com/krateo-platformops/alert-provider/internal/incident"
 )
 
-// The Alerts and Metrics are cached in every namespace, everything else in the home one only.
+// The Alerts, the Metrics and the Incidents are cached in every namespace, everything else in the
+// home one only.
 func TestTheCacheTakesAlertsAndMetricsFromEveryNamespace(t *testing.T) {
-	o := cacheOptions("krateo-system")
+	o := cacheOptions("krateo-system", true)
 	if len(o.DefaultNamespaces) != 1 {
 		t.Fatalf("default namespaces %v", o.DefaultNamespaces)
 	}
@@ -30,6 +33,8 @@ func TestTheCacheTakesAlertsAndMetricsFromEveryNamespace(t *testing.T) {
 			kinds["Alert"] = true
 		case *v1alpha1.Metric:
 			kinds["Metric"] = true
+		case *metav1.PartialObjectMetadata:
+			kinds["Incident"] = true
 		default:
 			t.Errorf("%T is cached outside the home namespace", obj)
 		}
@@ -37,8 +42,18 @@ func TestTheCacheTakesAlertsAndMetricsFromEveryNamespace(t *testing.T) {
 			t.Errorf("%T namespaces %v, want all", obj, by.Namespaces)
 		}
 	}
-	if !kinds["Alert"] || !kinds["Metric"] {
+	if !kinds["Alert"] || !kinds["Metric"] || !kinds["Incident"] {
 		t.Errorf("cached everywhere: %v", kinds)
+	}
+}
+
+// Without the Incident CRD the cache does not name the Incident kind, so a cluster that lacks it
+// still starts.
+func TestTheCacheOmitsIncidentsWithoutTheCRD(t *testing.T) {
+	for obj := range cacheOptions("krateo-system", false).ByObject {
+		if _, ok := obj.(*metav1.PartialObjectMetadata); ok {
+			t.Errorf("%T is cached without the CRD", obj)
+		}
 	}
 }
 
@@ -50,12 +65,13 @@ func TestTheCacheNeedsTheAPIsInItsScheme(t *testing.T) {
 	for _, kind := range []string{v1alpha1.AlertKind, v1alpha1.MetricKind} {
 		mapper.Add(v1alpha1.SchemeGroupVersion.WithKind(kind), meta.RESTScopeNamespace)
 	}
-	o := cacheOptions("krateo-system")
+	mapper.Add(incident.IncidentGVK, meta.RESTScopeNamespace)
+	o := cacheOptions("krateo-system", true)
 	o.Scheme, o.Mapper = runtime.NewScheme(), mapper
 	if _, err := cache.New(cfg, o); err == nil {
 		t.Fatal("a cache over a scheme without the APIs was created")
 	}
-	o = cacheOptions("krateo-system")
+	o = cacheOptions("krateo-system", true)
 	o.Scheme, o.Mapper = runtime.NewScheme(), mapper
 	if err := apis.AddToScheme(o.Scheme); err != nil {
 		t.Fatal(err)
