@@ -11,6 +11,7 @@ package incident
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"sort"
@@ -118,6 +119,12 @@ type Alert struct {
 	// Severity is the Alert's spec.severity ("" when it has none): copied once onto an incident
 	// this firing opens, never onto one it only joins.
 	Severity string
+	// References are the Alert's validated reference labels (v1alpha1.References), copied onto an
+	// incident this firing opens.
+	References map[string]string
+	// Unconfined says the incident this firing opens is a tenant's and the agent cannot confine
+	// its analysis: it opens with ConditionAnalysisUnavailable and no analysis. Set by Fire.
+	Unconfined bool
 }
 
 // HumanOnly is status.error on an incident no model analyses: it says why it has no scripts.
@@ -139,9 +146,12 @@ type Records func(ctx context.Context, where string, seconds int) ([]compare.Row
 
 // Config configures a Writer.
 type Config struct {
-	// Namespace is the home namespace: its Alerts alone open Incidents, which it holds. A firing
-	// of an Alert in any other namespace (a tenant's) is refused: the RCA reads the whole platform.
+	// Namespace is the home namespace: its Incidents are analysed with the whole platform in view.
+	// A firing of an Alert in any other namespace (a tenant's) opens its Incident in that
+	// namespace, and the analysis is confined to it (see ScopeExtension), or there is none.
 	Namespace string
+	// TenantTools, when not empty, are the only tools a tenant's analysis may call (Scope.Tools).
+	TenantTools []string
 	// MaxConcurrentAnalyses is how many RCAs run at once. One RCA reads up to ~1M input tokens a
 	// minute, so alerts that fire together (a startup, one fault behind several alerts) would
 	// otherwise exhaust the model's per-minute quota and fail every RCA at once. A new incident
@@ -178,9 +188,13 @@ type Writer struct {
 	kube Kube
 	// analyze runs the RCA; compare is the comparison model.
 	analyze func(ctx context.Context, prompt, contextID string) (string, []report.ToolResult, error)
-	compare func(ctx context.Context, prompt string, names []string) (string, string, error)
-	log     logging.Logger
-	now     func() time.Time
+	// scoped is the RCA of a tenant's incident, confined to its Scope; confines says the agent can
+	// confine one. Without either a tenant's incident opens without an analysis.
+	scoped   func(ctx context.Context, prompt, contextID string, scope Scope) (string, []report.ToolResult, error)
+	confines func(ctx context.Context) bool
+	compare  func(ctx context.Context, prompt string, names []string) (string, string, error)
+	log      logging.Logger
+	now      func() time.Time
 	// sleep waits d, and is false when ctx ended first; spawn runs a reanalysis' RCA off its
 	// reconcile.
 	sleep func(ctx context.Context, d time.Duration) bool
@@ -206,7 +220,9 @@ type verdict struct {
 
 // NewWriter returns a Writer.
 func NewWriter(cfg Config, kube Kube, a2a *A2A, comparer *Comparer, log logging.Logger) *Writer {
-	return newWriter(cfg, kube, a2a.Analyze, comparer.Compare, log)
+	w := newWriter(cfg, kube, a2a.Analyze, comparer.Compare, log)
+	w.scoped, w.confines = a2a.AnalyzeScoped, a2a.Confines
+	return w
 }
 
 func newWriter(cfg Config, kube Kube,
@@ -326,6 +342,11 @@ func openFailed(obj map[string]any) bool {
 // It is conditioned on the version read: a merge patch replaces the whole list of conditions, and
 // the incident controller may have set some. An incident that moved on is left alone.
 func (w *Writer) openForAPerson(ctx context.Context, ns, name string) error {
+	return w.openWith(ctx, ns, name, func(at string) map[string]any { return unavailable(true, at) })
+}
+
+// openWith is openForAPerson with the condition cond makes.
+func (w *Writer) openWith(ctx context.Context, ns, name string, cond func(at string) map[string]any) error {
 	for range writeAttempts {
 		incident, err := w.kube.Get(ctx, ns, name)
 		if err != nil {
@@ -336,13 +357,39 @@ func (w *Writer) openForAPerson(ctx context.Context, ns, name string) error {
 		}
 		now := pyfmt.Isoformat(w.now())
 		err = w.patchStatus(ctx, ns, incident, map[string]any{"state": "Open", "completedAt": now,
-			"conditions": withCondition(status(incident)["conditions"], unavailable(true, now))})
+			"conditions": withCondition(status(incident)["conditions"], cond(now))})
 		if code(err) == 409 {
 			continue
 		}
 		return err
 	}
 	return fmt.Errorf("incident %s/%s: no status write succeeded in %d attempts", ns, name, writeAttempts)
+}
+
+// ReasonNotConfined is ConditionAnalysisUnavailable's reason on a tenant's incident whose analysis
+// the agent cannot confine to the tenant's namespace.
+const (
+	ReasonNotConfined  = "AnalysisNotConfined"
+	messageNotConfined = "The analysis agent cannot confine an analysis to this namespace, so none runs: a person looks into this incident."
+)
+
+// notConfined is ConditionAnalysisUnavailable, True, for a tenant's incident.
+func notConfined(at string) map[string]any {
+	return map[string]any{"type": ConditionAnalysisUnavailable, "status": "True", "reason": ReasonNotConfined,
+		"message": messageNotConfined, "lastTransitionTime": at}
+}
+
+// canConfine says the agent confines a tenant's analysis.
+func (w *Writer) canConfine(ctx context.Context) bool {
+	return w.scoped != nil && w.confines != nil && w.confines(ctx)
+}
+
+// wantUnavailable is the ConditionAnalysisUnavailable an incident in ns has now.
+func (w *Writer) wantUnavailable(ctx context.Context, ns, at string) map[string]any {
+	if ns != w.cfg.Namespace && !w.cfg.NoAgent && !w.canConfine(ctx) {
+		return notConfined(at)
+	}
+	return unavailable(w.cfg.NoAgent, at)
 }
 
 // unavailable is ConditionAnalysisUnavailable: True when there is no agent.
@@ -358,7 +405,7 @@ func unavailable(noAgent bool, at string) map[string]any {
 // refreshUnavailable makes the ConditionAnalysisUnavailable of an open incident say whether there is
 // an agent now. An incident without the condition is left alone.
 func (w *Writer) refreshUnavailable(ctx context.Context, ns string, incident map[string]any) {
-	want := unavailable(w.cfg.NoAgent, pyfmt.Isoformat(w.now()))
+	want := w.wantUnavailable(ctx, ns, pyfmt.Isoformat(w.now()))
 	c, ok := condition(status(incident), ConditionAnalysisUnavailable)
 	if !ok || c["status"] == want["status"] || ended(incident) {
 		return
@@ -457,7 +504,7 @@ func (w *Writer) stale(incident map[string]any, at time.Time) bool {
 
 // noModel says no model reads what the alert matched: no comparison and no RCA.
 func (w *Writer) noModel(alert Alert) bool {
-	return alert.HumanAnalysis || w.cfg.NoAgent
+	return alert.HumanAnalysis || w.cfg.NoAgent || alert.Unconfined
 }
 
 func (w *Writer) alertIncidents(ctx context.Context, ns, alert string) ([]map[string]any, error) {
@@ -723,6 +770,9 @@ func (w *Writer) openOrCover(ctx context.Context, ns string, alert Alert, prompt
 	if alert.Severity != "" {
 		labels[LabelSeverity] = alert.Severity
 	}
+	for k, v := range alert.References {
+		labels[k] = v
+	}
 	meta := map[string]any{"name": name, "namespace": ns, "labels": labels}
 	ann := map[string]any{}
 	if len(stale) > 0 {
@@ -765,18 +815,26 @@ func (w *Writer) openOrCover(ctx context.Context, ns string, alert Alert, prompt
 	switch {
 	case alert.HumanAnalysis:
 		first = map[string]any{"state": "Open", "error": HumanOnly, "completedAt": now}
-	case w.cfg.NoAgent:
-		// openForAPerson writes the state conditionally and may find the incident moved on, so the
+	case w.cfg.NoAgent || alert.Unconfined:
+		cond := func(at string) map[string]any { return unavailable(true, at) }
+		if alert.Unconfined && !w.cfg.NoAgent {
+			cond = notConfined
+		}
+		// openWith writes the state conditionally and may find the incident moved on, so the
 		// severity, written once and only here, goes first on its own.
 		if alert.Severity != "" {
 			if err := w.kube.PatchStatus(ctx, ns, name, map[string]any{"status": map[string]any{"severity": alert.Severity}}); err != nil {
 				return nil, len(stale), err
 			}
 		}
-		if err := w.openForAPerson(ctx, ns, name); err != nil {
+		if err := w.openWith(ctx, ns, name, cond); err != nil {
 			return nil, len(stale), err
 		}
-		logging.WithContext(w.log, ctx).Info(fmt.Sprintf("[incident] %s/%s: opened, no analysis agent", ns, name))
+		why := "no analysis agent"
+		if alert.Unconfined && !w.cfg.NoAgent {
+			why = "the analysis cannot be confined to " + ns
+		}
+		logging.WithContext(w.log, ctx).Info(fmt.Sprintf("[incident] %s/%s: opened, %s", ns, name, why))
 		return created, len(stale), nil
 	}
 	if alert.Severity != "" {
@@ -884,7 +942,28 @@ func (w *Writer) RecoverInterrupted(ctx context.Context) {
 		w.log.Info(fmt.Sprintf("[incident] recovery skipped (%s)", err))
 		return
 	}
+	w.recoverList(ctx, items, func(string) string { return ns })
+	// The tenants' incidents, in their own namespaces. A cluster-wide list this ServiceAccount may
+	// not make (a chart that predates tenant incidents) skips them, never the home namespace's.
+	all, err := w.kube.List(ctx, "", LabelAlert)
+	if err != nil {
+		w.log.Info(fmt.Sprintf("[incident] recovery of the tenants' incidents skipped (%s)", err))
+		return
+	}
+	var tenants []map[string]any
+	for _, i := range all {
+		if str(metadata(i), "namespace") != ns {
+			tenants = append(tenants, i)
+		}
+	}
+	w.recoverList(ctx, tenants, func(n string) string { return n })
+}
+
+// recoverList recovers the incidents of items; nsOf is the namespace of an incident, by the
+// namespace it lists in.
+func (w *Writer) recoverList(ctx context.Context, items []map[string]any, nsOf func(string) string) {
 	for _, incident := range items {
+		ns := nsOf(str(metadata(incident), "namespace"))
 		if !analyzingOrUnset(incident) || closedInSpec(incident) {
 			w.refreshUnavailable(ctx, ns, incident)
 			continue
@@ -984,9 +1063,9 @@ func (w *Writer) recoverAnalysis(ctx context.Context, ns string, listed map[stri
 // the Resolved grace window and the lookback of its records. One evaluation per alert runs at a
 // time: while one is still comparing, the alert's next firing is skipped.
 //
-// An alert outside the home namespace is refused before anything is read, compared or written:
-// the RCA agent reads the whole platform, so its analysis of a tenant's alert could quote other
-// tenants' data. The Alert controller never hands one over; this is the writer's own guard.
+// An alert outside the home namespace opens its incident in its own namespace, and its analysis
+// is confined to it (see ScopeExtension, report.Confine), so it cannot quote another tenant's data.
+// Where the agent cannot confine it, the incident opens without an analysis.
 //
 // Its span is incident.fire, with incident.stale_skipped the stale open incidents the firing was
 // not compared with (see stale). The Alert controller passes a context detached from its reconcile
@@ -1005,9 +1084,10 @@ func (w *Writer) Fire(ctx context.Context, alert Alert, records Records) {
 	if ns == "" {
 		ns = w.cfg.Namespace
 	}
-	if ns != w.cfg.Namespace {
-		log.Info(fmt.Sprintf("[incident] alert %s/%s: outside %s, no incident and no RCA", ns, alert.Name, w.cfg.Namespace))
-		return
+	// A tenant's incident opens in the tenant's namespace; whether it is analysed is decided now,
+	// once: the agent confines the analysis to that namespace, or there is none.
+	if ns != w.cfg.Namespace && !w.cfg.NoAgent && !alert.HumanAnalysis {
+		alert.Unconfined = !w.canConfine(ctx)
 	}
 	key := ns + "/" + alert.Name
 	w.mu.Lock()
@@ -1086,6 +1166,9 @@ func (w *Writer) RunAnalysis(ctx context.Context, ns, name, prompt, key string) 
 			id = fmt.Sprintf("%s#retry-%d", key, attempt)
 		}
 		r = w.analysis(ctx, ns, name, prompt, contextID(id))
+		if r.unconfined {
+			break
+		}
 		if r.transient == "" || attempt >= w.cfg.AnalysisRetries {
 			break
 		}
@@ -1099,8 +1182,21 @@ func (w *Writer) RunAnalysis(ctx context.Context, ns, name, prompt, key string) 
 		span.SetStatus(codes.Error, r.transient) // e.g. "the call failed"; the A2A client span has the error
 	}
 	turns := 0
-	for ; turns < correctionTurns && r.transient == "" && len(r.correct) > 0; turns++ {
+	for ; turns < correctionTurns && !r.unconfined && r.transient == "" && len(r.correct) > 0; turns++ {
 		r = w.correction(ctx, ns, name, r)
+		if r.unconfined {
+			break
+		}
+	}
+	if r.unconfined {
+		// Nothing the agent said is kept: the incident opens for a person.
+		if err := w.openWith(ctx, ns, name, notConfined); err != nil {
+			log.Info(fmt.Sprintf("[err] incident %s/%s: not opened for a person (%s)", ns, name, err))
+			span.SetStatus(codes.Error, err.Error())
+			return
+		}
+		log.Info(fmt.Sprintf("[incident] %s/%s: analysis discarded, it could not be confined to %s", ns, name, ns))
+		return
 	}
 	span.SetAttributes(attrCorrections.Int(turns))
 	r.st["completedAt"] = pyfmt.Isoformat(w.now())
@@ -1126,6 +1222,18 @@ func (w *Writer) RunAnalysis(ctx context.Context, ns, name, prompt, key string) 
 	log.Info(fmt.Sprintf("[ok] incident %s/%s: analysis written (howToFix=yes)", ns, name))
 }
 
+// ask is one call to the analysis agent for an incident in ns. The home namespace's is the plain
+// call; a tenant's is confined to ns, and fails with ErrNotConfined where it cannot be.
+func (w *Writer) ask(ctx context.Context, ns, prompt, contextID string) (string, []report.ToolResult, error) {
+	if ns == w.cfg.Namespace {
+		return w.analyze(ctx, prompt, contextID)
+	}
+	if !w.canConfine(ctx) {
+		return "", nil, ErrNotConfined
+	}
+	return w.scoped(ctx, ConfinedPrompt(prompt, ns), contextID, Scope{Namespace: ns, Tools: w.cfg.TenantTools})
+}
+
 // llmError starts the answer kagent streams when its model call failed.
 const llmError = "LLM error:"
 
@@ -1140,6 +1248,8 @@ type result struct {
 	contextID string
 	ledger    []report.ToolResult
 	coerced   []string
+	// unconfined says the agent did not confine a tenant's analysis: nothing of it is kept.
+	unconfined bool
 }
 
 // logCoerced logs, at info, the rootCause values an answer had coerced to fit the Incident CRD.
@@ -1155,15 +1265,18 @@ func logCoerced(log logging.Logger, ns, name string, r result) {
 // succeed later. An answer without usable scripts is not: the agent answered (see evaluate).
 func (w *Writer) analysis(ctx context.Context, ns, name, prompt, contextID string) result {
 	w.slots <- struct{}{}
-	raw, ledger, err := w.analyze(ctx, prompt, contextID)
+	raw, ledger, err := w.ask(ctx, ns, prompt, contextID)
 	<-w.slots
+	if errors.Is(err, ErrNotConfined) {
+		return result{st: map[string]any{}, unconfined: true, contextID: contextID}
+	}
 	if err != nil { // a failed RCA still writes why
 		return result{st: map[string]any{"error": "The analysis failed: " + pyfmt.Cut(err.Error(), 500)},
 			transient: "the call failed", contextID: contextID}
 	}
 	log := logging.WithContext(w.log, ctx)
 	log.Info(fmt.Sprintf("[a2a] %s/%s: %d chars, %d tool results", ns, name, pyfmt.Len(raw), len(ledger)))
-	r := evaluate(raw, ledger, w.discovery.Get(ctx))
+	r := w.evaluateIn(ctx, ns, raw, ledger)
 	logCoerced(log, ns, name, r)
 	r.contextID, r.ledger = contextID, ledger
 	return r
@@ -1175,15 +1288,18 @@ func (w *Writer) correction(ctx context.Context, ns, name string, first result) 
 	log := logging.WithContext(w.log, ctx)
 	log.Info(fmt.Sprintf("[a2a] %s/%s: no scripts that can run (%d problems); asking for a correction", ns, name, len(first.correct)))
 	w.slots <- struct{}{}
-	raw, ledger, err := w.analyze(ctx, CorrectionPrompt(first.correct), first.contextID)
+	raw, ledger, err := w.ask(ctx, ns, CorrectionPrompt(first.correct), first.contextID)
 	<-w.slots
 	why := ""
+	if errors.Is(err, ErrNotConfined) {
+		return result{st: map[string]any{}, unconfined: true, contextID: first.contextID}
+	}
 	if err != nil {
 		why = "its call failed: " + pyfmt.Cut(err.Error(), 300)
 	} else {
 		log.Info(fmt.Sprintf("[a2a] %s/%s: correction, %d chars, %d tool results", ns, name, pyfmt.Len(raw), len(ledger)))
 		// The corrected block describes the same investigation: the first turn's reads count too.
-		r := evaluate(raw, append(append([]report.ToolResult{}, first.ledger...), ledger...), w.discovery.Get(ctx))
+		r := w.evaluateIn(ctx, ns, raw, append(append([]report.ToolResult{}, first.ledger...), ledger...))
 		logCoerced(log, ns, name, r)
 		if r.st["howToFix"] != nil {
 			r.contextID, r.ledger = first.contextID, append(first.ledger, ledger...)
@@ -1206,7 +1322,24 @@ func (w *Writer) correction(ctx context.Context, ns, name string, first result) 
 // served is the cluster's API discovery: checks naming a resource it proves unserved are problems
 // too (scriptcheck.Unserved). nil judges none.
 func evaluate(raw string, ledger []report.ToolResult, served *scriptcheck.Discovery) result {
+	return evaluateConfined(raw, ledger, served, "")
+}
+
+// evaluateIn is evaluate for an incident in ns: a tenant's answer is confined to ns (report.Confine).
+func (w *Writer) evaluateIn(ctx context.Context, ns, raw string, ledger []report.ToolResult) result {
+	if ns == w.cfg.Namespace {
+		return evaluate(raw, ledger, w.discovery.Get(ctx))
+	}
+	return evaluateConfined(raw, ledger, w.discovery.Get(ctx), ns)
+}
+
+// evaluateConfined is evaluate, with the answer confined to confine when it is not "".
+func evaluateConfined(raw string, ledger []report.ToolResult, served *scriptcheck.Discovery, confine string) result {
 	prose, v2, fixProblems, coerced := report.ParseFix(raw, ledger)
+	if confine != "" {
+		_, more := report.Confine(v2, confine)
+		fixProblems = append(fixProblems, more...)
+	}
 	r := parsed(prose, v2, fixProblems, served)
 	r.coerced = coerced
 	return r

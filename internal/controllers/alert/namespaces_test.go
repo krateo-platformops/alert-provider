@@ -218,7 +218,7 @@ func (h *harness) recordFirings() *[]firing {
 	return &got
 }
 
-func TestOnlyAHomeNamespaceFiringReachesTheIncidentWriter(t *testing.T) {
+func TestEveryNamespacesFiringReachesTheIncidentWriter(t *testing.T) {
 	h := newHarness(t, alertCR(shared, "where-home", v1alpha1.AlertStatus{}), tenantCR(teamA, shared, "where-a"))
 	got := h.recordFirings()
 	h.pass(1)
@@ -226,7 +226,8 @@ func TestOnlyAHomeNamespaceFiringReachesTheIncidentWriter(t *testing.T) {
 		h.api.Set("alerts", h.getIn(n, shared).Status.HyperdxAlertID, map[string]any{"state": "ALERT"})
 	}
 	h.pass(1)
-	eq(t, "fired", *got, []firing{{ns, shared}})
+	sortFirings(*got)
+	eq(t, "fired", *got, []firing{{ns, shared}, {teamA, shared}})
 	// the tenant's state is still mirrored
 	st := h.getIn(teamA, shared).Status
 	eq(t, "tenant", []string{st.State, st.Phase}, []string{"ALERT", "Synced"})
@@ -283,15 +284,21 @@ func analyzedIncident(namespace, name string) map[string]any {
 	}
 }
 
-// The real incident writer behind the controller, its comparison model and RCA agent on one fake
-// endpoint: a tenant's firing reaches none of the writer's apiserver, HyperDX's records, the
-// comparison or the RCA; the home namespace's firing of the same name reaches all of them.
-func TestATenantFiringNeverReachesTheComparisonOrTheRCA(t *testing.T) {
+// The real incident writer behind the controller, its comparison model and an RCA agent that does
+// not declare the namespace-scope extension, on one fake endpoint: a tenant's firing reaches the
+// writer's apiserver in the tenant's namespace only, and neither the comparison nor the RCA; the
+// home namespace's firing of the same name reaches all of them.
+func TestATenantFiringNeverReachesTheComparisonOrTheRCAOfAnAgentThatCannotConfine(t *testing.T) {
 	var mu sync.Mutex
 	hits := map[string]int{}
 	agents := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
+		if strings.HasSuffix(r.URL.Path, "agent-card.json") {
+			hits["card"]++
+			http.NotFound(w, r)
+			return
+		}
 		if strings.Contains(r.URL.Path, "/llm/") {
 			hits["comparison"]++
 			// no open incident covers the firing: the writer opens one and runs its RCA
@@ -320,21 +327,60 @@ func TestATenantFiringNeverReachesTheComparisonOrTheRCA(t *testing.T) {
 	h.pass(1)
 	h.api.Set("alerts", h.getIn(teamA, shared).Status.HyperdxAlertID, map[string]any{"state": "ALERT"})
 	h.pass(1)
-	eq(t, "tenant: writer calls", kube.calls, []string(nil))
+	for _, c := range kube.calls {
+		if !strings.HasSuffix(c, " "+teamA) {
+			t.Errorf("tenant firing's writer call outside %s: %s", teamA, c)
+		}
+	}
 	eq(t, "tenant: records read", len(h.api.SeriesRequests()), 0)
-	eq(t, "tenant: agents", hits, map[string]int{})
+	eq(t, "tenant: agents", hits, map[string]int{"card": 1})
 	eq(t, "tenant: mirrored", h.getIn(teamA, shared).Status.State, "ALERT")
+	kube.calls = nil
 
 	h.api.Set("alerts", h.status(shared).HyperdxAlertID, map[string]any{"state": "ALERT"})
 	h.pass(1)
-	eq(t, "home: agents", hits, map[string]int{"comparison": 1, "rca": 1})
+	eq(t, "home: agents", hits, map[string]int{"card": 1, "comparison": 1, "rca": 1})
 	eq(t, "home: records read", len(h.api.SeriesRequests()), 1)
 	for _, c := range kube.calls {
-		if !strings.HasSuffix(c, " "+ns) {
-			t.Errorf("writer call outside %s: %s", ns, c)
+		if !strings.HasSuffix(c, " "+ns) && !strings.HasSuffix(c, " "+teamA) {
+			t.Errorf("writer call outside %s and %s: %s", ns, teamA, c)
 		}
 	}
 	if len(kube.calls) == 0 {
 		t.Error("the home firing reached no writer call")
 	}
+}
+
+// --- reference labels ---
+
+// The provider writes the validated reference labels on the Alert, removes the ones that point
+// out of a tenant's namespace, and hands them to the writer, which puts them on the Incident.
+func TestAnAlertCarriesItsReferenceLabelsToTheWriter(t *testing.T) {
+	good := tenantCR(teamA, "shop-down", "w1")
+	good.Labels = map[string]string{v1alpha1.LabelCompositionName: "shop", v1alpha1.LabelCompositionKind: "FireworksApp",
+		v1alpha1.LabelCompositionAPIGroup: "composition.krateo.io", v1alpha1.LabelService: "openstack"}
+	foreign := tenantCR(teamA, "foreign", "w2")
+	foreign.Labels = map[string]string{v1alpha1.LabelCompositionNamespace: "team-b", v1alpha1.LabelCompositionName: "shop"}
+	h := newHarness(t, good, foreign)
+	var got []incident.Alert
+	h.conn.firings.fire = func(_ context.Context, a incident.Alert, _ incident.Records) { got = append(got, a) }
+	h.pass(1)
+	for _, n := range []string{"shop-down", "foreign"} {
+		h.api.Set("alerts", h.getIn(teamA, n).Status.HyperdxAlertID, map[string]any{"state": "ALERT"})
+	}
+	h.pass(1)
+
+	eq(t, "labels on the Alert", h.getIn(teamA, "shop-down").Labels, map[string]string{
+		v1alpha1.LabelCompositionNamespace: teamA, v1alpha1.LabelCompositionName: "shop", v1alpha1.LabelCompositionKind: "FireworksApp",
+		v1alpha1.LabelCompositionAPIGroup: "composition.krateo.io", v1alpha1.LabelService: "openstack"})
+	eq(t, "a foreign reference is removed", len(h.getIn(teamA, "foreign").Labels), 0)
+	refs := map[string]map[string]string{}
+	for _, a := range got {
+		refs[a.Name] = a.References
+	}
+	eq(t, "references to the writer", refs, map[string]map[string]string{
+		"shop-down": {v1alpha1.LabelCompositionNamespace: teamA, v1alpha1.LabelCompositionName: "shop",
+			v1alpha1.LabelCompositionKind: "FireworksApp", v1alpha1.LabelCompositionAPIGroup: "composition.krateo.io",
+			v1alpha1.LabelService: "openstack"},
+		"foreign": nil})
 }

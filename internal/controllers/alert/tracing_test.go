@@ -201,8 +201,8 @@ func TestTheFinalizingPassAnnotatesTheDeleteSpan(t *testing.T) {
 // MUTATION: handing the firing f.ctx instead of tracing.Detach(f.ctx, ctx) fails this.
 func TestIncidentFireIsLinkedToTheRuntimesObserve(t *testing.T) {
 	h := newHarness(t, alertCR(k, "w", v1alpha1.AlertStatus{}))
-	// A writer homed elsewhere refuses the firing right after opening its span: nothing else runs.
-	writer := incident.NewWriter(incident.Config{Namespace: "elsewhere"}, nil, &incident.A2A{}, &incident.Comparer{}, logging.NewNopLogger())
+	// A writer whose apiserver refuses the firing's first read ends it right after its span opens.
+	writer := incident.NewWriter(incident.Config{Namespace: "elsewhere"}, failingKube{}, &incident.A2A{}, &incident.Comparer{}, logging.NewNopLogger())
 	var wg sync.WaitGroup
 	var fired context.Context
 	h.conn.firings.run = func(f func()) { wg.Add(1); go func() { defer wg.Done(); f() }() }

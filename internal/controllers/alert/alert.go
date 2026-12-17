@@ -6,11 +6,10 @@
 // Every poll interval each Alert is one pass: its spec is pushed to HyperDX, the live state
 // (OK/ALERT/PENDING) is mirrored to its status, and a pass that finds it ALERT is one firing. The
 // passes of one poll interval share one read of HyperDX's alerts list (alertsList). A
-// firing of a home-namespace Alert is handed to the incident writer off the reconcile, unless the
-// Alert is paused (krateo.io/paused: "true"). An Alert in any other namespace (a tenant's) never
-// reaches the writer: its state is mirrored and HyperDX notifies, with no Incident and no RCA,
-// since the incident agent reads the whole platform and its analysis could quote other tenants'
-// data. A finalizer removes the HyperDX alert and dashboard before the Alert is deleted.
+// firing of an Alert is handed to the incident writer off the reconcile, unless the Alert is
+// paused (krateo.io/paused: "true"). An Alert in a tenant namespace opens its Incident in that
+// namespace, and the writer confines the analysis to it, or opens the Incident without one. A
+// finalizer removes the HyperDX alert and dashboard before the Alert is deleted.
 //
 // HyperDX rate-limits its API. A refusal (429) is reported to provider-runtime's rate-limit
 // governor, which defers every Alert's next calls until the time HyperDX asked for: the pass is
@@ -19,6 +18,7 @@ package alert
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -538,6 +538,7 @@ func (e *external) observe(ctx context.Context, mg resource.Managed) (reconciler
 		return reconciler.ExternalObservation{ResourceExists: a.Status.HyperdxAlertID != "" || a.Status.HyperdxDashboardID != ""}, nil
 	}
 	e.describe(a)
+	e.writeReferences(ctx, a)
 	if e.throttled != nil {
 		obs, _ := e.throttle(ctx, a, e.throttled)
 		return obs, nil
@@ -868,10 +869,10 @@ func (e *external) Delete(ctx context.Context, mg resource.Managed) error {
 
 // firings hands an Alert's firings to the incident writer: one per poll interval while the
 // HyperDX alert is ALERT. Reconciles the poll did not schedule (a spec edit, an error's retry)
-// fire nothing, so an alert fires once a pass as it always has. Only the home namespace's Alerts
-// reach the writer.
+// fire nothing, so an alert fires once a pass as it always has. An Alert of any namespace reaches
+// the writer; a tenant's Incident opens in the tenant's namespace and its analysis is confined there.
 type firings struct {
-	home     string // the home namespace: the only one whose firings open Incidents
+	home     string // the home namespace: the one whose incidents are analysed unconfined
 	interval time.Duration
 	fire     func(context.Context, incident.Alert, incident.Records)
 	ctx      context.Context
@@ -909,11 +910,6 @@ func (f *firings) start(ctx context.Context, a *v1alpha1.Alert, source map[strin
 	// The gate is the OpensIncidents condition the status carries, so the two never disagree.
 	if c := a.OpensIncidents(f.home); c.Status != metav1.ConditionTrue {
 		switch c.Reason {
-		// The RCA agent reads the whole platform, so its analysis of a tenant's alert could quote
-		// other tenants' data: an Alert outside the home namespace is the ALERT state mirrored on
-		// it and HyperDX's notification, never a comparison, an Incident or an RCA.
-		case v1alpha1.ReasonOutsideHomeNamespace:
-			log.Info(fmt.Sprintf("[reconciler] Alert %s is outside %s; no incident (only %s Alerts are root-caused)", hyperdxName(f.home, a), f.home, f.home))
 		// The incident writer compares and root-causes the RECORDS (log records or spans) an
 		// alert counts. A metric has none, and an aggregated value is not a count (the prompt
 		// would describe the wrong threshold), so an aggregated firing is the ALERT state mirrored
@@ -927,7 +923,7 @@ func (f *firings) start(ctx context.Context, a *v1alpha1.Alert, source map[strin
 		}
 		return
 	}
-	alert := incident.Alert{Namespace: a.Namespace, HumanAnalysis: a.Labels[incident.LabelAnalysis] == incident.AnalysisHuman, Alert: compare.Alert{
+	alert := incident.Alert{Namespace: a.Namespace, References: a.References(f.home), HumanAnalysis: a.Labels[incident.LabelAnalysis] == incident.AnalysisHuman, Alert: compare.Alert{
 		Name: a.Name, DisplayName: a.Spec.DisplayName, Where: a.Spec.Where, Interval: a.Spec.Interval,
 		Threshold: pyfmt.NumberStr(threshold(a.Spec)), ThresholdType: a.Spec.ThresholdType, Description: a.Spec.Description,
 		Runbook: a.Spec.Runbook, Source: a.Spec.Source,
@@ -944,4 +940,49 @@ func (f *firings) forget(uid types.UID) {
 	f.mu.Lock()
 	delete(f.last, uid)
 	f.mu.Unlock()
+}
+
+// writeReferences makes the Alert's reference labels (v1alpha1.References) the validated ones: the
+// valid labels stay or are added (a metric Alert's from its spec.labels), the invalid and the ones
+// that point out of a tenant's namespace are removed. One merge patch, only when something differs;
+// a failure is logged and the next pass retries, nothing else depends on it.
+func (e *external) writeReferences(ctx context.Context, a *v1alpha1.Alert) {
+	want := a.References(e.home)
+	patch := map[string]any{}
+	for _, k := range v1alpha1.ReferenceLabels {
+		have, has := a.Labels[k]
+		switch w, ok := want[k]; {
+		case ok && (!has || have != w):
+			patch[k] = w
+		case !ok && has:
+			patch[k] = nil
+		}
+	}
+	if len(patch) == 0 || e.kube == nil {
+		return
+	}
+	// A copy that holds only the identity: a patch reads the server's whole object back into its
+	// target, which would overwrite the status this pass has set on a.
+	target := &v1alpha1.Alert{ObjectMeta: metav1.ObjectMeta{Namespace: a.Namespace, Name: a.Name}}
+	body, err := json.Marshal(map[string]any{"metadata": map[string]any{"labels": patch}})
+	if err == nil {
+		err = e.kube.Patch(ctx, target, client.RawPatch(types.MergePatchType, body))
+	}
+	if err != nil {
+		e.log.Info(fmt.Sprintf("[reconciler] Alert %s/%s: reference labels not written (%s)", a.Namespace, a.Name, err))
+		return
+	}
+	// The patch moved the object on: the writes provider-runtime makes from a must follow it, or
+	// they conflict.
+	a.ResourceVersion = target.ResourceVersion
+	if a.Labels == nil {
+		a.Labels = map[string]string{}
+	}
+	for k, v := range patch {
+		if s, ok := v.(string); ok {
+			a.Labels[k] = s
+		} else {
+			delete(a.Labels, k)
+		}
+	}
 }

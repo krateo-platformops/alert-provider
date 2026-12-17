@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -28,6 +29,10 @@ type A2A struct {
 	// JWT is the service JWT the call presents; the agentgateway authenticates it and the agent
 	// propagates it to its gated MCP tools and sub-agents.
 	JWT func(context.Context) string
+
+	mu     sync.Mutex
+	card   bool      // the agent card's last answer: it declares the namespace-scope extension
+	cardAt time.Time // when it was read; zero when it never was
 }
 
 // a2aHTTP is the A2A client: no overall timeout (Timeout bounds the idle stream instead), and a
@@ -38,10 +43,17 @@ func a2aHTTP() *http.Client { return &http.Client{Transport: tracing.WrapTranspo
 // the kagent thread, the incident's own. The ledger is the ground truth report.Parse bounds
 // confidence by, rather than the model's account of its own evidence.
 func (a *A2A) Analyze(ctx context.Context, prompt, contextID string) (string, []report.ToolResult, error) {
+	return a.stream(ctx, prompt, contextID, nil)
+}
+
+func (a *A2A) stream(ctx context.Context, prompt, contextID string, scope *Scope) (string, []report.ToolResult, error) {
 	message := map[string]any{"kind": "message", "messageId": uuid.NewString(), "role": "user",
 		"parts": []any{map[string]any{"kind": "text", "text": prompt}}}
 	if contextID != "" {
 		message["contextId"] = contextID
+	}
+	if scope != nil {
+		message["metadata"] = map[string]any{ScopeExtension: scope.request()}
 	}
 	body, err := json.Marshal(map[string]any{"id": 1, "jsonrpc": "2.0", "method": "message/stream",
 		"params": map[string]any{"message": message}})
@@ -67,6 +79,9 @@ func (a *A2A) Analyze(ctx context.Context, prompt, contextID string) (string, []
 	}
 	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set("Content-Type", "application/json")
+	if scope != nil {
+		req.Header.Set("X-A2A-Extensions", ScopeExtension)
+	}
 	if jwt := a.JWT(ctx); jwt != "" {
 		req.Header.Set("Authorization", "Bearer "+jwt)
 	}
@@ -82,6 +97,7 @@ func (a *A2A) Analyze(ctx context.Context, prompt, contextID string) (string, []
 	out := ""
 	var ledger []report.ToolResult
 	seen := map[[2]string]bool{}
+	attested := false
 	sc := bufio.NewScanner(resp.Body)
 	sc.Buffer(make([]byte, 64*1024), 64*1024*1024)
 	for sc.Scan() {
@@ -100,6 +116,13 @@ func (a *A2A) Analyze(ctx context.Context, prompt, contextID string) (string, []
 		msg, _ := status["message"].(map[string]any)
 		if !pyfmt.Truthy(msg) {
 			msg, _ = result["message"].(map[string]any)
+		}
+		if scope != nil {
+			ok, err := scope.attests(result, status, msg)
+			if err != nil {
+				return "", nil, err
+			}
+			attested = attested || ok
 		}
 		if msg["role"] != "agent" {
 			continue
@@ -137,6 +160,9 @@ func (a *A2A) Analyze(ctx context.Context, prompt, contextID string) (string, []
 	}
 	if err := sc.Err(); err != nil {
 		return "", nil, timedOut(err)
+	}
+	if scope != nil && !attested {
+		return "", nil, fmt.Errorf("%w: the agent's answer does not attest that it read namespace %s only", ErrNotConfined, scope.Namespace)
 	}
 	return pyfmt.Strip(out), ledger, nil
 }

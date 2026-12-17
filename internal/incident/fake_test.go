@@ -176,7 +176,7 @@ func (f *fakeKube) List(_ context.Context, ns, selector string) ([]map[string]an
 		meta := obj["metadata"].(map[string]any)
 		labels, _ := meta["labels"].(map[string]any)
 		v, ok := labels[key]
-		if meta["namespace"] == ns && ok && (!hasValue || v == value) {
+		if (ns == "" || meta["namespace"] == ns) && ok && (!hasValue || v == value) {
 			// As the real List: no spec.prompt (see Kube.List).
 			c := clone(obj)
 			if sp, ok := c["spec"].(map[string]any); ok {

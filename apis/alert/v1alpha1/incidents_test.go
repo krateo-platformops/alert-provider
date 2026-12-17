@@ -61,8 +61,10 @@ func TestOpensIncidentsNamesTheFirstReasonThatHolds(t *testing.T) {
 		{"trace value", home, traceValue, nil, metav1.ConditionFalse, ReasonAggregatedValue, "aggregated value"},
 		{"paused log count", home, logCount, paused, metav1.ConditionFalse, ReasonPaused, "krateo.io/paused"},
 		{"paused metric", home, metric, paused, metav1.ConditionFalse, ReasonAggregatedValue, "aggregated value"},
-		{"tenant log count", "team-a", logCount, nil, metav1.ConditionFalse, ReasonOutsideHomeNamespace, "Only the Alerts in krateo-system"},
-		{"paused tenant metric", "team-a", metric, paused, metav1.ConditionFalse, ReasonOutsideHomeNamespace, "Only the Alerts in krateo-system"},
+		{"tenant log count", "team-a", logCount, nil, metav1.ConditionTrue, ReasonCountsRecords, "in team-a"},
+		{"tenant log count says its analysis is confined", "team-a", logCount, nil, metav1.ConditionTrue, ReasonCountsRecords, "only from that namespace"},
+		{"paused tenant metric", "team-a", metric, paused, metav1.ConditionFalse, ReasonAggregatedValue, "aggregated value"},
+		{"paused tenant log count", "team-a", logCount, paused, metav1.ConditionFalse, ReasonPaused, "krateo.io/paused"},
 		{"not paused by another value", home, logCount, map[string]string{AnnotationPaused: "false"}, metav1.ConditionTrue, ReasonCountsRecords, ""},
 	} {
 		got := specAlert(c.namespace, c.spec, c.annotations).OpensIncidents(home)
