@@ -8,6 +8,10 @@ timestamp: 2026-08-20T00:00:00Z
 
 # Log
 
+## 2026-12-17
+- `docs/release.md` described the release as it was before the move to the shared reusables: it credited `release-image.yaml` (deleted) with the image and `release-tag.yaml` with stamping `CHART_VERSION` and publishing the chart. `release-tag.yaml` builds the IMAGE; `release-oci.yaml` stamps and publishes BOTH charts. The `-crds` chart's own comment named the same stale workflow. No behaviour change — the runbook and a comment had drifted from the workflows.
+- The runbook now states the dispatch contract, which is where a manual run goes wrong: `release-oci.yaml`'s `chart_version` must be the NEXT UNPUBLISHED `X.Y.Z`. Empty resolves to the branch name and is refused as non-semver; the latest tag is refused as immutable, in a dry run too. The input's own description said only "Default: the git tag", which on a branch dispatch is not a version at all.
+
 ## 2026-12-14
 - `Alert.spec.severity` (optional `Critical | High | Medium | Low`, no default) and its mirror `status.severity`. The incident an Alert opens copies the severity once into `status.severity` and the label `observability.krateo.io/severity`, and never rewrites either; no backfill. Roll `alert-provider-crds` first (an older CRD refuses the field on an Alert and prunes the mirror), and the Incident CRD must carry `status.severity` with the same enum, or the apiserver prunes it from the Incident.
 
