@@ -192,8 +192,11 @@ func TestEnvtestTheMaintenanceWindowAgainstARealAPIServer(t *testing.T) {
 		t.Fatalf("closing an open window: %v", err)
 	}
 	eventually(t, "the closed window is Settling", func() bool { return phase("nightly") == v1alpha1.WindowSettling })
-	refused("moving the end", update(func(s map[string]any) { s["end"] = ts(0) }), "end is write-once")
-	refused("removing the end", update(func(s map[string]any) { delete(s, "end") }), "end is write-once")
+	refused("moving the end later", update(func(s map[string]any) { s["end"] = ts(0) }), "end can only move earlier")
+	refused("removing the end", update(func(s map[string]any) { delete(s, "end") }), "end can only move earlier")
+	if err := update(func(s map[string]any) { s["end"] = ts(-2 * time.Minute) }); err != nil {
+		t.Errorf("moving the end earlier: %v", err)
+	}
 	refused("changing settle after the end", update(func(s map[string]any) { s["settle"] = "20m" }), "settle cannot change once end is set")
 
 	// a delete is a delete: the window is gone from the cache

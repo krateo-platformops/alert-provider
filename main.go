@@ -37,7 +37,6 @@ import (
 	"github.com/krateo-platformops/alert-provider/internal/hyperdx"
 	"github.com/krateo-platformops/alert-provider/internal/incident"
 	"github.com/krateo-platformops/alert-provider/internal/tracing"
-	"github.com/krateo-platformops/alert-provider/internal/webhook"
 )
 
 const serviceName = "krateo-alert-provider"
@@ -224,24 +223,12 @@ func run(log logging.Logger) error {
 		set.HyperDX = func() *hyperdx.Client { return hyperdx.New(apiURL, accessKey) }
 		log.Info("[reconciler] started", "interval", interval.String(), "api", apiURL)
 	}
-	if err := setupControllers(ctx, mgr, set); err != nil {
-		return err
-	}
-
-	errs := make(chan error, 1)
-	go func() { errs <- webhook.Serve(ctx, addr, log) }()
 	rca := a2a.URL
 	if writerConfig.NoAgent {
 		rca = "none (no agent: one open incident per alert, for a person)"
 	}
 	log.Info(fmt.Sprintf("krateo-alert-provider listening on %s → RCA %s, compare ModelConfig %s/%s", addr, rca, namespace, compareModelConfig))
-	go func() { errs <- mgr.Start(ctx) }()
-	select {
-	case err := <-errs:
-		return err
-	case <-ctx.Done():
-		return nil
-	}
+	return startProvider(ctx, mgr, set, addr, log)
 }
 
 // cacheOptions caches the Alerts, and the Metrics their metricRef names, in every namespace: a

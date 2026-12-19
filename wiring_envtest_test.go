@@ -88,6 +88,7 @@ func startWired(t *testing.T, crdFiles []string, windows bool) *wired {
 		t.Fatalf("serves = %v, the test says %v", got, windows)
 	}
 	skip := true
+	stopped := make(chan error, 1)
 	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
 		Scheme:     scheme,
 		Metrics:    metricsserver.Options{BindAddress: "0"},
@@ -104,7 +105,7 @@ func startWired(t *testing.T, crdFiles []string, windows bool) *wired {
 	writer := incident.NewWriter(incident.Config{Namespace: "krateo-system", NoAgent: true},
 		incident.NewKube(mgr.GetAPIReader(), mgr.GetClient()), a2a,
 		&incident.Comparer{Reader: mgr.GetAPIReader(), Namespace: "krateo-system", ModelConfig: "m", Timeout: time.Second}, log)
-	if err := setupControllers(ctx, mgr, controllerSet{
+	if err := startProviderAsync(ctx, mgr, controllerSet{
 		Namespace: "krateo-system",
 		// An hour: a pass the poll did not schedule is one an event did.
 		Interval:      time.Hour,
@@ -115,12 +116,18 @@ func startWired(t *testing.T, crdFiles []string, windows bool) *wired {
 		Windows:       windows,
 		KindCheck:     50 * time.Millisecond,
 		Log:           log,
-	}); err != nil {
+	}, log, stopped); err != nil {
 		t.Fatal(err)
 	}
-	w := &wired{t: t, cfg: cfg, direct: direct, api: api, stopped: make(chan error, 1)}
-	go func() { w.stopped <- mgr.Start(ctx) }()
+	w := &wired{t: t, cfg: cfg, direct: direct, api: api, stopped: stopped}
 	return w
+}
+
+// startProviderAsync starts the provider the way run does, through startProvider, on a webhook
+// port the system picks, and sends what it returns to stopped.
+func startProviderAsync(ctx context.Context, mgr ctrl.Manager, c controllerSet, log logging.Logger, stopped chan<- error) error {
+	go func() { stopped <- startProvider(ctx, mgr, c, "127.0.0.1:0", log) }()
+	return nil
 }
 
 func (w *wired) alert(name string) *v1alpha1.Alert {
@@ -179,17 +186,35 @@ func TestEnvtestTheWindowsAreWiredThroughTheProductionSetup(t *testing.T) {
 		return w.direct.Get(ctx, types.NamespacedName{Name: "night"}, &mw) == nil && mw.Status.Phase == v1alpha1.WindowActive
 	})
 
-	// closing it (long ago, no settle) is an update of the window: the Alert is reconciled
+	// closing it with an end in the future (a mistyped one) keeps the Alert suppressed; moving
+	// that end earlier, into the past, is an update of the window: the window is Ended at once
+	// and the Alert is reconciled by the watch
 	var mw v1alpha1.MaintenanceWindow
 	if err := w.direct.Get(ctx, types.NamespacedName{Name: "night"}, &mw); err != nil {
 		t.Fatal(err)
 	}
-	end := metav1.NewTime(now.Add(-30 * time.Minute))
-	mw.Spec.End, mw.Spec.Settle = &end, &metav1.Duration{}
+	far := metav1.NewTime(now.Add(2 * time.Hour))
+	mw.Spec.End, mw.Spec.Settle = &far, &metav1.Duration{}
 	if err := w.direct.Update(ctx, &mw); err != nil {
 		t.Fatal(err)
 	}
-	eventually(t, "the Alert is back to opening incidents when the window ends", func() bool { return w.opens("wired") == "CountsRecords" })
+	time.Sleep(500 * time.Millisecond)
+	if got := w.opens("wired"); got != "MaintenanceWindow" {
+		t.Fatalf("a window closed with a future end: the Alert reads %q, want MaintenanceWindow", got)
+	}
+	if err := w.direct.Get(ctx, types.NamespacedName{Name: "night"}, &mw); err != nil {
+		t.Fatal(err)
+	}
+	earlier := metav1.NewTime(now.Add(-30 * time.Minute))
+	mw.Spec.End = &earlier
+	if err := w.direct.Update(ctx, &mw); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the Alert is back to opening incidents when the end moves earlier", func() bool { return w.opens("wired") == "CountsRecords" })
+	eventually(t, "the window is Ended", func() bool {
+		var cur v1alpha1.MaintenanceWindow
+		return w.direct.Get(ctx, types.NamespacedName{Name: "night"}, &cur) == nil && cur.Status.Phase == v1alpha1.WindowEnded
+	})
 
 	// a second window, deleted: the Alert is reconciled by the deletion
 	if err := w.direct.Create(ctx, windowObject("other", map[string]any{"start": now.Add(-time.Hour).Format(time.RFC3339), "reason": "wiring test"})); err != nil {

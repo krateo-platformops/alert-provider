@@ -30,13 +30,13 @@ const DefaultSettle = 10 * time.Minute
 
 // MaintenanceWindowSpec is a declared period of planned downtime. The CRD
 // (helm/alert-provider-crds) carries the schema, and the rules that make start and reason
-// immutable, end write-once and later than start, and settle immutable once end is set.
+// immutable, end set when absent and only ever moved earlier, later than start, and settle immutable once end is set.
 type MaintenanceWindowSpec struct {
 	// Start is when the downtime begins (RFC 3339). A start in the past is allowed: a window can be
 	// declared afterwards, from a record written at the time.
 	Start metav1.Time `json:"start"`
 
-	// End is when the downtime ended. Absent, the window is open: it lasts until End is set, once.
+	// End is when the downtime ended. Absent, the window is open: it lasts until End is set. Once set it can only move earlier, never later and never be removed.
 	// +optional
 	End *metav1.Time `json:"end,omitempty"`
 

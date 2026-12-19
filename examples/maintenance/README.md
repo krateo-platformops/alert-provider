@@ -21,5 +21,6 @@ What a window costs, and what to say wherever one is shown:
 - An Alert with a long interval is suppressed for that long after each window: with a window every
   night, a `1d` Alert never opens an incident. Give an Alert that must still be heard
   `maintenancePolicy: Ignore`, or a shorter interval.
-- The end cannot be corrected once set, and is at most 30 days after the start. If it was mistyped,
-  delete the window (its effect stops at once) and declare it again.
+- The end can only move earlier once set, never later and never removed. If it was mistyped, patch
+  the right, earlier time; the window's effect ends at once. Only a wrong start or reason is
+  corrected by deleting the window and declaring it again.

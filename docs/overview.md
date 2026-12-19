@@ -547,9 +547,9 @@ holds the downtime, a firing is the downtime's.
   cache and the controllers that read windows are decided at start). Nothing is silent.
 - **What it costs.** A real fault that begins inside a window is seen `settle + L` after the window
   ends at the earliest, and an Alert with a long interval is suppressed for that long after each
-  window: with a window every night, a `1d` Alert never opens an incident. A mistyped `end` is
-  corrected by deleting the window (its effect stops at once) and declaring it again; `end` is
-  at most 30 days after `start`.
+  window: with a window every night, a `1d` Alert never opens an incident. An `end` can only move
+  earlier once set (never later, never removed), so a mistyped one is corrected by patching the
+  right, earlier time, and an open window of any age can be closed; the Alerts re-evaluate at once.
 - **What it cannot see.** The reach counts one interval, so an Alert with `consecutiveWindows`
   above 1, which evaluates over several, can open an incident a little early. A long-interval Alert
   with a window every night never opens one, by design. Undeclared downtime is not detected and is

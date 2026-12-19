@@ -19,6 +19,7 @@ import (
 	"github.com/krateo-platformops/alert-provider/internal/controllers/reanalysis"
 	"github.com/krateo-platformops/alert-provider/internal/hyperdx"
 	"github.com/krateo-platformops/alert-provider/internal/incident"
+	"github.com/krateo-platformops/alert-provider/internal/webhook"
 )
 
 // controllerSet is what run hands the controllers; the tests build one over a real API server.
@@ -99,6 +100,25 @@ func setupControllers(ctx context.Context, mgr ctrl.Manager, c controllerSet) er
 		return fmt.Errorf("cannot set up the reanalysis controller: %w", err)
 	}
 	return nil
+}
+
+// startProvider is the only way the provider starts its manager: it sets up every controller
+// (setupControllers), serves the webhook on addr, and runs the manager, until one of them ends.
+// run calls it and nothing else starts the manager, and the tests call it, so what they run is
+// what runs; TestRunStartsTheManagerOnlyThroughStartProvider holds run to that.
+func startProvider(ctx context.Context, mgr ctrl.Manager, c controllerSet, addr string, log logging.Logger) error {
+	if err := setupControllers(ctx, mgr, c); err != nil {
+		return err
+	}
+	errs := make(chan error, 2)
+	go func() { errs <- webhook.Serve(ctx, addr, log) }()
+	go func() { errs <- mgr.Start(ctx) }()
+	select {
+	case err := <-errs:
+		return err
+	case <-ctx.Done():
+		return nil
+	}
 }
 
 // errWindowKindAppeared stops the process on purpose: it started before the MaintenanceWindow

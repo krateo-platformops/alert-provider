@@ -8,8 +8,8 @@
 # What a window costs, wherever it is shown: a real fault that begins inside a window is seen
 # settle + the Alert's interval after the window ends, at the earliest; and an Alert with a long
 # interval is suppressed for that long after each window, so with a window every night a 1d Alert
-# never opens an incident. A mistyped end cannot be corrected (it is write-once): delete the window,
-# which stops its effect at once, and declare it again.
+# never opens an incident. A mistyped end is corrected by patching the right, earlier time: an end
+# can only move earlier, never later and never be removed, so nobody can extend a window afterwards.
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
@@ -71,14 +71,12 @@ spec:
               x-kubernetes-validations:
                 - rule: "!has(self.end) || timestamp(self.end) > timestamp(self.start)"
                   message: "end must be later than start"
-                # end is write-once, so a mistyped far-future end could not be corrected, and would
-                # silence every Alert until then. A planned window is not longer than a month.
-                - rule: "!has(self.end) || timestamp(self.end) <= timestamp(self.start) + duration('720h')"
-                  message: "end must be at most 30 days after start; a longer downtime is declared as an open window, or as several"
-                # A window's end is written once: a later end would make a decision already taken
-                # (an Alert that opened an incident after it) wrong, and removing it would reopen it.
-                - rule: "!has(oldSelf.end) || (has(self.end) && self.end == oldSelf.end)"
-                  message: "end is write-once: it cannot be changed or removed once set"
+                # An end can be set when absent, then only moved earlier (or left as it is), never
+                # later and never removed: a mistyped far-future end is corrected by patching the
+                # right time, an open window of any age can be closed, and a window cannot be
+                # extended after the fact. Moving it earlier only reduces suppression.
+                - rule: "!has(oldSelf.end) || (has(self.end) && timestamp(self.end) <= timestamp(oldSelf.end))"
+                  message: "end can only move earlier: once set it cannot be moved later or removed"
                 - rule: "!has(oldSelf.end) || self.settle == oldSelf.settle"
                   message: "settle cannot change once end is set"
               properties:
@@ -97,9 +95,11 @@ spec:
                   format: date-time
                   description: >
                     When the downtime ended, later than start. Absent, the window is open: it lasts
-                    until end is set. Write-once: set it when the cluster is ready again; it cannot
-                    be changed or removed afterwards, and at most 30 days after start. If it was
-                    mistyped, delete the window (its effect stops at once) and declare it again.
+                    until end is set, however long that is. Set it when the cluster is ready again.
+                    Once set it can only move earlier (patch the right time if it was mistyped;
+                    leaving it as it is is allowed), never later and never be removed, so a window
+                    cannot be extended afterwards. Moving it earlier ends the window's effect
+                    sooner, and the Alerts are re-evaluated at once.
                 settle:
                   type: string
                   default: 10m

@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -216,5 +219,59 @@ func TestTheWatcherEndsTheProcessWhenTheWindowKindAppears(t *testing.T) {
 	cancel2()
 	if err := <-done; err != nil {
 		t.Fatalf("a watcher stopped by its context: %v", err)
+	}
+}
+
+// run starts the manager only through startProvider, which the envtests run: a run that stops
+// calling it, or that starts the manager or sets up the controllers itself, fails here. The test
+// reads main.go, since run needs a cluster.
+func TestRunStartsTheManagerOnlyThroughStartProvider(t *testing.T) {
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "main.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var run *ast.FuncDecl
+	for _, d := range f.Decls {
+		if fn, ok := d.(*ast.FuncDecl); ok && fn.Name.Name == "run" {
+			run = fn
+		}
+	}
+	if run == nil {
+		t.Fatal("main.go has no run")
+	}
+	calls := map[string]int{}
+	ast.Inspect(f, func(n ast.Node) bool {
+		c, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		switch fn := c.Fun.(type) {
+		case *ast.Ident:
+			calls[fn.Name]++
+		case *ast.SelectorExpr:
+			calls["."+fn.Sel.Name]++
+		}
+		return true
+	})
+	inRun := map[string]int{}
+	ast.Inspect(run.Body, func(n ast.Node) bool {
+		if c, ok := n.(*ast.CallExpr); ok {
+			if id, ok := c.Fun.(*ast.Ident); ok {
+				inRun[id.Name]++
+			}
+		}
+		return true
+	})
+	if inRun["startProvider"] != 1 {
+		t.Errorf("run calls startProvider %d times, want 1", inRun["startProvider"])
+	}
+	for _, name := range []string{"setupControllers", "Setup"} {
+		if inRun[name] != 0 || calls[name] != 0 {
+			t.Errorf("main.go calls %s itself: the controllers are set up in startProvider", name)
+		}
+	}
+	if calls[".Start"] != 0 {
+		t.Errorf("main.go starts something itself (%d .Start calls): only startProvider starts the manager", calls[".Start"])
 	}
 }

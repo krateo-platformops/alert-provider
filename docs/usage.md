@@ -177,11 +177,15 @@ kubectl patch maintenancewindow nightly-scale-down --type merge \
   -p "{\"spec\":{\"end\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}}"
 ```
 
-The API server refuses an end that is not later than the start or more than 30 days after it, an
-end that is changed or removed once set, and any change to the start or the reason. **A mistyped
-end cannot be corrected**, since it is write-once, and one far in the future would silence every
-Alert until then: delete the window and declare it again. Deleting it stops its effect at once. A
-downtime longer than 30 days is an open window, or several. `spec.settle` (a Go duration, `0s` to `24h`,
+The API server refuses an end that is not later than the start, an end moved later or removed once
+set, and any change to the start or the reason. **An end can only move earlier**: it can be set when
+absent, an open window of any age can be closed, and once set it can be moved to an earlier time
+(patching the same value is a no-op and is allowed), never later and never removed, so nobody can
+extend a window after the fact. A mistyped end, even one far in the future that would silence every
+Alert until then, is corrected by patching the right, earlier time: the window goes to Settling or
+Ended at once and the Alerts are re-evaluated at once. Only a wrong `start` or `reason`, which are
+immutable, is corrected by deleting the window and declaring it again (the deletion stops its
+effect at once); a window that really happened is not deleted, so its record stays. `spec.settle` (a Go duration, `0s` to `24h`,
 `10m` when omitted) is how long after the end the window still counts, for what the downtime
 disturbed to settle; it cannot change once the end is set. Creating and patching are the only
 calls a scaler needs, on `maintenancewindows.observability.krateo.io`.

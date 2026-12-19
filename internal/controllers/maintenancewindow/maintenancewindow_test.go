@@ -173,3 +173,37 @@ func TestAWindowThatIsGoneNeedsNothing(t *testing.T) {
 }
 
 func timePtr(t time.Time) *time.Time { return &t }
+
+// Moving an end earlier into the past takes the window to Settling or Ended at once, with one
+// status write and no wait for the old edge; the old end, in the future, had it Active. The
+// control is the window left alone, which stays Active.
+func TestAnEndMovedEarlierIntoThePastEndsTheWindowAtOnce(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		to    time.Time
+		phase string
+		wake  time.Duration
+	}{
+		{"into the settle period", at(11, 55), v1alpha1.WindowSettling, 5*time.Minute + Slack},
+		{"before the settle period", at(9, 0), v1alpha1.WindowEnded, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			g := newRig(t, win(at(1, 0), timePtr(at(23, 0))))
+			g.now = at(12, 0)
+			g.reconcile("nightly")
+			equal(t, "before", g.get("nightly").Status.Phase, v1alpha1.WindowActive)
+			g.reconcile("nightly") // control: nothing moved, nothing written
+			equal(t, "control writes", g.writes, 1)
+			w := g.get("nightly")
+			end := metav1.NewTime(c.to)
+			w.Spec.End = &end
+			if err := g.kube.Update(context.Background(), w); err != nil {
+				t.Fatal(err)
+			}
+			res := g.reconcile("nightly")
+			equal(t, "phase", g.get("nightly").Status.Phase, c.phase)
+			equal(t, "writes", g.writes, 2)
+			equal(t, "wake", res.RequeueAfter, c.wake)
+		})
+	}
+}

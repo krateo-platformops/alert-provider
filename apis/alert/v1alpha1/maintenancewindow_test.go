@@ -197,9 +197,8 @@ func TestTheMaintenanceWindowAdmitsOnlyAWellFormedDeclaration(t *testing.T) {
 		{"an end equal to the start", "nightly", start + "end: \"2026-12-18T01:49:00Z\"\n" + why, "end must be later than start"},
 		{"an end before the start", "nightly", start + "end: \"2026-12-17T07:02:00Z\"\n" + why, "end must be later than start"},
 		{"an end one second after the start", "nightly", start + "end: \"2026-12-18T01:49:01Z\"\n" + why, ""},
-		{"an end exactly 30 days after the start", "nightly", start + "end: \"2027-01-17T01:49:00Z\"\n" + why, ""},
-		{"an end 30 days and a second after the start", "nightly", start + "end: \"2027-01-17T01:49:01Z\"\n" + why, "end must be at most 30 days after start"},
-		{"a mistyped end in 2099", "nightly", start + "end: \"2099-12-18T07:02:00Z\"\n" + why, "end must be at most 30 days after start"},
+		{"an end 100 days after the start: there is no upper bound", "nightly", start + "end: \"2027-03-28T01:49:00Z\"\n" + why, ""},
+		{"a mistyped end in 2099 is admitted, and corrected by moving it earlier", "nightly", start + "end: \"2099-12-18T07:02:00Z\"\n" + why, ""},
 		{"settle 0s", "nightly", start + later + why + "settle: 0s\n", ""},
 		{"settle 24h", "nightly", start + later + why + "settle: 24h\n", ""},
 		{"settle 1h30m", "nightly", start + later + why + "settle: 1h30m\n", ""},
@@ -242,7 +241,7 @@ func TestTheMaintenanceWindowSettleDefaultsToTenMinutes(t *testing.T) {
 }
 
 // TestTheMaintenanceWindowCannotBeRewritten holds the transition rules: start and reason are
-// immutable, end is set once (never changed, never removed), settle is fixed once end is set. The
+// immutable, end is set when absent and then only moved earlier (never later, never removed), settle is fixed once end is set. The
 // open window being closed, and an open window's settle changing, are admitted as controls.
 func TestTheMaintenanceWindowCannotBeRewritten(t *testing.T) {
 	s := windowSchema(t)
@@ -259,9 +258,21 @@ func TestTheMaintenanceWindowCannotBeRewritten(t *testing.T) {
 		{"moving start", open, "start: \"2026-12-18T01:50:00Z\"\n" + why, "start is immutable"},
 		{"moving start of a closed window", open + later, "start: \"2026-12-17T01:49:00Z\"\n" + why + later, "start is immutable"},
 		{"changing the reason", open, start + "reason: something else\n", "reason is immutable"},
-		{"moving an end", open + later, open + "end: \"2026-12-18T08:00:00Z\"\n", "end is write-once"},
-		{"removing an end", open + later, open, "end is write-once"},
-		{"an end moved to before the start", open + later, open + "end: \"2026-12-18T00:00:00Z\"\n", "end must be later than start"},
+		// The end rule: set when absent, then only earlier. Equal is allowed: an update that leaves
+		// the end as it is (a no-op, or one that changes nothing else) is not a move later, and
+		// refusing it would make every other update of a closed window fail.
+		{"moving an end later", open + later, open + "end: \"2026-12-18T08:00:00Z\"\n", "end can only move earlier"},
+		{"moving an end one second later", open + later, open + "end: \"2026-12-18T07:02:01Z\"\n", "end can only move earlier"},
+		{"moving an end earlier", open + later, open + "end: \"2026-12-18T06:00:00Z\"\n", ""},
+		{"moving an end one second earlier", open + later, open + "end: \"2026-12-18T07:01:59Z\"\n", ""},
+		{"moving a far-future end to the right time", open + "end: \"2099-12-18T07:02:00Z\"\n", open + later, ""},
+		{"moving an end to the start", open + later, open + "end: \"2026-12-18T01:49:00Z\"\n", "end must be later than start"},
+		{"moving an end before the start", open + later, open + "end: \"2026-12-17T00:00:00Z\"\n", "end must be later than start"},
+		{"the same end in another spelling", open + later, open + "end: \"2026-12-18T08:02:00+01:00\"\n", ""},
+		{"closing an open window 40 days old", "start: \"2026-11-09T01:49:00Z\"\n" + why, "start: \"2026-11-09T01:49:00Z\"\n" + why + "end: \"2026-12-19T09:00:00Z\"\n", ""},
+		{"closing an open window a year old", "start: \"2025-12-19T01:49:00Z\"\n" + why, "start: \"2025-12-19T01:49:00Z\"\n" + why + "end: \"2026-12-19T09:00:00Z\"\n", ""},
+		{"removing an end", open + later, open, "end can only move earlier"},
+		{"a moved end that is also before the start", open + later, open + "end: \"2026-12-18T00:00:00Z\"\n", "end must be later than start"},
 		{"changing settle after the end", open + later + "settle: 5m\n", open + later + "settle: 30m\n", "settle cannot change once end is set"},
 		{"removing settle after the end is a change to the default", open + later + "settle: 5m\n", open + later, "settle cannot change once end is set"},
 		{"setting end in the past of its own start", open, open + "end: \"2026-12-18T01:00:00Z\"\n", "end must be later than start"},
