@@ -212,6 +212,15 @@ backend evaluates the last interval and that interval still holds the downtime. 
   `SuppressedForMaintenance`, message `fired; suppressed for maintenance: <window name>`, and
   `status.lastSuppressed` (`{window, at}`), which stays after the condition is `True` again. Both are
   written at most once per Alert interval, or at once when another window is the one named.
+- `status.suppressedBy` is the suppression in force now, structured so that nobody parses the
+  message: `{window: <name>, until: <RFC 3339>}`. It is present only while the condition is
+  `False` with reason `MaintenanceWindow`, and removed in the same status update in which the
+  condition leaves it. `window` is always the one the message names; `until` is that window's end
+  plus its settle plus the Alert's interval, the moment this Alert stops being suppressed by it, and
+  is absent while the window is open. It changes only when the condition does, when the suppressing
+  window's end is set or moved earlier, and when another window becomes the latest, never per pass.
+  `Ignore` Alerts never carry it, nor does an Alert that cannot read the windows. The message
+  format `suppressed for maintenance: <window name>` remains stable.
 - nothing else about the Alert changes: its `status.state` is still what HyperDX reports.
 
 Declaring, closing or deleting a window reconciles every Alert at once, and not at the next poll.

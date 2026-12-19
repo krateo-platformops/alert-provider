@@ -321,6 +321,25 @@ type AlertStatus struct {
 	// observed, at most once per interval.
 	// +optional
 	LastSuppressed *Suppression `json:"lastSuppressed,omitempty"`
+
+	// SuppressedBy is the suppression in force now: present only while the OpensIncidents condition
+	// is False with reason MaintenanceWindow, and removed in the status write in which the
+	// condition leaves that reason. Window is the one the condition's message names, so the two
+	// never disagree. Until is when this Alert stops being suppressed by it, and absent while the
+	// window is open. It changes at the condition's edges, when the window's end is set or moved
+	// earlier, and when another window becomes the latest; never per pass.
+	// +optional
+	SuppressedBy *ActiveSuppression `json:"suppressedBy,omitempty"`
+}
+
+// ActiveSuppression is the MaintenanceWindow that suppresses an Alert now (status.suppressedBy).
+type ActiveSuppression struct {
+	// Window is the name of the MaintenanceWindow.
+	Window string `json:"window"`
+	// Until is the window's end, plus its settle period, plus the Alert's interval: the moment
+	// this Alert stops being suppressed by it (RFC 3339). Absent while the window is open.
+	// +optional
+	Until *metav1.Time `json:"until,omitempty"`
 }
 
 // Suppression is a firing that opened no incident because a MaintenanceWindow explained it.
@@ -474,6 +493,23 @@ func (mg *Alert) IntervalDuration() time.Duration {
 // intervalDurations are the intervals the CRD admits.
 var intervalDurations = map[string]time.Duration{"1m": time.Minute, "5m": 5 * time.Minute, "15m": 15 * time.Minute,
 	"30m": 30 * time.Minute, "1h": time.Hour, "6h": 6 * time.Hour, "12h": 12 * time.Hour, "1d": 24 * time.Hour}
+
+// SuppressionAt is the suppression in force at now (status.suppressedBy): the window the
+// OpensIncidents condition names at now, and when the Alert stops being suppressed by it. Nil
+// whenever that condition is not False with reason MaintenanceWindow, which it decides with the
+// same precedence and the same window choice.
+func (mg *Alert) SuppressionAt(home string, now time.Time, windows []MaintenanceWindow) *ActiveSuppression {
+	if mg.OpensIncidents(home, now, windows).Reason != ReasonMaintenanceWindow {
+		return nil
+	}
+	w := mg.SuppressedBy(now, windows)
+	s := &ActiveSuppression{Window: w.Name}
+	if end, closed := w.EffectiveEnd(); closed {
+		until := metav1.NewTime(end.Add(mg.IntervalDuration()).Truncate(time.Second))
+		s.Until = &until
+	}
+	return s
+}
 
 // IgnoresMaintenance says the Alert's maintenancePolicy is Ignore.
 func (mg *Alert) IgnoresMaintenance() bool {

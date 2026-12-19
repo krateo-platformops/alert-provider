@@ -233,9 +233,28 @@ func TestEnvtestTheMaintenanceWindowAgainstARealAPIServer(t *testing.T) {
 	if err := direct.Status().Update(ctx, a); err != nil {
 		t.Fatal(err)
 	}
+	until := metav1.NewTime(now.Add(time.Hour))
+	a.Status.SuppressedBy = &v1alpha1.ActiveSuppression{Window: "nightly", Until: &until}
+	if err := direct.Status().Update(ctx, a); err != nil {
+		t.Fatalf("status.suppressedBy was refused: %v", err)
+	}
 	var back v1alpha1.Alert
 	if err := direct.Get(ctx, client.ObjectKeyFromObject(a), &back); err != nil {
 		t.Fatal(err)
+	}
+	if s := back.Status.SuppressedBy; s == nil || s.Window != "nightly" || s.Until == nil || !s.Until.Time.Equal(until.Time) {
+		t.Errorf("status.suppressedBy was pruned or changed: %+v", s)
+	}
+	// open window: no until, and the field with only a window is admitted
+	a.Status.SuppressedBy = &v1alpha1.ActiveSuppression{Window: "open"}
+	if err := direct.Status().Update(ctx, a); err != nil {
+		t.Fatalf("status.suppressedBy without until: %v", err)
+	}
+	if err := direct.Get(ctx, client.ObjectKeyFromObject(a), &back); err != nil {
+		t.Fatal(err)
+	}
+	if s := back.Status.SuppressedBy; s == nil || s.Window != "open" || s.Until != nil {
+		t.Errorf("status.suppressedBy without until: %+v", s)
 	}
 	if back.Status.LastSuppressed == nil || back.Status.LastSuppressed.Window != "nightly" || !back.Status.LastSuppressed.At.Time.Equal(now) {
 		t.Errorf("status.lastSuppressed was pruned or changed: %+v", back.Status.LastSuppressed)
