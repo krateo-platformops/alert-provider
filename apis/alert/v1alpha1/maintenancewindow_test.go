@@ -73,6 +73,13 @@ func TestTheMaintenanceWindowCRDCarriesEveryField(t *testing.T) {
 	if got, want := keys(ls.Properties), jsonFields(reflect.TypeOf(Suppression{})); !reflect.DeepEqual(got, want) {
 		t.Errorf("status.lastSuppressed: CRD %v, types %v", got, want)
 	}
+	sb := alert.Spec.Versions[0].Schema.OpenAPIV3Schema.Properties["status"].Properties["suppressedBy"]
+	if got, want := keys(sb.Properties), jsonFields(reflect.TypeOf(ActiveSuppression{})); !reflect.DeepEqual(got, want) {
+		t.Errorf("status.suppressedBy: CRD %v, types %v", got, want)
+	}
+	if len(sb.Required) != 1 || sb.Required[0] != "window" || sb.Default != nil {
+		t.Errorf("status.suppressedBy: required %v default %v, want only window required and no default", sb.Required, sb.Default)
+	}
 	var policies []string
 	for _, e := range alert.Spec.Versions[0].Schema.OpenAPIV3Schema.Properties["spec"].Properties["maintenancePolicy"].Enum {
 		policies = append(policies, strings.Trim(string(e.Raw), `"`))

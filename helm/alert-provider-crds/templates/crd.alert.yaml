@@ -383,6 +383,24 @@ spec:
                     at:
                       type: string
                       format: date-time
+                suppressedBy:
+                  type: object
+                  required: [window]
+                  description: >
+                    The suppression in force now: present only while the OpensIncidents condition
+                    is False with reason MaintenanceWindow, and removed in the status write in
+                    which the condition leaves that reason. window is the one the condition's
+                    message names (the one that ends, settle included, last; an open window is the
+                    latest; equal ends go by name). until is when this Alert stops being suppressed
+                    by it: the window's end plus its settle plus the Alert's interval, rounded up to the second; absent while
+                    the window is open. It changes when the condition does, when the window's end is
+                    set or moved earlier, and when another window becomes the latest, never per pass.
+                  properties:
+                    window:
+                      type: string
+                    until:
+                      type: string
+                      format: date-time
                 observedGeneration:
                   type: integer
                   format: int64

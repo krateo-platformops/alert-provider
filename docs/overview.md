@@ -586,6 +586,12 @@ to tell them apart. `kubectl get alerts` shows both, as the `Type` and `Incident
   `suppressed for maintenance: <window name>`). The reasons a person cannot lift come first, so a
   paused metric Alert reads `AggregatedValue`: resuming it would open no incident either. Its
   message says why in a sentence.
+- `status.suppressedBy` is `{window, until}`, the suppression in force now, computed in the same
+  `describe` call and from the same window choice as the condition, so the two never disagree: it
+  is present only while the condition reads `MaintenanceWindow` and goes in the same update; `until`
+  (end + settle + the Alert's interval) is absent while the window is open. It moves only at the
+  condition's edges, when the window's end is set or moved earlier, or when another window becomes
+  the latest: no per-pass write.
 - `status.lastSuppressed` is `{window, at}`: the last firing a window suppressed, which stays after
   the condition is `True` again.
 - `EmptyWindowSafe` is on a metric Alert whose rule is `below` or `below_or_equal` (see

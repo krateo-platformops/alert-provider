@@ -433,6 +433,8 @@ func describe(home string, a *v1alpha1.Alert, m maintenance) {
 	a.Status.Type = a.AlertType()
 	a.Status.Severity = a.Spec.Severity
 	a.SetConditions(a.OpensIncidents(home, m.at, m.windows))
+	// In the same update as the condition, from the same function, so they never disagree.
+	a.Status.SuppressedBy = a.SuppressionAt(home, m.at, m.windows)
 }
 
 // fields are the HyperDX alert fields of a, with a metric `below` rule turned around when this

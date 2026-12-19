@@ -562,3 +562,171 @@ func (r recordingLog) Error(error, string, ...any)      {}
 func (r recordingLog) Warn(string, ...any)              {}
 func (r recordingLog) WithValues(...any) logging.Logger { return r }
 func (r recordingLog) WithName(string) logging.Logger   { return r }
+
+// --- status.suppressedBy ---
+
+func (h *harness) editWindow(name string, fn func(*v1alpha1.MaintenanceWindow)) {
+	h.t.Helper()
+	var w v1alpha1.MaintenanceWindow
+	if err := h.kube.Get(ctx, types.NamespacedName{Name: name}, &w); err != nil {
+		h.t.Fatal(err)
+	}
+	fn(&w)
+	if err := h.kube.Update(ctx, &w); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+// suppressedBy is status.suppressedBy as (window, until), until empty when absent, "-" when the
+// field is absent altogether.
+func suppressedBy(a *v1alpha1.Alert) [2]string {
+	s := a.Status.SuppressedBy
+	if s == nil {
+		return [2]string{"-", ""}
+	}
+	if s.Until == nil {
+		return [2]string{s.Window, ""}
+	}
+	return [2]string{s.Window, s.Until.UTC().Format("15:04:05")}
+}
+
+// agrees checks the field against the condition: present exactly while the condition is False with
+// reason MaintenanceWindow, and naming the window its message names.
+func agrees(t *testing.T, a *v1alpha1.Alert) {
+	t.Helper()
+	c := incidentsOf(t, a)
+	s := a.Status.SuppressedBy
+	if c.Reason != v1alpha1.ReasonMaintenanceWindow {
+		if s != nil {
+			t.Fatalf("suppressedBy %+v while the condition reads %s", s, c.Reason)
+		}
+		return
+	}
+	if s == nil || c.Message != v1alpha1.MaintenanceMessagePrefix+s.Window {
+		t.Fatalf("suppressedBy %+v disagrees with the condition message %q", s, c.Message)
+	}
+}
+
+// status.suppressedBy follows the condition: the window it names, until = end + settle + the
+// Alert's interval, absent until while the window is open, appearing when the end is set, moving
+// when the end moves earlier, switching with the message when a later-ending window appears, and
+// gone in the pass the condition returns to True.
+func TestSuppressedByFollowsTheCondition(t *testing.T) {
+	now := clockAt(4, 0, 0)
+	h, _ := maintained(t, &now)
+	h.declare(declared(nightly, clockAt(2, 0, 0), nil, 10*time.Minute))
+	h.raise()
+	check := func(what string, want [2]string) {
+		t.Helper()
+		h.pass(1)
+		a := h.get(quiet)
+		agrees(t, a)
+		eq(t, what, suppressedBy(a), want)
+	}
+	check("an open window: no until", [2]string{nightly, ""})
+	h.editWindow(nightly, func(w *v1alpha1.MaintenanceWindow) {
+		e := metav1.NewTime(clockAt(7, 0, 0))
+		w.Spec.End = &e
+	})
+	check("the end is set: until appears (end + settle + interval)", [2]string{nightly, "07:15:00"})
+	h.editWindow(nightly, func(w *v1alpha1.MaintenanceWindow) {
+		e := metav1.NewTime(clockAt(5, 0, 0))
+		w.Spec.End = &e
+	})
+	check("the end moves earlier: until moves earlier", [2]string{nightly, "05:15:00"})
+	h.declare(declared("later", clockAt(3, 0, 0), timePtr(clockAt(9, 0, 0)), 30*time.Minute))
+	check("a later-ending window becomes the one named", [2]string{"later", "09:35:00"})
+	h.declare(declared("openwin", clockAt(3, 30, 0), nil, 10*time.Minute))
+	check("an open window is the latest", [2]string{"openwin", ""})
+	h.editWindow("openwin", func(w *v1alpha1.MaintenanceWindow) {
+		e := metav1.NewTime(clockAt(4, 30, 0))
+		w.Spec.End = &e
+	})
+	check("closed: the other window is the latest again", [2]string{"later", "09:35:00"})
+	now = clockAt(9, 35, 0)
+	check("the condition returns: the field is gone", [2]string{"-", ""})
+	eq(t, "condition", incidentsOf(t, h.get(quiet)).Reason, v1alpha1.ReasonCountsRecords)
+}
+
+// Never on an Ignore Alert, on one that cannot read the windows, or on one a higher reason holds.
+// The control is the same window giving a plain Alert its field.
+func TestSuppressedByIsAbsentWhereTheConditionIsNotMaintenance(t *testing.T) {
+	now := clockAt(4, 0, 0)
+	ignore, paused, value, plain := alertCR("sb-ignore", "w", v1alpha1.AlertStatus{}), alertCR("sb-paused", "w", v1alpha1.AlertStatus{}),
+		alertCR("sb-value", "w", v1alpha1.AlertStatus{}), alertCR("sb-plain", "w", v1alpha1.AlertStatus{})
+	for _, a := range []*v1alpha1.Alert{ignore, paused, value, plain} {
+		a.Spec.Interval = "5m"
+	}
+	ignore.Spec.MaintenancePolicy = v1alpha1.MaintenanceIgnore
+	paused.Annotations = map[string]string{v1alpha1.AnnotationPaused: "true"}
+	value.Spec.Value, value.Spec.Aggregation = "toFloat64OrZero(Body)", v1alpha1.AggregationSum
+	h, _ := maintained(t, &now, ignore, paused, value, plain)
+	h.declare(declared(nightly, clockAt(2, 0, 0), timePtr(clockAt(7, 0, 0)), 10*time.Minute))
+	h.raise()
+	h.pass(1)
+	for _, n := range []string{"sb-ignore", "sb-paused", "sb-value"} {
+		agrees(t, h.get(n))
+		eq(t, n, suppressedBy(h.get(n)), [2]string{"-", ""})
+	}
+	eq(t, "control", suppressedBy(h.get("sb-plain")), [2]string{nightly, "07:15:00"})
+
+	h.conn.windows.served = false
+	h.pass(1)
+	eq(t, "windows unreadable", suppressedBy(h.get("sb-plain")), [2]string{"-", ""})
+}
+
+// With the field in the status a quiet pass still leaves the whole status as it was: it is a
+// function of the windows and the Alert, never of the pass's clock inside the reach. The control
+// is the end moving, which changes it.
+func TestSuppressedByWritesNothingOnAQuietPass(t *testing.T) {
+	now := clockAt(4, 0, 0)
+	h, _ := maintained(t, &now)
+	h.declare(declared(nightly, clockAt(2, 0, 0), timePtr(clockAt(7, 0, 0)), 10*time.Minute))
+	h.raise()
+	h.pass(2)
+	before := h.status(quiet)
+	if before.SuppressedBy == nil {
+		t.Fatal("no suppressedBy while suppressed")
+	}
+	for i := 1; i <= 3; i++ {
+		now = clockAt(4, i, 0)
+		time.Sleep(1100 * time.Millisecond)
+		h.pass(1)
+		if got := h.status(quiet); !reflect.DeepEqual(got, before) {
+			t.Fatalf("a quiet pass changed the status:\n before %+v\n after  %+v", before, got)
+		}
+	}
+	h.editWindow(nightly, func(w *v1alpha1.MaintenanceWindow) {
+		e := metav1.NewTime(clockAt(6, 0, 0))
+		w.Spec.End = &e
+	})
+	h.pass(1)
+	if reflect.DeepEqual(h.status(quiet), before) {
+		t.Fatal("control: moving the end changed nothing")
+	}
+}
+
+// until is rounded UP to the second, so it is never earlier than the moment the suppression really
+// ends: a settle of 1.5 s puts the true end 1.5 s after the end, and until the next whole second.
+// A second-aligned end stays exact (the control, and every other test of the field).
+func TestSuppressedByUntilIsRoundedUpToTheSecond(t *testing.T) {
+	now := clockAt(4, 0, 0)
+	h, _ := maintained(t, &now)
+	h.declare(declared(nightly, clockAt(2, 0, 0), timePtr(clockAt(7, 0, 0)), 1500*time.Millisecond))
+	h.raise()
+	h.pass(1)
+	// end 07:00:00 + 1.5 s + 5 m = 07:05:01.5: suppressed until then, so until is 07:05:02
+	eq(t, "until", suppressedBy(h.get(quiet)), [2]string{nightly, "07:05:02"})
+	now = clockAt(7, 5, 1).Add(200 * time.Millisecond)
+	h.pass(1)
+	eq(t, "still suppressed just before the true end", incidentsOf(t, h.get(quiet)).Reason, v1alpha1.ReasonMaintenanceWindow)
+	if u := h.get(quiet).Status.SuppressedBy.Until.Time; u.Before(now) {
+		t.Fatalf("until %s is earlier than a moment the Alert is still suppressed (%s)", u, now)
+	}
+	// control: a whole-second settle is exact
+	h.editWindow(nightly, func(w *v1alpha1.MaintenanceWindow) {})
+	w2 := declared("exact", clockAt(2, 0, 0), timePtr(clockAt(8, 0, 0)), 2*time.Second)
+	h.declare(w2)
+	h.pass(1)
+	eq(t, "exact", suppressedBy(h.get(quiet)), [2]string{"exact", "08:05:02"})
+}
