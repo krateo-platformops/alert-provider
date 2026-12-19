@@ -1,0 +1,44 @@
+# A planned maintenance window, as an applyable MaintenanceWindow. The kind is cluster-scoped and
+# only a cluster administrator declares one. Alerts whose firing a window explains open no incident
+# and say so (docs/usage.md, "Planned maintenance").
+#
+# Before the downtime: create it with the start and a reason, and no end. The window is open: it
+# lasts until the end is set.
+apiVersion: observability.krateo.io/v1alpha1
+kind: MaintenanceWindow
+metadata:
+  name: nightly-scale-down
+spec:
+  start: "2026-12-18T01:49:00Z"
+  reason: nightly scale-down of the demo cluster
+---
+# A past window declared afterwards, from a record written at the time: both times, and the object
+# says it was declared late (status.declaredLate). settle is how long after the end the window still
+# counts, for what the downtime disturbed to settle; 10m when omitted, 0s to 24h.
+apiVersion: observability.krateo.io/v1alpha1
+kind: MaintenanceWindow
+metadata:
+  name: storage-upgrade-2026-12-10
+spec:
+  start: "2026-12-10T22:00:00Z"
+  end: "2026-12-11T00:30:00Z"
+  settle: 15m
+  reason: storage class migration
+---
+# An Alert that a window must not silence, because downtime cannot cause what it watches: a cost
+# budget. maintenancePolicy: Ignore makes it behave as if no window existed. An Alert that sets no
+# policy is suppressed by a window.
+apiVersion: observability.krateo.io/v1alpha1
+kind: Alert
+metadata:
+  name: llm-spend-over-budget
+  namespace: krateo-system
+spec:
+  displayName: LLM spend over budget
+  where: >-
+    ServiceName = 'agentgateway' AND positionCaseInsensitive(Body, 'budget exceeded') > 0
+  interval: 1h
+  threshold: 1
+  thresholdType: above
+  description: The LLM spend passed its budget.
+  maintenancePolicy: Ignore

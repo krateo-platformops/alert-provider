@@ -45,15 +45,20 @@ and dashboard. A reconcile is one pass, every `config.reconcileInterval`:
   deferred.
 - A pass that finds the alert ALERT fires it, once per interval: reconciles the poll did not
   schedule (a spec edit, an error's retry) fire nothing.
+- A pass judges every Alert at one instant against the declared `MaintenanceWindow`s, read from the
+  manager's cache (see [Planned maintenance](#planned-maintenance)); a window's creation, end or
+  deletion reconciles every Alert at once.
 - `krateo.io/paused` is also provider-runtime's annotation for skipping a whole reconcile. An
   Alert hides it from provider-runtime, so a paused Alert is still pushed and mirrored and only
   its firings stop.
 - The finalizer `observability.krateo.io/hyperdx-cleanup` removes the HyperDX alert and dashboard
   before the Alert goes, best-effort, so a delete is never wedged on HyperDX.
 - `status.conditions` carries provider-runtime's `Ready` and `Synced`, and the provider's
-  `OpensIncidents` (see [Alert status](#alert-status)); `status.phase` keeps its meaning. The
-  controller emits no warning Events: the seeded reconcile-error alert counts
-  `CannotObserveExternalResource` Events, and a HyperDX outage would make it fire on itself.
+  `OpensIncidents` (see [Alert status](#alert-status)), and on a metric `below` rule
+  `EmptyWindowSafe`; `status.phase` keeps its meaning. The controller emits no warning Events: the
+  seeded reconcile-error alert counts `CannotObserveExternalResource` Events, and a HyperDX outage
+  would make it fire on itself. Its one Event of its own is a normal one, `SuppressedForMaintenance`,
+  for a firing a maintenance window suppressed.
 
 ## Alert sources
 
@@ -510,6 +515,35 @@ it. That is the normal lifecycle of a new firing, not the automatic reanalysis c
   number is no verdict.
 - A firing alert costs at most one call per pass, whatever the number of its open incidents.
 
+## Planned maintenance
+
+A `MaintenanceWindow` (cluster-scoped, declared by an administrator, see
+[usage](usage.md#planned-maintenance)) is a period during which what alerts report is expected. The
+rule, for every Alert of every namespace, judged on each pass at one instant `now`, for an Alert
+whose `spec.interval` is L: the Alert is suppressed when some window has started and is open, or
+has not been over (its end plus its settle) for L. In symbols, `start <= now` and (open or
+`now - L < end + settle`). The HyperDX alert evaluates the last L, so while that interval still
+holds the downtime, a firing is the downtime's.
+
+- **One function decides.** `OpensIncidents` computes the condition and the firing gate reads the
+  same function with the same windows and the same instant, so the status and the behaviour never
+  disagree. `Ignore` Alerts never read windows. Precedence: `AggregatedValue`, `Paused`,
+  `MaintenanceWindow`.
+- **Edges only.** The condition depends on the instant only through the window's two edges, so it is
+  rewritten at them and a quiet pass leaves the status unchanged, with a window active too.
+- **A suppressed firing is recorded, not opened.** The firing gate returns before any Incident
+  call, as for `Paused`. It writes an Event on the Alert and `status.lastSuppressed`, at most once
+  per `spec.interval` (the status holds when the last one was, so a restart does not repeat it).
+- **Where the windows come from.** The manager's cache: the cluster-scoped kind is cached without
+  namespaces when its CRD is served, and the pass reads that cache, never the API server. A window's
+  creation, end or deletion reconciles every Alert. A second controller writes each window's
+  `status.phase`, `status.declaredLate` and `InEffect` condition at the window's edges and asks to
+  be woken at the next one.
+- **What it cannot see.** The reach counts one interval, so an Alert with `consecutiveWindows`
+  above 1, which evaluates over several, can open an incident a little early. A long-interval Alert
+  with a window every night never opens one, by design. Undeclared downtime is not detected and is
+  never suppressed.
+
 ## Alert status
 
 The reconciler mirrors the HyperDX alert's `state` onto `status.state` every cycle, and writes
@@ -536,9 +570,17 @@ to tell them apart. `kubectl get alerts` shows both, as the `Type` and `Incident
   from log rows or spans.
 - The `OpensIncidents` condition is `True` (reason `CountsRecords`) when a firing opens an
   incident, else `False` with the first reason that holds: `AggregatedValue` (a metric or a value has no records to compare and
-  root-cause), `Paused` (`krateo.io/paused`). The reasons a person cannot lift come first, so a
+  root-cause), `Paused` (`krateo.io/paused`), `MaintenanceWindow` (a declared window explains the
+  firing: see [Planned maintenance](#planned-maintenance); the message is
+  `suppressed for maintenance: <window name>`). The reasons a person cannot lift come first, so a
   paused metric Alert reads `AggregatedValue`: resuming it would open no incident either. Its
   message says why in a sentence.
+- `status.lastSuppressed` is `{window, at}`: the last firing a window suppressed, which stays after
+  the condition is `True` again.
+- `EmptyWindowSafe` is on a metric Alert whose rule is `below` or `below_or_equal` (see
+  [A window with no data](#a-window-with-no-data)): `True` (reason `ShortfallEvaluated`) when the
+  rule is pushed as its shortfall, `False` with reason `HyperDXTooOld` or `HyperDXVersionUnknown`
+  when it is pushed as written.
 - The firing gate reads the same condition, so the status and what the provider does never
   disagree. An unchanged condition keeps its `lastTransitionTime`.
 

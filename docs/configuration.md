@@ -30,11 +30,16 @@ timestamp: 2026-08-20T00:00:00Z
 | `otel.serviceName` | `krateo-alert-provider` | `OTEL_SERVICE_NAME`, the spans' `service.name` |
 
 The release namespace is the home namespace (`NAMESPACE`): its Alerts keep their bare names in
-HyperDX and alone open Incidents, which it holds with the `hyperdx-api-token` Secret and the
-ModelConfig. The provider reconciles the Alerts, and reads the Metrics, of every namespace: the
-Role `krateo-alert-provider` covers the release namespace, the ClusterRole
-`krateo-alert-provider-alerts` (bound to the `krateo-alert-provider` ServiceAccount) the Alerts,
-their status, Metrics and Events everywhere.
+HyperDX, and it holds the `hyperdx-api-token` Secret and the ModelConfig. An Alert in any other
+namespace is named `<namespace>/<name>` in HyperDX and opens its Incident in its own namespace,
+with an analysis confined to it (see the overview, "Namespaces"). The provider reconciles the
+Alerts, and reads the Metrics, of every namespace: the Role `krateo-alert-provider` covers the
+release namespace, the ClusterRole `krateo-alert-provider-alerts` (bound to the
+`krateo-alert-provider` ServiceAccount) the Alerts, their status, Metrics and Events everywhere,
+and the cluster-scoped MaintenanceWindows (read, and the status of each written). The provider
+reads the MaintenanceWindow kind when it starts: install `alert-provider-crds` before it, or
+restart it after, or it reads no window (it says so in its log). No value of the chart is added
+for windows.
 
 Runtime env (set on the Deployment) carries these, plus `A2A_TIMEOUT` (900 s, the longest silence on the RCA stream) and
 `COMPARE_TIMEOUT` (60 s, one comparison). See `helm/alert-provider/templates/deployment.yaml`.
