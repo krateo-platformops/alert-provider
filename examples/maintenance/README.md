@@ -11,8 +11,8 @@ kubectl patch maintenancewindow nightly-scale-down --type merge \
   -p "{\"spec\":{\"end\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}}"
 ```
 
-The end is written once. Nothing else of a window changes after it is created except its end, and
-its settle until the end is set.
+Once set, the end can only move earlier. Nothing else of a window changes after it is created
+except its settle, until the end is set.
 
 What a window costs, and what to say wherever one is shown:
 

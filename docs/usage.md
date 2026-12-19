@@ -170,7 +170,7 @@ spec:
   reason: nightly scale-down      # 1 to 256 characters, one line; immutable
 ```
 
-When the cluster is ready again, set the end, once:
+When the cluster is ready again, set the end:
 
 ```sh
 kubectl patch maintenancewindow nightly-scale-down --type merge \
@@ -235,11 +235,11 @@ no window, and its firing opens its incident. `Suppress` is what an Alert that s
 - **Windows that cannot be read suppress nothing.** If the provider cannot read the windows, a firing
   opens its incident exactly as if no window had been declared: never the other way, an unreadable
   window does not silence an Alert. Every affected Alert says so with a `MaintenanceWindowsRead`
-  condition, `False`, reason `KindNotServed` (the CRD is not installed) or `ReadFailed`. An Alert
+  condition, `False`, reason `KindNotServed` (the CRD is not installed) or `ReadFailed` (logged once when it starts or changes, not per pass; either way a firing opens its incident, so a failure errs toward opening, never toward silencing). An Alert
   that can read them carries no such condition, and the condition is written when the state
   changes, not on every pass. The provider reads the kind's presence when it starts; one that
   started before the CRD chart was installed logs it every poll and exits by itself, to be
-  restarted and read windows, when the kind appears. Alerts with `maintenancePolicy: Ignore` do not
+  restarted and read windows, when the kind appears (so the provider restarts once when the CRD chart is first installed after it). Alerts with `maintenancePolicy: Ignore` do not
   carry it.
 
 ## Who can see alerts

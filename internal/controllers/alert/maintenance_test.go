@@ -15,6 +15,7 @@ import (
 
 	prevent "github.com/krateo-platformops/plumbing/kubeutil/event"
 	prv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
+	"github.com/krateo-platformops/provider-runtime/pkg/logging"
 
 	"github.com/krateo-platformops/alert-provider/apis/alert/v1alpha1"
 )
@@ -463,7 +464,7 @@ func TestWindowsThatCannotBeReadSuppressNothingAndTheAlertSaysSo(t *testing.T) {
 			// quiet passes write nothing more: the condition keeps its time
 			for i := 1; i <= 2; i++ {
 				now = clockAt(4, 10+i, 0)
-				time.Sleep(5 * time.Millisecond)
+				time.Sleep(1100 * time.Millisecond) // the second moves between passes
 				h.pass(1)
 			}
 			again, _ := readCondition(h.get(quiet))
@@ -497,3 +498,67 @@ func TestASuppressedFiringLeavesTheSlotToTheFirstRealOne(t *testing.T) {
 	h.pass(1)
 	eq(t, "the next poll fires again", len(*got), 2)
 }
+
+// While the windows cannot be read the Alert's status is written once, when the condition first
+// appears, and not again: the passes a second or more apart leave the whole status as it was (a
+// condition rebuilt with the time of the pass would change it every second). The control is the
+// same Alert's status changing when the reason changes, and the condition going when the windows
+// can be read again.
+func TestTheUnreadConditionIsWrittenOnceNotPerPass(t *testing.T) {
+	now := clockAt(4, 0, 0)
+	h, _ := maintained(t, &now)
+	h.conn.windows.served = false
+	h.pass(2)
+	first := h.status(quiet)
+	cond, ok := readCondition(h.get(quiet))
+	if !ok {
+		t.Fatal("no read condition while the kind is not served")
+	}
+	for i := 0; i < 3; i++ {
+		time.Sleep(1100 * time.Millisecond) // the second moves between passes
+		h.pass(1)
+		if got := h.status(quiet); !reflect.DeepEqual(got, first) {
+			t.Fatalf("pass %d changed the status:\n before %+v\n after  %+v", i+1, first, got)
+		}
+	}
+	again, _ := readCondition(h.get(quiet))
+	eq(t, "lastTransitionTime", again.LastTransitionTime, cond.LastTransitionTime)
+
+	// control: another reason is a change, and readable windows remove the condition
+	h.conn.windows = windowSource{kube: failingList{h.kube}, served: true}
+	h.pass(1)
+	changed, _ := readCondition(h.get(quiet))
+	eq(t, "the reason changed", changed.Reason, v1alpha1.ReasonWindowReadFailed)
+	h.conn.windows = windowSource{kube: h.kube, served: true}
+	h.pass(1)
+	if _, ok := readCondition(h.get(quiet)); ok {
+		t.Fatal("the condition stays after the windows can be read again")
+	}
+}
+
+// A failing read is logged when it starts or changes, once for all the Alerts of a pass.
+func TestAFailingWindowReadIsLoggedOnce(t *testing.T) {
+	var lines []string
+	c := &connector{log: recordingLog{&lines}}
+	err := errors.New("boom")
+	for i := 0; i < 5; i++ {
+		c.noteWindowRead(err)
+	}
+	eq(t, "five failing reads", len(lines), 1)
+	c.noteWindowRead(errors.New("other"))
+	eq(t, "a changed error", len(lines), 2)
+	c.noteWindowRead(nil)
+	eq(t, "readable again", len(lines), 3)
+	c.noteWindowRead(nil)
+	eq(t, "control: quiet while readable", len(lines), 3)
+}
+
+// recordingLog keeps the Info lines.
+type recordingLog struct{ lines *[]string }
+
+func (r recordingLog) Info(msg string, _ ...any)        { *r.lines = append(*r.lines, msg) }
+func (r recordingLog) Debug(string, ...any)             {}
+func (r recordingLog) Error(error, string, ...any)      {}
+func (r recordingLog) Warn(string, ...any)              {}
+func (r recordingLog) WithValues(...any) logging.Logger { return r }
+func (r recordingLog) WithName(string) logging.Logger   { return r }

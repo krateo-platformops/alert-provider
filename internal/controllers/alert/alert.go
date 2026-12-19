@@ -252,6 +252,10 @@ type connector struct {
 	windows  windowSource
 	log      logging.Logger
 
+	// winErr is the failure of the last read of the windows, as last logged.
+	winMu  sync.Mutex
+	winErr string
+
 	// ver is the HyperDX version last read from /health, and verAt when: read again after
 	// versionTTL, and kept when a later read fails (HyperDX is not downgraded by a blip).
 	verMu sync.Mutex
@@ -315,9 +319,7 @@ func (c *connector) Connect(ctx context.Context, mg resource.Managed) (reconcile
 	// Before anything can return early: every pass says whether the Alert opens incidents. A read
 	// that fails does not fail the pass: it suppresses nothing, and the Alert says so.
 	windows, unread, err := c.windows.read(ctx)
-	if err != nil {
-		c.log.WithValues("alert", a.Namespace+"/"+a.Name).Info(fmt.Sprintf("[reconciler] cannot read the maintenance windows; none is applied: %v", err))
-	}
+	c.noteWindowRead(err)
 	e.maint = maintenance{at: clock(), windows: windows, unread: unread}
 	sources, webhookID, err := c.webhook.ensure(ctx, e.hdx, a)
 	if _, throttled := httpx.Throttled(err); throttled {
@@ -330,6 +332,23 @@ func (c *connector) Connect(ctx context.Context, mg resource.Managed) (reconcile
 	e.sources, e.webhookID = sources, webhookID
 	e.empty = c.emptyWindow(ctx, hdx)
 	return e, nil
+}
+
+// noteWindowRead logs a failed read of the windows when it starts or its error changes, not on
+// every Alert's every pass: the Alerts carry the condition, which is the per-Alert signal.
+func (c *connector) noteWindowRead(err error) {
+	c.winMu.Lock()
+	defer c.winMu.Unlock()
+	switch {
+	case err == nil:
+		if c.winErr != "" {
+			c.log.Info("[reconciler] the maintenance windows can be read again")
+		}
+		c.winErr = ""
+	case err.Error() != c.winErr:
+		c.winErr = err.Error()
+		c.log.Info(fmt.Sprintf("[reconciler] cannot read the maintenance windows; none is applied and no firing is suppressed: %v", err))
+	}
 }
 
 // plan is what Observe found for Update to act on. A new external serves each reconcile.
@@ -427,16 +446,22 @@ func (e *external) fields(a *v1alpha1.Alert) hyperdx.AlertFields {
 // version could not be read (an empty window may then fire it). Any other Alert carries none.
 func (e *external) describe(a *v1alpha1.Alert) {
 	describe(e.home, a, e.maint)
+	unread := e.maint.unread != "" && !a.IgnoresMaintenance()
 	kept := a.Status.Conditions[:0:0]
 	for _, c := range a.Status.Conditions {
-		if c.Type != v1alpha1.TypeEmptyWindowSafe && c.Type != v1alpha1.TypeMaintenanceWindowsRead {
-			kept = append(kept, c)
+		// MaintenanceWindowsRead is kept while it holds, so that SetConditions finds it unchanged
+		// and leaves its lastTransitionTime: a pass in that state writes nothing. It goes when
+		// the windows can be read again.
+		if c.Type == v1alpha1.TypeEmptyWindowSafe || (c.Type == v1alpha1.TypeMaintenanceWindowsRead && !unread) {
+			continue
 		}
+		kept = append(kept, c)
 	}
 	a.Status.Conditions = kept
 	// Only while the windows cannot be read, and the same words every pass: it changes when the
 	// state does, never per pass, and an Alert that can read them carries none.
-	if u := e.maint.unread; u != "" && !a.IgnoresMaintenance() {
+	if unread {
+		u := e.maint.unread
 		msg := "The MaintenanceWindow kind is not served, so no window is read and no firing is suppressed; the provider restarts when the kind appears."
 		if u == v1alpha1.ReasonWindowReadFailed {
 			msg = "The maintenance windows could not be read from the provider's cache, so none is applied and no firing is suppressed."
