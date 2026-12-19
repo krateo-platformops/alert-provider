@@ -39,9 +39,15 @@ var (
 	MetricGroupVersionKind = SchemeGroupVersion.WithKind(MetricKind)
 )
 
+var (
+	MaintenanceWindowKind             = reflect.TypeOf(MaintenanceWindow{}).Name()
+	MaintenanceWindowGroupVersionKind = SchemeGroupVersion.WithKind(MaintenanceWindowKind)
+)
+
 // addKnownTypes registers the types as controller-runtime's scheme.Builder.Register did.
 func addKnownTypes(scheme *runtime.Scheme) error {
-	scheme.AddKnownTypes(SchemeGroupVersion, &Alert{}, &AlertList{}, &Metric{}, &MetricList{})
+	scheme.AddKnownTypes(SchemeGroupVersion, &Alert{}, &AlertList{}, &Metric{}, &MetricList{},
+		&MaintenanceWindow{}, &MaintenanceWindowList{})
 	metav1.AddToGroupVersion(scheme, SchemeGroupVersion)
 	return nil
 }

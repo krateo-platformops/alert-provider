@@ -1059,7 +1059,7 @@ func (w *Writer) recoverAnalysis(ctx context.Context, ns string, listed map[stri
 
 // Fire is one evaluation of a firing Alert, from its reconcile (about every 60 s). The firing
 // counts on the incident pick chooses, or opens a new one whose RCA then runs in this call. The
-// alert's name keys the incidents and their label, the home namespace holds them, spec.interval is
+// alert's name keys the incidents and their label, the Alert's namespace holds them, spec.interval is
 // the Resolved grace window and the lookback of its records. One evaluation per alert runs at a
 // time: while one is still comparing, the alert's next firing is skipped.
 //

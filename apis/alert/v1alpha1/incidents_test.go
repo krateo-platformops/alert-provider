@@ -5,6 +5,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -67,7 +68,7 @@ func TestOpensIncidentsNamesTheFirstReasonThatHolds(t *testing.T) {
 		{"paused tenant log count", "team-a", logCount, paused, metav1.ConditionFalse, ReasonPaused, "krateo.io/paused"},
 		{"not paused by another value", home, logCount, map[string]string{AnnotationPaused: "false"}, metav1.ConditionTrue, ReasonCountsRecords, ""},
 	} {
-		got := specAlert(c.namespace, c.spec, c.annotations).OpensIncidents(home)
+		got := specAlert(c.namespace, c.spec, c.annotations).OpensIncidents(home, time.Time{}, nil)
 		if got.Type != TypeOpensIncidents || got.Status != c.status || got.Reason != c.reason || !strings.Contains(got.Message, c.message) {
 			t.Errorf("%s: %s %s %s %q, want %s %s containing %q", c.what, got.Type, got.Status, got.Reason, got.Message, c.status, c.reason, c.message)
 		}

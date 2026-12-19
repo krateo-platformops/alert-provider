@@ -1,7 +1,11 @@
 package main
 
 import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -19,7 +23,7 @@ import (
 // The Alerts, the Metrics and the Incidents are cached in every namespace, everything else in the
 // home one only.
 func TestTheCacheTakesAlertsAndMetricsFromEveryNamespace(t *testing.T) {
-	o := cacheOptions("krateo-system", true)
+	o := cacheOptions("krateo-system", true, true)
 	if len(o.DefaultNamespaces) != 1 {
 		t.Fatalf("default namespaces %v", o.DefaultNamespaces)
 	}
@@ -35,6 +39,13 @@ func TestTheCacheTakesAlertsAndMetricsFromEveryNamespace(t *testing.T) {
 			kinds["Metric"] = true
 		case *metav1.PartialObjectMetadata:
 			kinds["Incident"] = true
+		case *v1alpha1.MaintenanceWindow:
+			// cluster-scoped: it has no namespace to name, so no namespaces are configured
+			kinds["MaintenanceWindow"] = true
+			if len(by.Namespaces) != 0 {
+				t.Errorf("%T namespaces %v, want none", obj, by.Namespaces)
+			}
+			continue
 		default:
 			t.Errorf("%T is cached outside the home namespace", obj)
 		}
@@ -42,18 +53,40 @@ func TestTheCacheTakesAlertsAndMetricsFromEveryNamespace(t *testing.T) {
 			t.Errorf("%T namespaces %v, want all", obj, by.Namespaces)
 		}
 	}
-	if !kinds["Alert"] || !kinds["Metric"] || !kinds["Incident"] {
+	if !kinds["Alert"] || !kinds["Metric"] || !kinds["Incident"] || !kinds["MaintenanceWindow"] {
 		t.Errorf("cached everywhere: %v", kinds)
 	}
 }
 
-// Without the Incident CRD the cache does not name the Incident kind, so a cluster that lacks it
-// still starts.
-func TestTheCacheOmitsIncidentsWithoutTheCRD(t *testing.T) {
-	for obj := range cacheOptions("krateo-system", false).ByObject {
-		if _, ok := obj.(*metav1.PartialObjectMetadata); ok {
+// Without the Incident CRD the cache does not name the Incident kind, and without the
+// MaintenanceWindow CRD not that one, so a cluster that lacks either still starts.
+func TestTheCacheOmitsIncidentsAndWindowsWithoutTheirCRDs(t *testing.T) {
+	for obj := range cacheOptions("krateo-system", false, false).ByObject {
+		switch obj.(type) {
+		case *metav1.PartialObjectMetadata, *v1alpha1.MaintenanceWindow:
 			t.Errorf("%T is cached without the CRD", obj)
 		}
+	}
+	// control: each is named when its CRD is served, and only then
+	var incidents, windows int
+	for obj := range cacheOptions("krateo-system", true, false).ByObject {
+		switch obj.(type) {
+		case *metav1.PartialObjectMetadata:
+			incidents++
+		case *v1alpha1.MaintenanceWindow:
+			windows++
+		}
+	}
+	for obj := range cacheOptions("krateo-system", false, true).ByObject {
+		switch obj.(type) {
+		case *metav1.PartialObjectMetadata:
+			incidents += 10
+		case *v1alpha1.MaintenanceWindow:
+			windows += 10
+		}
+	}
+	if incidents != 1 || windows != 10 {
+		t.Errorf("incident cache entries %d (want 1), window cache entries %d (want 10)", incidents, windows)
 	}
 }
 
@@ -66,12 +99,13 @@ func TestTheCacheNeedsTheAPIsInItsScheme(t *testing.T) {
 		mapper.Add(v1alpha1.SchemeGroupVersion.WithKind(kind), meta.RESTScopeNamespace)
 	}
 	mapper.Add(incident.IncidentGVK, meta.RESTScopeNamespace)
-	o := cacheOptions("krateo-system", true)
+	mapper.Add(v1alpha1.MaintenanceWindowGroupVersionKind, meta.RESTScopeRoot)
+	o := cacheOptions("krateo-system", true, true)
 	o.Scheme, o.Mapper = runtime.NewScheme(), mapper
 	if _, err := cache.New(cfg, o); err == nil {
 		t.Fatal("a cache over a scheme without the APIs was created")
 	}
-	o = cacheOptions("krateo-system", true)
+	o = cacheOptions("krateo-system", true, true)
 	o.Scheme, o.Mapper = runtime.NewScheme(), mapper
 	if err := apis.AddToScheme(o.Scheme); err != nil {
 		t.Fatal(err)
@@ -106,5 +140,40 @@ func TestOnlyASetAndEmptyAgentURLMeansNoAgent(t *testing.T) {
 		if got := agentURL(); got != want {
 			t.Fatalf("%q: %q, want %q", in, got, want)
 		}
+	}
+}
+
+// serves reads the apiserver's discovery for the kind itself, not for its group: the Alert CRD
+// serves the group on its own, and a cluster without the Incident or the MaintenanceWindow CRD
+// must not be taken for one that has it.
+func TestServesNamesTheKindNotTheGroup(t *testing.T) {
+	gv := v1alpha1.SchemeGroupVersion.String()
+	served := map[string]bool{"Alert": true, "Metric": true}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/apis/"+gv {
+			http.NotFound(w, r)
+			return
+		}
+		list := metav1.APIResourceList{TypeMeta: metav1.TypeMeta{Kind: "APIResourceList", APIVersion: "v1"}, GroupVersion: gv}
+		for kind := range served {
+			list.APIResources = append(list.APIResources, metav1.APIResource{Name: strings.ToLower(kind) + "s", Kind: kind})
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(list)
+	}))
+	defer srv.Close()
+	cfg := &rest.Config{Host: srv.URL}
+	if !serves(cfg, gv, "Alert") {
+		t.Fatal("control: the served Alert kind was not found")
+	}
+	if serves(cfg, gv, v1alpha1.MaintenanceWindowKind) || serves(cfg, gv, incident.IncidentGVK.Kind) {
+		t.Fatal("a kind the group does not serve was found")
+	}
+	served[v1alpha1.MaintenanceWindowKind] = true
+	if !serves(cfg, gv, v1alpha1.MaintenanceWindowKind) || serves(cfg, gv, incident.IncidentGVK.Kind) {
+		t.Fatal("the MaintenanceWindow kind is served and the Incident kind is not")
+	}
+	if serves(cfg, "other.example.com/v1", "Alert") {
+		t.Fatal("a group version the apiserver lacks was found")
 	}
 }

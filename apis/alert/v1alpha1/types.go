@@ -2,6 +2,7 @@ package v1alpha1
 
 import (
 	"encoding/json"
+	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -82,7 +83,26 @@ const (
 	ReasonCountsRecords   prv1.ConditionReason = "CountsRecords"
 	ReasonAggregatedValue prv1.ConditionReason = "AggregatedValue"
 	ReasonPaused          prv1.ConditionReason = "Paused"
+	// ReasonMaintenanceWindow: a MaintenanceWindow explains the firing, see Alert.OpensIncidents.
+	ReasonMaintenanceWindow prv1.ConditionReason = "MaintenanceWindow"
 )
+
+// Maintenance policies of an Alert (spec.maintenancePolicy): what a MaintenanceWindow does to it.
+const (
+	// MaintenanceSuppress: a firing a window explains opens no incident. An Alert that sets no
+	// policy has this one.
+	MaintenanceSuppress = "Suppress"
+	// MaintenanceIgnore: windows are not consulted. For an Alert that downtime cannot cause.
+	MaintenanceIgnore = "Ignore"
+)
+
+// EventSuppressedForMaintenance is the reason of the Event recorded on an Alert whose firing a
+// window suppressed.
+const EventSuppressedForMaintenance = "SuppressedForMaintenance"
+
+// MaintenanceMessagePrefix starts the OpensIncidents message of a suppressed Alert; the window's
+// name follows.
+const MaintenanceMessagePrefix = "suppressed for maintenance: "
 
 // TypeEmptyWindowSafe is the condition on a metric Alert whose rule is `below` or `below_or_equal`:
 // whether a window with no data stays OK. HyperDX reads an empty window as 0, which such a rule
@@ -190,6 +210,15 @@ type AlertSpec struct {
 	// +kubebuilder:validation:Enum=Critical;High;Medium;Low
 	// +optional
 	Severity string `json:"severity,omitempty"`
+
+	// MaintenancePolicy is what a MaintenanceWindow does to the Alert: Suppress (when unset) or
+	// Ignore. Under Suppress, a firing that a declared window explains opens no incident, and
+	// the Alert says so; under Ignore the Alert is as if no window existed, which is for an Alert
+	// that downtime cannot cause, such as a budget or a cost threshold. Never defaulted in the
+	// CRD, so that an Alert that sets none is unchanged.
+	// +kubebuilder:validation:Enum=Suppress;Ignore
+	// +optional
+	MaintenancePolicy string `json:"maintenancePolicy,omitempty"`
 }
 
 // MaxGroups caps status.groups: the groups past it are counted in status.groupsTruncated.
@@ -272,6 +301,20 @@ type AlertStatus struct {
 	// +kubebuilder:validation:Enum=Critical;High;Medium;Low
 	// +optional
 	Severity string `json:"severity,omitempty"`
+
+	// LastSuppressed is the last firing a MaintenanceWindow suppressed: the durable trace of it,
+	// after the OpensIncidents condition has gone back to True. Written when such a firing is
+	// observed, at most once per interval.
+	// +optional
+	LastSuppressed *Suppression `json:"lastSuppressed,omitempty"`
+}
+
+// Suppression is a firing that opened no incident because a MaintenanceWindow explained it.
+type Suppression struct {
+	// Window is the name of the MaintenanceWindow.
+	Window string `json:"window"`
+	// At is when the firing was observed.
+	At metav1.Time `json:"at"`
 }
 
 // +kubebuilder:object:root=true
@@ -372,8 +415,14 @@ func (mg *Alert) AlertType() string {
 // OpensIncidents is the OpensIncidents condition: whether the Alert's firings open incidents, and
 // why not. home is the provider's home namespace. The firing gate reads the same condition, so the
 // status says what the provider does. The reasons that a person cannot lift come first:
-// resuming a paused metric Alert would still open no incident, so it reads AggregatedValue.
-func (mg *Alert) OpensIncidents(home string) prv1.Condition {
+// resuming a paused metric Alert would still open no incident, so it reads AggregatedValue, then
+// Paused, then MaintenanceWindow, which ends by itself.
+//
+// A window explains a firing at now when it has started and is open or has not been over for the
+// Alert's interval (Suppressing), so the condition changes at two instants of a window, never
+// between them: its start, and its end plus its settle period plus the interval. An Alert whose
+// maintenancePolicy is Ignore never reads windows.
+func (mg *Alert) OpensIncidents(home string, now time.Time, windows []MaintenanceWindow) prv1.Condition {
 	c := prv1.Condition{Type: TypeOpensIncidents, Status: metav1.ConditionFalse, LastTransitionTime: metav1.Now()}
 	switch {
 	case mg.Aggregated():
@@ -382,6 +431,9 @@ func (mg *Alert) OpensIncidents(home string) prv1.Condition {
 	case mg.Paused():
 		c.Reason = ReasonPaused
 		c.Message = "Paused (" + AnnotationPaused + "): its firings are skipped until the annotation is removed."
+	case mg.SuppressedBy(now, windows) != nil:
+		c.Reason = ReasonMaintenanceWindow
+		c.Message = MaintenanceMessagePrefix + mg.SuppressedBy(now, windows).Name
 	default:
 		c.Status, c.Reason = metav1.ConditionTrue, ReasonCountsRecords
 		records := "log lines"
@@ -395,6 +447,32 @@ func (mg *Alert) OpensIncidents(home string) prv1.Condition {
 		}
 	}
 	return c
+}
+
+// IntervalDuration is spec.interval as a duration; the CRD's default, 5m, when it is empty.
+func (mg *Alert) IntervalDuration() time.Duration {
+	if d, ok := intervalDurations[mg.Spec.Interval]; ok {
+		return d
+	}
+	return 5 * time.Minute
+}
+
+// intervalDurations are the intervals the CRD admits.
+var intervalDurations = map[string]time.Duration{"1m": time.Minute, "5m": 5 * time.Minute, "15m": 15 * time.Minute,
+	"30m": 30 * time.Minute, "1h": time.Hour, "6h": 6 * time.Hour, "12h": 12 * time.Hour, "1d": 24 * time.Hour}
+
+// IgnoresMaintenance says the Alert's maintenancePolicy is Ignore.
+func (mg *Alert) IgnoresMaintenance() bool {
+	return mg.Spec.MaintenancePolicy == MaintenanceIgnore
+}
+
+// SuppressedBy is the MaintenanceWindow that explains the Alert's firing at now, nil when none
+// does or the Alert ignores windows.
+func (mg *Alert) SuppressedBy(now time.Time, windows []MaintenanceWindow) *MaintenanceWindow {
+	if mg.IgnoresMaintenance() {
+		return nil
+	}
+	return Suppressing(windows, now, mg.IntervalDuration())
 }
 
 // GetAnnotations returns the annotations without AnnotationPaused. provider-runtime reads the

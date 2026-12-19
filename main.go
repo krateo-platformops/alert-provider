@@ -38,6 +38,7 @@ import (
 	"github.com/krateo-platformops/alert-provider/internal/compare"
 	"github.com/krateo-platformops/alert-provider/internal/controllers/alert"
 	"github.com/krateo-platformops/alert-provider/internal/controllers/common/option"
+	"github.com/krateo-platformops/alert-provider/internal/controllers/maintenancewindow"
 	"github.com/krateo-platformops/alert-provider/internal/controllers/reanalysis"
 	"github.com/krateo-platformops/alert-provider/internal/hyperdx"
 	"github.com/krateo-platformops/alert-provider/internal/incident"
@@ -190,8 +191,12 @@ func run(log logging.Logger) error {
 	if err := apis.AddToScheme(clientgoscheme.Scheme); err != nil {
 		return fmt.Errorf("cannot add APIs to scheme: %w", err)
 	}
+	windows := serves(cfg, v1alpha1.SchemeGroupVersion.String(), v1alpha1.MaintenanceWindowKind)
+	if !windows {
+		log.Info("[reconciler] the MaintenanceWindow kind is not served: no maintenance window is read (install the alert-provider-crds chart, then restart)")
+	}
 	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
-		Cache:                  cacheOptions(namespace, servesIncidents(cfg)),
+		Cache:                  cacheOptions(namespace, servesIncidents(cfg), windows),
 		Metrics:                metricsserver.Options{BindAddress: "0"},
 		HealthProbeBindAddress: "0",
 	})
@@ -247,6 +252,7 @@ func run(log logging.Logger) error {
 			WebhookTarget: getenv("WEBHOOK_TARGET_URL", "http://krateo-alert-provider.krateo-system.svc:8080/webhook"),
 			Writer:        writer,
 			FiringContext: ctx,
+			Windows:       windows,
 		}); err != nil {
 			return fmt.Errorf("cannot set up the Alert controller: %w", err)
 		}
@@ -257,6 +263,11 @@ func run(log logging.Logger) error {
 		log.Info("[reconciler] started", "interval", interval.String(), "api", apiURL)
 	}
 
+	if windows {
+		if err := maintenancewindow.Setup(mgr); err != nil {
+			return fmt.Errorf("cannot set up the MaintenanceWindow controller: %w", err)
+		}
+	}
 	if err := reanalysis.Setup(mgr, reanalysis.Options{Writer: writer, AnalysisContext: ctx, Log: log}); err != nil {
 		return fmt.Errorf("cannot set up the reanalysis controller: %w", err)
 	}
@@ -282,7 +293,9 @@ func run(log logging.Logger) error {
 // the Incidents' metadata (the reanalysis controller's watch): a tenant's Incidents open in its
 // namespace. All else (Secrets, the ModelConfig) is cached in the release namespace only, which
 // the namespaced Role covers; the chart's ClusterRoles grant the rest cluster-wide.
-func cacheOptions(namespace string, incidentCRD bool) cache.Options {
+//
+// The MaintenanceWindows, which are cluster-scoped, are cached when their CRD is served (windows).
+func cacheOptions(namespace string, incidentCRD, windows bool) cache.Options {
 	everywhere := func() cache.ByObject { // one map each: the cache defaults the configs in place
 		return cache.ByObject{Namespaces: map[string]cache.Config{cache.AllNamespaces: {}}}
 	}
@@ -290,8 +303,14 @@ func cacheOptions(namespace string, incidentCRD bool) cache.Options {
 		&v1alpha1.Alert{}:  everywhere(),
 		&v1alpha1.Metric{}: everywhere(),
 	}
+	// A cluster-scoped kind has no namespaces to name, so DefaultNamespaces does not apply to it.
 	// Only when the CRD is served: the cache resolves its kinds when it is created, and a cluster
-	// without it must still start (the reanalysis controller then skips itself).
+	// without it must still start (the Alerts then read no windows).
+	if windows {
+		by[&v1alpha1.MaintenanceWindow{}] = cache.ByObject{}
+	}
+	// Likewise the Incidents: a cluster without the CRD still starts (the reanalysis controller
+	// then skips itself).
 	if incidentCRD {
 		incidents := &metav1.PartialObjectMetadata{}
 		incidents.SetGroupVersionKind(incident.IncidentGVK)
@@ -304,12 +323,26 @@ func cacheOptions(namespace string, incidentCRD bool) cache.Options {
 // serves none as far as the cache is concerned: the reanalysis controller then watches nothing
 // outside the home namespace, where the Role covers it.
 func servesIncidents(cfg *rest.Config) bool {
+	return serves(cfg, incident.IncidentGVK.GroupVersion().String(), incident.IncidentGVK.Kind)
+}
+
+// serves says the apiserver serves the kind in the group version. An apiserver that cannot be
+// asked serves none as far as the cache is concerned.
+func serves(cfg *rest.Config, groupVersion, kind string) bool {
 	d, err := discovery.NewDiscoveryClientForConfig(cfg)
 	if err != nil {
 		return false
 	}
-	_, err = d.ServerResourcesForGroupVersion(incident.IncidentGVK.GroupVersion().String())
-	return err == nil
+	l, err := d.ServerResourcesForGroupVersion(groupVersion)
+	if err != nil {
+		return false
+	}
+	for _, r := range l.APIResources {
+		if r.Kind == kind {
+			return true
+		}
+	}
+	return false
 }
 
 func runBootstrap() int {
