@@ -148,7 +148,38 @@ func Setup(mgr ctrl.Manager, o Options) error {
 		b = b.Watches(&v1alpha1.MaintenanceWindow{}, handler.EnqueueRequestsFromMapFunc(allAlerts(mgr.GetClient())),
 			builder.WithPredicates(predicate.GenerationChangedPredicate{}))
 	}
-	return b.Complete(ratelimiter.New(name, r, o.Controller.GlobalRateLimiter))
+	return b.Complete(ratelimiter.New(name, &warmupEdge{inner: r, kube: mgr.GetClient()}, o.Controller.GlobalRateLimiter))
+}
+
+// warmupSlack is added to the warm-up's end so the requeued pass lands after it, not on it.
+const warmupSlack = time.Second
+
+// warmupEdge requeues an Alert for the end of its warm-up when that comes before its next poll, so
+// the condition changes at the edge and not up to a poll interval after it. It reads the Alert
+// from the manager's cache, writes nothing, and leaves every other result as the inner
+// reconciler returned it.
+type warmupEdge struct {
+	inner reconcile.Reconciler
+	kube  client.Reader
+}
+
+func (w *warmupEdge) Reconcile(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
+	res, err := w.inner.Reconcile(ctx, req)
+	if err != nil {
+		return res, err
+	}
+	var a v1alpha1.Alert
+	if w.kube.Get(ctx, req.NamespacedName, &a) != nil {
+		return res, nil
+	}
+	if until, ok := a.WarmingUntil(); ok {
+		if left := until.Sub(clock()); left > 0 {
+			if d := left + warmupSlack; res.RequeueAfter <= 0 || d < res.RequeueAfter {
+				res.RequeueAfter = d
+			}
+		}
+	}
+	return res, nil
 }
 
 // allAlerts maps a MaintenanceWindow event to a reconcile of every Alert, of every namespace.
@@ -430,6 +461,13 @@ func (e *external) rowSource(a *v1alpha1.Alert) (map[string]any, error) {
 // Observe sets is lost when provider-runtime adds the finalizer to a new Alert, which reloads it.
 // An unchanged condition keeps its lastTransitionTime.
 func describe(home string, a *v1alpha1.Alert, m maintenance) {
+	// An Alert synced before status.firstSyncedAt existed gets its creationTimestamp as the anchor,
+	// once, here: before this pass can release or recreate its HyperDX alert, so the anchor is never
+	// the time of a recreate. Written in this pass's status write, never again.
+	if a.Status.FirstSyncedAt == nil && a.Status.HyperdxAlertID != "" && !a.CreationTimestamp.IsZero() {
+		t := a.CreationTimestamp
+		a.Status.FirstSyncedAt = &t
+	}
 	a.Status.Type = a.AlertType()
 	a.Status.Severity = a.Spec.Severity
 	a.SetConditions(a.OpensIncidents(home, m.at, m.windows))
@@ -911,6 +949,14 @@ func (e *external) create(ctx context.Context, a *v1alpha1.Alert) error {
 	}
 	st := pyfmt.Str(res["state"])
 	a.Status.HyperdxAlertID, a.Status.HyperdxDashboardID = pyfmt.Str(res["id"]), dash
+	// The anchor of the warm-up: the first time this Alert has a HyperDX alert, in the write that
+	// records the id, and never moved after, a recreate included (the id is cleared and obtained
+	// again, the anchor stays). To the second, as the API stores it, so the pass and the stored
+	// value agree on the edge.
+	if a.Status.FirstSyncedAt == nil {
+		t := metav1.NewTime(e.maint.at.Truncate(time.Second))
+		a.Status.FirstSyncedAt = &t
+	}
 	at := now()
 	a.Status.StateSince = StateSince(a.Status, st, at)
 	a.Status.OkSince = OkSince(a.Status, st, at)
@@ -919,6 +965,8 @@ func (e *external) create(ctx context.Context, a *v1alpha1.Alert) error {
 	// this pass's status write is the one that says the Alert is Synced.
 	a.Status.State, a.Status.Phase, a.Status.Error = st, v1alpha1.PhaseSynced, ""
 	a.SetConditions(prv1.Available())
+	// The condition follows the anchor just set, in this same status write.
+	e.describe(a)
 	logging.WithContext(e.log, ctx).Info(fmt.Sprintf("[reconciler] synced Alert %s -> hyperdx %s (%s)", hyperdxName(e.home, a), a.Status.HyperdxAlertID, st))
 	e.firings.start(ctx, a, e.rows, st, e.maint)
 	return nil
@@ -1016,6 +1064,15 @@ func (f *firings) start(ctx context.Context, a *v1alpha1.Alert, source map[strin
 	// after the window must not wait for a slot that a suppressed one used.
 	if c.Reason == v1alpha1.ReasonMaintenanceWindow {
 		f.suppressed(log, a, m, c.Message)
+		return
+	}
+	// A warming-up absence alert opens no incident yet. Like a window, it takes no slot of the
+	// once-per-poll gate below, so the first firing after the span is not made to wait for one.
+	// No status record is written for the firing: status.state, stateSince and the condition's
+	// message already say that it fires and until when it opens nothing, and a record per firing
+	// would be a status write per pass during the warm-up.
+	if c.Reason == v1alpha1.ReasonWarmingUp {
+		log.Info(fmt.Sprintf("[reconciler] Alert %s fired; %s", hyperdxName(f.home, a), c.Message))
 		return
 	}
 	f.mu.Lock()
