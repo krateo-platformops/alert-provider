@@ -14,12 +14,13 @@ COPY go.sum go.sum
 # and so that source changes don't invalidate our downloaded layer
 RUN go mod download
 
-COPY main.go main.go
+# Every non-test Go file of the main package: the build compiles the package, not one file.
+COPY *.go ./
 COPY apis/ apis/
 COPY internal/ internal/
 
 # Build
-RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /bin/alert-provider main.go
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /bin/alert-provider .
 
 # Deployment environment
 # ----------------------
