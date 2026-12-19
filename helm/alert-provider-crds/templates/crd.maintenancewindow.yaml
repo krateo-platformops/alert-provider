@@ -1,0 +1,168 @@
+# MaintenanceWindow (maintenancewindows.observability.krateo.io) — a declared period of planned
+# downtime of the whole cluster. Cluster administrators declare it, before the downtime or
+# afterwards from a record; nothing detects one. An Alert whose firing a window explains opens no
+# incident and says so (the OpensIncidents condition, reason MaintenanceWindow). The provider
+# keeps status.phase current at the window's edges. apis/alert/v1alpha1 holds its Go type;
+# crd_test.go holds this schema to it.
+#
+# What a window costs, wherever it is shown: a real fault that begins inside a window is seen
+# settle + the Alert's interval after the window ends, at the earliest; and an Alert with a long
+# interval is suppressed for that long after each window, so with a window every night a 1d Alert
+# never opens an incident. A mistyped end is corrected by patching the right, earlier time: an end
+# can only move earlier, never later and never be removed, so nobody can extend a window afterwards.
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: maintenancewindows.observability.krateo.io
+  annotations:
+    # A chart rename or a release replacement must never delete this CRD, and with it every
+    # declared window: helm leaves it in place on uninstall.
+    helm.sh/resource-policy: keep
+spec:
+  group: observability.krateo.io
+  scope: Cluster
+  names:
+    kind: MaintenanceWindow
+    listKind: MaintenanceWindowList
+    plural: maintenancewindows
+    singular: maintenancewindow
+    categories: [krateo, observability]
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - name: Phase
+          type: string
+          jsonPath: .status.phase
+        - name: Start
+          type: date
+          jsonPath: .spec.start
+        - name: End
+          type: date
+          jsonPath: .spec.end
+        - name: Settle
+          type: string
+          jsonPath: .spec.settle
+        - name: Late
+          type: boolean
+          description: Declared after its start.
+          jsonPath: .status.declaredLate
+        - name: Reason
+          type: string
+          jsonPath: .spec.reason
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: [spec]
+          x-kubernetes-validations:
+            # The name is shown in an Alert's condition message and in Events.
+            - rule: "size(self.metadata.name) <= 63 && self.metadata.name.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$')"
+              message: "the name is a DNS label: lowercase letters, digits and '-', at most 63 characters"
+          properties:
+            spec:
+              type: object
+              required: [start, reason]
+              x-kubernetes-validations:
+                - rule: "!has(self.end) || timestamp(self.end) > timestamp(self.start)"
+                  message: "end must be later than start"
+                # An end can be set when absent, then only moved earlier (or left as it is), never
+                # later and never removed: a mistyped far-future end is corrected by patching the
+                # right time, an open window of any age can be closed, and a window cannot be
+                # extended after the fact. Moving it earlier only reduces suppression.
+                - rule: "!has(oldSelf.end) || (has(self.end) && timestamp(self.end) <= timestamp(oldSelf.end))"
+                  message: "end can only move earlier: once set it cannot be moved later or removed"
+                - rule: "!has(oldSelf.end) || self.settle == oldSelf.settle"
+                  message: "settle cannot change once end is set"
+              properties:
+                start:
+                  type: string
+                  format: date-time
+                  x-kubernetes-validations:
+                    - rule: "self == oldSelf"
+                      message: "start is immutable"
+                  description: >
+                    When the downtime begins (RFC 3339, e.g. 2026-12-18T01:49:00Z). A start in the
+                    past is allowed: a window can be declared afterwards, from a record written at
+                    the time, and status.declaredLate says it was. Immutable.
+                end:
+                  type: string
+                  format: date-time
+                  description: >
+                    When the downtime ended, later than start. Absent, the window is open: it lasts
+                    until end is set, however long that is. Set it when the cluster is ready again.
+                    Once set it can only move earlier (patch the right time if it was mistyped;
+                    leaving it as it is is allowed), never later and never be removed, so a window
+                    cannot be extended afterwards. Moving it earlier ends the window's effect
+                    sooner, and the Alerts are re-evaluated at once.
+                settle:
+                  type: string
+                  default: 10m
+                  maxLength: 32
+                  pattern: '^([0-9]+(\.[0-9]+)?(h|m|s))+$'
+                  x-kubernetes-validations:
+                    - rule: "duration(self) >= duration('0s') && duration(self) <= duration('24h')"
+                      message: "settle is from 0s to 24h"
+                  description: >
+                    How long after end the window still counts, for what the downtime disturbed to
+                    settle: a Go duration from 0s to 24h (10m when omitted). An Alert is suppressed
+                    for its own interval beyond that, so a real fault that begins inside the window
+                    is seen settle plus that interval after end at the earliest, and an Alert with
+                    a long interval and a window every night never opens an incident. It cannot
+                    change once end is set.
+                reason:
+                  type: string
+                  minLength: 1
+                  maxLength: 256
+                  # no control character, newlines included: it is shown in Events and conditions
+                  pattern: '^[^\p{Cc}]+$'
+                  x-kubernetes-validations:
+                    - rule: "self == oldSelf"
+                      message: "reason is immutable"
+                  description: >
+                    Why, in one line of plain text (1 to 256 characters, no control characters).
+                    Immutable.
+            status:
+              type: object
+              properties:
+                phase:
+                  type: string
+                  enum: [Scheduled, Active, Settling, Ended]
+                  description: >
+                    Scheduled before start; Active from start until end (or without end); Settling
+                    for the settle period after end; Ended after. Written by the provider at those
+                    edges only.
+                declaredLate:
+                  type: boolean
+                  description: True when the object was created after spec.start.
+                conditions:
+                  type: array
+                  x-kubernetes-list-type: map
+                  x-kubernetes-list-map-keys: [type]
+                  description: >
+                    InEffect: True while the window is Active or Settling. An Alert is suppressed
+                    for its own interval beyond that, which the Alert's OpensIncidents condition
+                    shows.
+                  items:
+                    type: object
+                    required: [lastTransitionTime, reason, status, type]
+                    properties:
+                      lastTransitionTime:
+                        type: string
+                        format: date-time
+                      message:
+                        type: string
+                      observedGeneration:
+                        type: integer
+                        format: int64
+                      reason:
+                        type: string
+                      status:
+                        type: string
+                      type:
+                        type: string

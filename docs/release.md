@@ -53,4 +53,4 @@ Run 48084138490 (2026-12-08) is the worked example of getting this wrong: a rehe
 
 ## Uninstalling the CRD chart
 
-Both CRDs in `alert-provider-crds` (`alerts.observability.krateo.io` and `metrics.observability.krateo.io`) carry `helm.sh/resource-policy: keep`, so uninstalling or replacing the release leaves them in place, and with them every live Alert. Removing a CRD is therefore an explicit step: `kubectl delete crd alerts.observability.krateo.io` deletes every Alert of the cluster, so list them first. `TestTheCRDsAreKeptOnUninstall` renders the chart and asserts the annotation on every CRD.
+All three CRDs in `alert-provider-crds` (`alerts.observability.krateo.io`, `metrics.observability.krateo.io` and `maintenancewindows.observability.krateo.io`) carry `helm.sh/resource-policy: keep`, so uninstalling or replacing the release leaves them in place, and with them every live Alert and every declared window. Removing a CRD is therefore an explicit step: `kubectl delete crd alerts.observability.krateo.io` deletes every Alert of the cluster, so list them first. `TestTheCRDsAreKeptOnUninstall` renders the chart and asserts the annotation on every CRD.

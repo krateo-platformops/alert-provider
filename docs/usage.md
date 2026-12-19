@@ -149,6 +149,99 @@ kubectl annotate alert <name> -n krateo-system krateo.io/paused-
 The portal's Pause and Resume buttons write the same annotation with the user's token, so they need
 `patch` on `alerts.observability.krateo.io`.
 
+## Planned maintenance
+
+A `MaintenanceWindow` declares a period of planned downtime of the whole cluster, so that the
+alerts it makes fire are not taken for incidents. It is declared, never detected: by the person or
+the process that plans the downtime (a scaler, a change pipeline). It is cluster-scoped, and only a
+cluster administrator can create or patch one: the chart grants that to no one, and
+`krateo-alert-viewer` reads windows. See [`examples/maintenance/`](../examples/maintenance/).
+
+Before the downtime, create the window with its start and a reason, and no end. It is open, and
+lasts until the end is set:
+
+```yaml
+apiVersion: observability.krateo.io/v1alpha1
+kind: MaintenanceWindow
+metadata:
+  name: nightly-scale-down        # a DNS label
+spec:
+  start: "2026-12-18T01:49:00Z"   # RFC 3339; immutable
+  reason: nightly scale-down      # 1 to 256 characters, one line; immutable
+```
+
+When the cluster is ready again, set the end:
+
+```sh
+kubectl patch maintenancewindow nightly-scale-down --type merge \
+  -p "{\"spec\":{\"end\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}}"
+```
+
+The API server refuses an end that is not later than the start, an end moved later or removed once
+set, and any change to the start or the reason. **An end can only move earlier**: it can be set when
+absent, an open window of any age can be closed, and once set it can be moved to an earlier time
+(patching the same value is a no-op and is allowed), never later and never removed, so nobody can
+extend a window after the fact. A mistyped end, even one far in the future that would silence every
+Alert until then, is corrected by patching the right, earlier time: the window goes to Settling or
+Ended at once and the Alerts are re-evaluated at once. Only a wrong `start` or `reason`, which are
+immutable, is corrected by deleting the window and declaring it again (the deletion stops its
+effect at once); a window that really happened is not deleted, so its record stays. `spec.settle` (a Go duration, `0s` to `24h`,
+`10m` when omitted) is how long after the end the window still counts, for what the downtime
+disturbed to settle; it cannot change once the end is set. Creating and patching are the only
+calls a scaler needs, on `maintenancewindows.observability.krateo.io`.
+
+**Backfilling a past window.** A start in the past is allowed: create one object per recorded
+window with both times. The object says it was declared late (`status.declaredLate: true`: it was
+created after `spec.start`, by the API server's clock to the second). A backfilled window changes
+what an Alert says from then on; it does not close an incident that a firing already opened.
+
+`kubectl get maintenancewindows` shows each window's phase: `Scheduled` before the start,
+`Active` from the start until the end (or without an end), `Settling` for the settle period, and
+`Ended` after. The provider writes the phase at those edges only.
+
+**What an Alert shows.** An Alert is suppressed while a window reaches it: from `spec.start` until
+the end, plus the settle period, plus the Alert's own `spec.interval`, because the alerting
+backend evaluates the last interval and that interval still holds the downtime. In that time:
+
+- the `OpensIncidents` condition is `False`, reason `MaintenanceWindow`, message
+  `suppressed for maintenance: <window name>`. With several windows the one that ends (settle
+  included) last is named, an open window being the latest, and equal ends go by name. The
+  condition changes at two instants only, the start and the end of the reach, and never between
+  them; `AggregatedValue` and `Paused` come before it.
+- a firing opens no incident. It is recorded: an Event on the Alert, reason
+  `SuppressedForMaintenance`, message `fired; suppressed for maintenance: <window name>`, and
+  `status.lastSuppressed` (`{window, at}`), which stays after the condition is `True` again. Both are
+  written at most once per Alert interval, or at once when another window is the one named.
+- nothing else about the Alert changes: its `status.state` is still what HyperDX reports.
+
+Declaring, closing or deleting a window reconciles every Alert at once, and not at the next poll.
+Deleting a window ends its effect from then on.
+
+**Opting out.** An Alert that downtime cannot cause, such as a budget or a cost threshold, sets
+`spec.maintenancePolicy: Ignore`: windows are not consulted, its condition is what it would be with
+no window, and its firing opens its incident. `Suppress` is what an Alert that sets none does.
+
+**What it costs.** Say these wherever a window is shown:
+
+- A real fault that begins inside a window is seen `settle + interval` after the window ends, at the
+  earliest, for an Alert with that interval.
+- An Alert with a long interval is suppressed for that long after each window. With a window every
+  night, a `1d` Alert never opens an incident: a day that holds planned downtime cannot be judged by
+  a daily rule, and the condition says so. Set `Ignore`, or a shorter interval, for a rule that must
+  still be heard.
+- An Alert with `spec.consecutiveWindows` above 1 evaluates over that many intervals, and the reach
+  counts one: it can open an incident a little before the evidence of the downtime has left the
+  backend's lookback.
+- **Windows that cannot be read suppress nothing.** If the provider cannot read the windows, a firing
+  opens its incident exactly as if no window had been declared: never the other way, an unreadable
+  window does not silence an Alert. Every affected Alert says so with a `MaintenanceWindowsRead`
+  condition, `False`, reason `KindNotServed` (the CRD is not installed) or `ReadFailed` (logged once when it starts or changes, not per pass; either way a firing opens its incident, so a failure errs toward opening, never toward silencing). An Alert
+  that can read them carries no such condition, and the condition is written when the state
+  changes, not on every pass. The provider reads the kind's presence when it starts; one that
+  started before the CRD chart was installed logs it every poll and exits by itself, to be
+  restarted and read windows, when the kind appears (so the provider restarts once when the CRD chart is first installed after it). Alerts with `maintenancePolicy: Ignore` do not
+  carry it.
+
 ## Who can see alerts
 
 The portal reads `Alert` CRs with the signed-in user's own token. The chart ships the ClusterRole

@@ -28,21 +28,15 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
-	"github.com/krateo-platformops/provider-runtime/pkg/controller"
 	"github.com/krateo-platformops/provider-runtime/pkg/logging"
-	"github.com/krateo-platformops/provider-runtime/pkg/ratelimiter"
 
 	"github.com/krateo-platformops/alert-provider/apis"
 	"github.com/krateo-platformops/alert-provider/apis/alert/v1alpha1"
 	"github.com/krateo-platformops/alert-provider/internal/bootstrap"
 	"github.com/krateo-platformops/alert-provider/internal/compare"
-	"github.com/krateo-platformops/alert-provider/internal/controllers/alert"
-	"github.com/krateo-platformops/alert-provider/internal/controllers/common/option"
-	"github.com/krateo-platformops/alert-provider/internal/controllers/reanalysis"
 	"github.com/krateo-platformops/alert-provider/internal/hyperdx"
 	"github.com/krateo-platformops/alert-provider/internal/incident"
 	"github.com/krateo-platformops/alert-provider/internal/tracing"
-	"github.com/krateo-platformops/alert-provider/internal/webhook"
 )
 
 const serviceName = "krateo-alert-provider"
@@ -190,8 +184,12 @@ func run(log logging.Logger) error {
 	if err := apis.AddToScheme(clientgoscheme.Scheme); err != nil {
 		return fmt.Errorf("cannot add APIs to scheme: %w", err)
 	}
+	windows := serves(cfg, v1alpha1.SchemeGroupVersion.String(), v1alpha1.MaintenanceWindowKind)
+	if !windows {
+		log.Info("[reconciler] the MaintenanceWindow kind is not served: no maintenance window is read and no firing is suppressed; the provider restarts by itself when the kind appears")
+	}
 	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
-		Cache:                  cacheOptions(namespace, servesIncidents(cfg)),
+		Cache:                  cacheOptions(namespace, servesIncidents(cfg), windows),
 		Metrics:                metricsserver.Options{BindAddress: "0"},
 		HealthProbeBindAddress: "0",
 	})
@@ -212,6 +210,9 @@ func run(log logging.Logger) error {
 	// Before any firing can open an incident, so only incidents a previous process left are swept.
 	writer.RecoverInterrupted(ctx)
 
+	set := controllerSet{Namespace: namespace, Interval: interval, WebhookName: getenv("WEBHOOK_NAME", "krateo-alert-provider"),
+		WebhookTarget: getenv("WEBHOOK_TARGET_URL", "http://krateo-alert-provider.krateo-system.svc:8080/webhook"),
+		DefaultAlerts: getenv("DEFAULT_ALERTS_JSON", ""), Writer: writer, Windows: windows, KindCheck: interval, Log: log}
 	reconcilerEnabled := strings.ToLower(getenv("RECONCILER_ENABLED", "true")) == "true"
 	switch {
 	case !reconcilerEnabled:
@@ -219,62 +220,15 @@ func run(log logging.Logger) error {
 	case accessKey == "":
 		log.Info("[reconciler] HYPERDX_ACCESS_KEY unset — reconciler disabled")
 	default:
-		hdx := func() *hyperdx.Client { return hyperdx.New(apiURL, accessKey) }
-		maxThrottle := alert.MaxThrottle
-		controllerOptions := controller.Options{
-			Logger:       log,
-			PollInterval: interval,
-			// A token bucket: provider-runtime consults it on every reconcile, not only
-			// after an error, so a failure back-off here would delay every pass.
-			GlobalRateLimiter: ratelimiter.NewGlobal(20),
-			// One worker, as the Alert controller runs (see alert.Setup).
-			MaxConcurrentReconciles: 1,
-			// HyperDX rate-limits its API: the governor holds every Alert's calls until the
-			// time a 429 asked for, and the passes in between are deferred, not failed.
-			RateLimit: controller.RateLimitOptions{Enabled: true, MaxHold: &maxThrottle},
-		}
-		if err := controllerOptions.SetupRateLimitGovernor(mgr); err != nil {
-			return fmt.Errorf("cannot set up the rate-limit governor: %w", err)
-		}
-		if err := alert.Setup(mgr, alert.Options{
-			Controller: option.ControllerOptions{
-				Options: controllerOptions,
-				Timeout: 2 * time.Minute,
-			},
-			Namespace:     namespace,
-			HyperDX:       hdx,
-			WebhookName:   getenv("WEBHOOK_NAME", "krateo-alert-provider"),
-			WebhookTarget: getenv("WEBHOOK_TARGET_URL", "http://krateo-alert-provider.krateo-system.svc:8080/webhook"),
-			Writer:        writer,
-			FiringContext: ctx,
-		}); err != nil {
-			return fmt.Errorf("cannot set up the Alert controller: %w", err)
-		}
-		if err := mgr.Add(&alert.Seeder{Reader: mgr.GetAPIReader(), Client: mgr.GetClient(), Namespace: namespace,
-			Defaults: getenv("DEFAULT_ALERTS_JSON", ""), Interval: interval, Log: log}); err != nil {
-			return err
-		}
+		set.HyperDX = func() *hyperdx.Client { return hyperdx.New(apiURL, accessKey) }
 		log.Info("[reconciler] started", "interval", interval.String(), "api", apiURL)
 	}
-
-	if err := reanalysis.Setup(mgr, reanalysis.Options{Writer: writer, AnalysisContext: ctx, Log: log}); err != nil {
-		return fmt.Errorf("cannot set up the reanalysis controller: %w", err)
-	}
-
-	errs := make(chan error, 1)
-	go func() { errs <- webhook.Serve(ctx, addr, log) }()
 	rca := a2a.URL
 	if writerConfig.NoAgent {
 		rca = "none (no agent: one open incident per alert, for a person)"
 	}
 	log.Info(fmt.Sprintf("krateo-alert-provider listening on %s → RCA %s, compare ModelConfig %s/%s", addr, rca, namespace, compareModelConfig))
-	go func() { errs <- mgr.Start(ctx) }()
-	select {
-	case err := <-errs:
-		return err
-	case <-ctx.Done():
-		return nil
-	}
+	return startProvider(ctx, mgr, set, addr, log)
 }
 
 // cacheOptions caches the Alerts, and the Metrics their metricRef names, in every namespace: a
@@ -282,7 +236,9 @@ func run(log logging.Logger) error {
 // the Incidents' metadata (the reanalysis controller's watch): a tenant's Incidents open in its
 // namespace. All else (Secrets, the ModelConfig) is cached in the release namespace only, which
 // the namespaced Role covers; the chart's ClusterRoles grant the rest cluster-wide.
-func cacheOptions(namespace string, incidentCRD bool) cache.Options {
+//
+// The MaintenanceWindows, which are cluster-scoped, are cached when their CRD is served (windows).
+func cacheOptions(namespace string, incidentCRD, windows bool) cache.Options {
 	everywhere := func() cache.ByObject { // one map each: the cache defaults the configs in place
 		return cache.ByObject{Namespaces: map[string]cache.Config{cache.AllNamespaces: {}}}
 	}
@@ -290,8 +246,14 @@ func cacheOptions(namespace string, incidentCRD bool) cache.Options {
 		&v1alpha1.Alert{}:  everywhere(),
 		&v1alpha1.Metric{}: everywhere(),
 	}
+	// A cluster-scoped kind has no namespaces to name, so DefaultNamespaces does not apply to it.
 	// Only when the CRD is served: the cache resolves its kinds when it is created, and a cluster
-	// without it must still start (the reanalysis controller then skips itself).
+	// without it must still start (the Alerts then read no windows).
+	if windows {
+		by[&v1alpha1.MaintenanceWindow{}] = cache.ByObject{}
+	}
+	// Likewise the Incidents: a cluster without the CRD still starts (the reanalysis controller
+	// then skips itself).
 	if incidentCRD {
 		incidents := &metav1.PartialObjectMetadata{}
 		incidents.SetGroupVersionKind(incident.IncidentGVK)
@@ -304,12 +266,26 @@ func cacheOptions(namespace string, incidentCRD bool) cache.Options {
 // serves none as far as the cache is concerned: the reanalysis controller then watches nothing
 // outside the home namespace, where the Role covers it.
 func servesIncidents(cfg *rest.Config) bool {
+	return serves(cfg, incident.IncidentGVK.GroupVersion().String(), incident.IncidentGVK.Kind)
+}
+
+// serves says the apiserver serves the kind in the group version. An apiserver that cannot be
+// asked serves none as far as the cache is concerned.
+func serves(cfg *rest.Config, groupVersion, kind string) bool {
 	d, err := discovery.NewDiscoveryClientForConfig(cfg)
 	if err != nil {
 		return false
 	}
-	_, err = d.ServerResourcesForGroupVersion(incident.IncidentGVK.GroupVersion().String())
-	return err == nil
+	l, err := d.ServerResourcesForGroupVersion(groupVersion)
+	if err != nil {
+		return false
+	}
+	for _, r := range l.APIResources {
+		if r.Kind == kind {
+			return true
+		}
+	}
+	return false
 }
 
 func runBootstrap() int {

@@ -32,6 +32,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -64,8 +65,9 @@ var errNotAlert = errors.New("managed resource is not an Alert")
 // Options configure the Alert controller.
 type Options struct {
 	Controller option.ControllerOptions
-	// Namespace is the provider's home namespace. Its Alerts keep their bare names in HyperDX and
-	// alone open Incidents; the Alerts of every other namespace are reconciled and mirrored only.
+	// Namespace is the provider's home namespace. Its Alerts keep their bare names in HyperDX, and
+	// its Incidents are analysed unconfined; the Alerts of every other namespace are HyperDX-named
+	// <namespace>/<name>, and open their Incidents in their own namespace, with a confined analysis.
 	Namespace string
 	// HyperDX is the HyperDX API the alerts are pushed to.
 	HyperDX func() *hyperdx.Client
@@ -75,6 +77,10 @@ type Options struct {
 	// reconcile, since a new incident's RCA takes minutes.
 	Writer        *incident.Writer
 	FiringContext context.Context
+	// Windows says the MaintenanceWindow kind is served and cached (main.go): the Alerts then read
+	// the declared windows, and a window's creation, end or deletion reconciles them. Without it
+	// no window is read, as in a cluster whose CRD chart predates the kind.
+	Windows bool
 }
 
 // MaxThrottle is the longest a HyperDX rate-limit refusal holds the Alerts back: a Retry-After
@@ -103,8 +109,9 @@ func Setup(mgr ctrl.Manager, o Options) error {
 		return fmt.Errorf("failed to create event recorder: %w", err)
 	}
 
+	events := prevent.NewAPIRecorder(recorder)
 	f := &firings{home: o.Namespace, interval: o.Controller.PollInterval, fire: o.Writer.Fire, ctx: o.FiringContext,
-		hdx: o.HyperDX, log: log, last: map[types.UID]time.Time{}, run: func(f func()) { go f() }}
+		hdx: o.HyperDX, log: log, last: map[types.UID]time.Time{}, run: func(f func()) { go f() }, events: events}
 	c := &connector{
 		home:     o.Namespace,
 		kube:     mgr.GetClient(),
@@ -114,11 +121,12 @@ func Setup(mgr ctrl.Manager, o Options) error {
 		alerts:   newAlertsList(o.Controller.PollInterval),
 		webhook:  &webhook{kube: mgr.GetClient(), name: o.WebhookName, target: o.WebhookTarget, ttl: o.Controller.PollInterval, log: log},
 		firings:  f,
+		windows:  windowSource{kube: mgr.GetClient(), served: o.Windows},
 		log:      log,
 	}
 	r := newReconciler(mgr, c, o.Controller.PollInterval,
 		reconciler.WithLogger(log),
-		reconciler.WithRecorder(prevent.NewAPIRecorder(recorder)),
+		reconciler.WithRecorder(events),
 		// No warning Events: the seeded reconcile-error alert counts CannotObserveExternalResource
 		// Events cluster-wide, so a HyperDX outage would make this controller fire on itself. The
 		// error is in the Synced condition, status.phase and the logs.
@@ -129,11 +137,65 @@ func Setup(mgr ctrl.Manager, o Options) error {
 
 	opts := o.Controller.ForControllerRuntime()
 	opts.MaxConcurrentReconciles = 1
-	return ctrl.NewControllerManagedBy(mgr).
+	b := ctrl.NewControllerManagedBy(mgr).
 		Named(name).
 		WithOptions(opts).
-		For(&v1alpha1.Alert{}, builder.WithPredicates(predicate.Or[client.Object](changed, reconciler.JudgedAnnotationsChangedPredicate))).
-		Complete(ratelimiter.New(name, r, o.Controller.GlobalRateLimiter))
+		For(&v1alpha1.Alert{}, builder.WithPredicates(predicate.Or[client.Object](changed, reconciler.JudgedAnnotationsChangedPredicate)))
+	if o.Windows {
+		// A window declared, closed or deleted changes what every Alert says, so every Alert is
+		// reconciled now, not at its next poll. The window controller's own status writes do not
+		// bump the generation, and so reconcile nothing.
+		b = b.Watches(&v1alpha1.MaintenanceWindow{}, handler.EnqueueRequestsFromMapFunc(allAlerts(mgr.GetClient())),
+			builder.WithPredicates(predicate.GenerationChangedPredicate{}))
+	}
+	return b.Complete(ratelimiter.New(name, r, o.Controller.GlobalRateLimiter))
+}
+
+// allAlerts maps a MaintenanceWindow event to a reconcile of every Alert, of every namespace.
+func allAlerts(kube client.Reader) handler.MapFunc {
+	return func(ctx context.Context, _ client.Object) []reconcile.Request {
+		var l v1alpha1.AlertList
+		if err := kube.List(ctx, &l); err != nil {
+			return nil // the next poll reads the windows
+		}
+		reqs := make([]reconcile.Request, 0, len(l.Items))
+		for _, a := range l.Items {
+			reqs = append(reqs, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: a.Namespace, Name: a.Name}})
+		}
+		return reqs
+	}
+}
+
+// windowSource reads the declared MaintenanceWindows from the manager's cache: a read of memory,
+// so one per pass costs nothing. Without the kind served (served false) there are none.
+type windowSource struct {
+	kube   client.Reader
+	served bool
+}
+
+// read is every window, and why none could be read: a reason when the kind is not served or the
+// read failed. The direction of the failure is fixed here: windows that cannot be read suppress
+// nothing, so a firing opens its incident as it would with no window declared, and the Alert says
+// so (TypeMaintenanceWindowsRead). Never the other way: an unreadable window must not silence.
+func (s windowSource) read(ctx context.Context) (windows []v1alpha1.MaintenanceWindow, unread prv1.ConditionReason, err error) {
+	if !s.served {
+		return nil, v1alpha1.ReasonWindowKindNotServed, nil
+	}
+	var l v1alpha1.MaintenanceWindowList
+	if err := s.kube.List(ctx, &l); err != nil {
+		return nil, v1alpha1.ReasonWindowReadFailed, err
+	}
+	return l.Items, "", nil
+}
+
+// maintenance is what a pass knows of the declared windows: the instant it judges at, and the
+// windows. The OpensIncidents condition and the firing gate both read it, so they cannot disagree
+// across a window's edge inside one pass.
+type maintenance struct {
+	at      time.Time
+	windows []v1alpha1.MaintenanceWindow
+	// unread is why the windows could not be read, empty when they could.
+	unread prv1.ConditionReason
 }
 
 // newReconciler is the Alert controller's reconciler: provider-runtime's, over c, with opts after
@@ -187,7 +249,12 @@ type connector struct {
 	alerts   *alertsList
 	webhook  *webhook
 	firings  *firings
+	windows  windowSource
 	log      logging.Logger
+
+	// winErr is the failure of the last read of the windows, as last logged.
+	winMu  sync.Mutex
+	winErr string
 
 	// ver is the HyperDX version last read from /health, and verAt when: read again after
 	// versionTTL, and kept when a later read fails (HyperDX is not downgraded by a blip).
@@ -249,6 +316,11 @@ func (c *connector) Connect(ctx context.Context, mg resource.Managed) (reconcile
 	if meta.WasDeleted(a) {
 		return e, nil // removing the HyperDX objects needs neither
 	}
+	// Before anything can return early: every pass says whether the Alert opens incidents. A read
+	// that fails does not fail the pass: it suppresses nothing, and the Alert says so.
+	windows, unread, err := c.windows.read(ctx)
+	c.noteWindowRead(err)
+	e.maint = maintenance{at: clock(), windows: windows, unread: unread}
 	sources, webhookID, err := c.webhook.ensure(ctx, e.hdx, a)
 	if _, throttled := httpx.Throttled(err); throttled {
 		e.throttled = err // Observe defers the pass
@@ -260,6 +332,23 @@ func (c *connector) Connect(ctx context.Context, mg resource.Managed) (reconcile
 	e.sources, e.webhookID = sources, webhookID
 	e.empty = c.emptyWindow(ctx, hdx)
 	return e, nil
+}
+
+// noteWindowRead logs a failed read of the windows when it starts or its error changes, not on
+// every Alert's every pass: the Alerts carry the condition, which is the per-Alert signal.
+func (c *connector) noteWindowRead(err error) {
+	c.winMu.Lock()
+	defer c.winMu.Unlock()
+	switch {
+	case err == nil:
+		if c.winErr != "" {
+			c.log.Info("[reconciler] the maintenance windows can be read again")
+		}
+		c.winErr = ""
+	case err.Error() != c.winErr:
+		c.winErr = err.Error()
+		c.log.Info(fmt.Sprintf("[reconciler] cannot read the maintenance windows; none is applied and no firing is suppressed: %v", err))
+	}
 }
 
 // plan is what Observe found for Update to act on. A new external serves each reconcile.
@@ -304,6 +393,8 @@ type external struct {
 	alerts    *alertsList
 	throttled error // Connect's calls were refused for the rate limit
 	firings   *firings
+	// maint is the windows and the instant this pass judges at.
+	maint maintenance
 	// log is bound to no context: each line binds the ctx of the span it runs in
 	// (logging.WithContext), so it carries that span's trace_id and span_id.
 	log       logging.Logger
@@ -338,10 +429,10 @@ func (e *external) rowSource(a *v1alpha1.Alert) (map[string]any, error) {
 // annotation and the namespace, so every pass sets them, and Update sets them again: a status
 // Observe sets is lost when provider-runtime adds the finalizer to a new Alert, which reloads it.
 // An unchanged condition keeps its lastTransitionTime.
-func describe(home string, a *v1alpha1.Alert) {
+func describe(home string, a *v1alpha1.Alert, m maintenance) {
 	a.Status.Type = a.AlertType()
 	a.Status.Severity = a.Spec.Severity
-	a.SetConditions(a.OpensIncidents(home))
+	a.SetConditions(a.OpensIncidents(home, m.at, m.windows))
 }
 
 // fields are the HyperDX alert fields of a, with a metric `below` rule turned around when this
@@ -354,14 +445,30 @@ func (e *external) fields(a *v1alpha1.Alert) hyperdx.AlertFields {
 // is pushed as its shortfall, False saying why not when the HyperDX is older than 2.39 or its
 // version could not be read (an empty window may then fire it). Any other Alert carries none.
 func (e *external) describe(a *v1alpha1.Alert) {
-	describe(e.home, a)
+	describe(e.home, a, e.maint)
+	unread := e.maint.unread != "" && !a.IgnoresMaintenance()
 	kept := a.Status.Conditions[:0:0]
 	for _, c := range a.Status.Conditions {
-		if c.Type != v1alpha1.TypeEmptyWindowSafe {
-			kept = append(kept, c)
+		// MaintenanceWindowsRead is kept while it holds, so that SetConditions finds it unchanged
+		// and leaves its lastTransitionTime: a pass in that state writes nothing. It goes when
+		// the windows can be read again.
+		if c.Type == v1alpha1.TypeEmptyWindowSafe || (c.Type == v1alpha1.TypeMaintenanceWindowsRead && !unread) {
+			continue
 		}
+		kept = append(kept, c)
 	}
 	a.Status.Conditions = kept
+	// Only while the windows cannot be read, and the same words every pass: it changes when the
+	// state does, never per pass, and an Alert that can read them carries none.
+	if unread {
+		u := e.maint.unread
+		msg := "The MaintenanceWindow kind is not served, so no window is read and no firing is suppressed; the provider restarts when the kind appears."
+		if u == v1alpha1.ReasonWindowReadFailed {
+			msg = "The maintenance windows could not be read from the provider's cache, so none is applied and no firing is suppressed."
+		}
+		a.SetConditions(prv1.Condition{Type: v1alpha1.TypeMaintenanceWindowsRead, Status: metav1.ConditionFalse,
+			LastTransitionTime: metav1.Now(), Reason: u, Message: msg})
+	}
 	if !a.IsMetric() || a.Spec.Ratio != nil {
 		return
 	}
@@ -643,7 +750,7 @@ func (e *external) observe(ctx context.Context, mg resource.Managed) (reconciler
 		if a.Aggregated() {
 			live, liveSrc, found, err := e.hdx.TileSelect(ctx, e.plan.dashboardID)
 			if err != nil {
-				e.firings.start(ctx, a, e.rows, st)
+				e.firings.start(ctx, a, e.rows, st, e.maint)
 				if obs, ok := e.throttle(ctx, a, err); ok {
 					return obs, nil
 				}
@@ -655,7 +762,7 @@ func (e *external) observe(ctx context.Context, mg resource.Managed) (reconciler
 		} else {
 			liveWhere, found, err := e.hdx.TileWhere(ctx, e.plan.dashboardID)
 			if err != nil {
-				e.firings.start(ctx, a, e.rows, st)
+				e.firings.start(ctx, a, e.rows, st, e.maint)
 				if obs, ok := e.throttle(ctx, a, err); ok {
 					return obs, nil
 				}
@@ -680,7 +787,7 @@ func (e *external) observe(ctx context.Context, mg resource.Managed) (reconciler
 	}
 	e.plan.drift = hyperdx.AlertDrift(alert, hyperdxName(e.home, a), e.fields(a))
 
-	e.firings.start(ctx, a, e.rows, st)
+	e.firings.start(ctx, a, e.rows, st, e.maint)
 	if e.plan.deleteShared != "" || e.plan.where || len(e.plan.drift) > 0 {
 		return reconciler.ExternalObservation{ResourceExists: true, ResourceUpToDate: false, Diff: e.plan.String()}, nil
 	}
@@ -811,7 +918,7 @@ func (e *external) create(ctx context.Context, a *v1alpha1.Alert) error {
 	a.Status.State, a.Status.Phase, a.Status.Error = st, v1alpha1.PhaseSynced, ""
 	a.SetConditions(prv1.Available())
 	logging.WithContext(e.log, ctx).Info(fmt.Sprintf("[reconciler] synced Alert %s -> hyperdx %s (%s)", hyperdxName(e.home, a), a.Status.HyperdxAlertID, st))
-	e.firings.start(ctx, a, e.rows, st)
+	e.firings.start(ctx, a, e.rows, st, e.maint)
 	return nil
 }
 
@@ -878,6 +985,8 @@ type firings struct {
 	log      logging.Logger
 	// run runs a firing; off the reconcile, in its own goroutine.
 	run func(func())
+	// events records on an Alert the firing a MaintenanceWindow suppressed; nil records nothing.
+	events prevent.Recorder
 
 	mu   sync.Mutex
 	last map[types.UID]time.Time
@@ -892,21 +1001,29 @@ type firings struct {
 // is a new trace linked to the span ctx holds, provider-runtime's observe (or update, on the pass
 // that creates the HyperDX alert), through tracing.Detach, not a child of a span that ends minutes
 // before it.
-func (f *firings) start(ctx context.Context, a *v1alpha1.Alert, source map[string]any, state string) {
+func (f *firings) start(ctx context.Context, a *v1alpha1.Alert, source map[string]any, state string, m maintenance) {
 	if state != "ALERT" {
 		return
 	}
-	f.mu.Lock()
-	if t, ok := f.last[a.UID]; ok && time.Since(t) < f.interval {
-		f.mu.Unlock()
-		return
-	}
-	f.last[a.UID] = time.Now()
-	f.mu.Unlock()
 	// Its lines are the span ctx carries: provider-runtime's observe, or update on a creating pass.
 	log := logging.WithContext(f.log, ctx)
 	// The gate is the OpensIncidents condition the status carries, so the two never disagree.
-	if c := a.OpensIncidents(f.home); c.Status != metav1.ConditionTrue {
+	c := a.OpensIncidents(f.home, m.at, m.windows)
+	// A firing a declared window explains is recorded, with its own once-per-Alert-interval
+	// bookkeeping (the status), and takes no slot of the once-per-poll gate below: the first firing
+	// after the window must not wait for a slot that a suppressed one used.
+	if c.Reason == v1alpha1.ReasonMaintenanceWindow {
+		f.suppressed(log, a, m, c.Message)
+		return
+	}
+	f.mu.Lock()
+	if t, ok := f.last[a.UID]; ok && m.at.Sub(t) < f.interval {
+		f.mu.Unlock()
+		return
+	}
+	f.last[a.UID] = m.at
+	f.mu.Unlock()
+	if c.Status != metav1.ConditionTrue {
 		switch c.Reason {
 		// The incident writer compares and root-causes the RECORDS (log records or spans) an
 		// alert counts. A metric has none, and an aggregated value is not a count (the prompt
@@ -932,6 +1049,24 @@ func (f *firings) start(ctx context.Context, a *v1alpha1.Alert, source map[strin
 	}
 	fireCtx := tracing.Detach(f.ctx, ctx)
 	f.run(func() { f.fire(fireCtx, alert, records) })
+}
+
+// suppressed records a firing a MaintenanceWindow explained. message is the OpensIncidents
+// message, which names the window after its fixed prefix.
+//
+// The record is written at most once per Alert interval: the status itself says when the last one
+// was, so the passes in between, and a restart of the provider, write nothing, and a quiet pass
+// leaves the status as it found it. A different window is recorded at once.
+func (f *firings) suppressed(log logging.Logger, a *v1alpha1.Alert, m maintenance, message string) {
+	window := strings.TrimPrefix(message, v1alpha1.MaintenanceMessagePrefix)
+	if last := a.Status.LastSuppressed; last != nil && last.Window == window && m.at.Sub(last.At.Time) < a.IntervalDuration() {
+		return
+	}
+	a.Status.LastSuppressed = &v1alpha1.Suppression{Window: window, At: metav1.NewTime(m.at)}
+	log.Info(fmt.Sprintf("[reconciler] Alert %s fired; %s", hyperdxName(f.home, a), message))
+	if f.events != nil {
+		f.events.Event(a, prevent.Normal(v1alpha1.EventSuppressedForMaintenance, "Suppress", "fired; "+message))
+	}
 }
 
 func (f *firings) forget(uid types.UID) {

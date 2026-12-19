@@ -314,6 +314,15 @@ spec:
                     that sets none has none. The incident the Alert opens copies it once, into
                     its status.severity and its observability.krateo.io/severity label, and keeps
                     it whatever the Alert becomes; incidents already open are not changed.
+                maintenancePolicy:
+                  type: string
+                  enum: [Suppress, Ignore]
+                  description: >
+                    What a MaintenanceWindow does to this Alert. Suppress (what an Alert that sets
+                    none does): a firing that a declared window explains opens no incident, and the
+                    OpensIncidents condition says so (reason MaintenanceWindow). Ignore: windows
+                    are not consulted, for an Alert that downtime cannot cause, such as a budget or
+                    a cost threshold. Not defaulted, so that an Alert that sets none is unchanged.
                 consecutiveWindows:
                   type: integer
                   minimum: 1
@@ -336,8 +345,14 @@ spec:
                   description: >
                     Ready and Synced, written by provider-runtime, and OpensIncidents, written by the
                     provider each pass: True (reason CountsRecords) when a firing opens an incident,
-                    False when it does not, with reason AggregatedValue or Paused, in that order of
-                    precedence, and a message saying why. An Alert in a tenant namespace opens its
+                    False when it does not, with reason AggregatedValue, Paused or MaintenanceWindow (a
+                    declared window explains the firing: the Alert has been, or is, inside one's
+                    reach; see spec.maintenancePolicy), in that order of precedence, and a message
+                    saying why; MaintenanceWindowsRead, present only while the declared windows cannot be
+                    read (False, reason KindNotServed or ReadFailed; then no window suppresses and
+                    a firing opens its incident); EmptyWindowSafe on a metric Alert whose rule is below or
+                    below_or_equal (True when an empty window stays OK, False when the HyperDX is
+                    too old or its version unreadable). An Alert in a tenant namespace opens its
                     incident in that namespace.
                   items:
                     type: object
@@ -354,6 +369,20 @@ spec:
                         type: string
                       type:
                         type: string
+                lastSuppressed:
+                  type: object
+                  required: [window, at]
+                  description: >
+                    The last firing a MaintenanceWindow suppressed, that is, one that opened no
+                    incident: the window's name and when the firing was observed. Written when such
+                    a firing is observed, at most once per interval, and kept after the
+                    OpensIncidents condition is True again.
+                  properties:
+                    window:
+                      type: string
+                    at:
+                      type: string
+                      format: date-time
                 observedGeneration:
                   type: integer
                   format: int64

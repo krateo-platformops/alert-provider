@@ -86,7 +86,8 @@ func newHarness(t *testing.T, alerts ...*v1alpha1.Alert) *harness {
 		firings: &firings{home: ns, hdx: hdx, log: log, ctx: ctx, last: map[types.UID]time.Time{},
 			run:  func(f func()) { f() },
 			fire: func(_ context.Context, a incident.Alert, _ incident.Records) { h.fired = append(h.fired, a.Name) }},
-		log: log,
+		windows: windowSource{kube: kube, served: true},
+		log:     log,
 	}
 	return h
 }

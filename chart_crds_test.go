@@ -12,8 +12,8 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
-// Both CRDs carry helm.sh/resource-policy: keep, so a chart rename or a release replacement
-// never deletes them and, with them, every Alert.
+// Every CRD carries helm.sh/resource-policy: keep, so a chart rename or a release replacement
+// never deletes them and, with them, every Alert and every declared window.
 func TestTheCRDsAreKeptOnUninstall(t *testing.T) {
 	helm, err := exec.LookPath("helm")
 	if err != nil {
@@ -46,7 +46,7 @@ func TestTheCRDsAreKeptOnUninstall(t *testing.T) {
 			t.Errorf("%s: helm.sh/resource-policy = %q, want keep", crd.Name, got)
 		}
 	}
-	for _, name := range []string{"alerts.observability.krateo.io", "metrics.observability.krateo.io"} {
+	for _, name := range []string{"alerts.observability.krateo.io", "metrics.observability.krateo.io", "maintenancewindows.observability.krateo.io"} {
 		if !seen[name] {
 			t.Errorf("%s was not rendered", name)
 		}

@@ -79,7 +79,17 @@ rules:
   - apiGroups: ["observability.krateo.io"]
     resources: ["metrics"]
     verbs: ["get", "list", "watch"]
-  # provider-runtime records Events on the Alerts it reconciles, in the Alert's namespace
+  # the declared MaintenanceWindows (cluster-scoped) are read, watched and cached; the provider
+  # writes their status (phase) and nothing else of them: who declares one is Kubernetes RBAC on the
+  # kind, which this chart grants to no one
+  - apiGroups: ["observability.krateo.io"]
+    resources: ["maintenancewindows"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["observability.krateo.io"]
+    resources: ["maintenancewindows/status"]
+    verbs: ["get", "patch", "update"]
+  # provider-runtime records Events on the Alerts it reconciles, in the Alert's namespace, and
+  # the controller records on an Alert the firing a maintenance window suppressed
   - apiGroups: ["events.k8s.io"]
     resources: ["events"]
     verbs: ["create", "patch", "update"]

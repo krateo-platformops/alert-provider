@@ -1,7 +1,17 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -11,6 +21,8 @@ import (
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 
+	"github.com/krateo-platformops/provider-runtime/pkg/logging"
+
 	"github.com/krateo-platformops/alert-provider/apis"
 	"github.com/krateo-platformops/alert-provider/apis/alert/v1alpha1"
 	"github.com/krateo-platformops/alert-provider/internal/incident"
@@ -19,7 +31,7 @@ import (
 // The Alerts, the Metrics and the Incidents are cached in every namespace, everything else in the
 // home one only.
 func TestTheCacheTakesAlertsAndMetricsFromEveryNamespace(t *testing.T) {
-	o := cacheOptions("krateo-system", true)
+	o := cacheOptions("krateo-system", true, true)
 	if len(o.DefaultNamespaces) != 1 {
 		t.Fatalf("default namespaces %v", o.DefaultNamespaces)
 	}
@@ -35,6 +47,13 @@ func TestTheCacheTakesAlertsAndMetricsFromEveryNamespace(t *testing.T) {
 			kinds["Metric"] = true
 		case *metav1.PartialObjectMetadata:
 			kinds["Incident"] = true
+		case *v1alpha1.MaintenanceWindow:
+			// cluster-scoped: it has no namespace to name, so no namespaces are configured
+			kinds["MaintenanceWindow"] = true
+			if len(by.Namespaces) != 0 {
+				t.Errorf("%T namespaces %v, want none", obj, by.Namespaces)
+			}
+			continue
 		default:
 			t.Errorf("%T is cached outside the home namespace", obj)
 		}
@@ -42,18 +61,40 @@ func TestTheCacheTakesAlertsAndMetricsFromEveryNamespace(t *testing.T) {
 			t.Errorf("%T namespaces %v, want all", obj, by.Namespaces)
 		}
 	}
-	if !kinds["Alert"] || !kinds["Metric"] || !kinds["Incident"] {
+	if !kinds["Alert"] || !kinds["Metric"] || !kinds["Incident"] || !kinds["MaintenanceWindow"] {
 		t.Errorf("cached everywhere: %v", kinds)
 	}
 }
 
-// Without the Incident CRD the cache does not name the Incident kind, so a cluster that lacks it
-// still starts.
-func TestTheCacheOmitsIncidentsWithoutTheCRD(t *testing.T) {
-	for obj := range cacheOptions("krateo-system", false).ByObject {
-		if _, ok := obj.(*metav1.PartialObjectMetadata); ok {
+// Without the Incident CRD the cache does not name the Incident kind, and without the
+// MaintenanceWindow CRD not that one, so a cluster that lacks either still starts.
+func TestTheCacheOmitsIncidentsAndWindowsWithoutTheirCRDs(t *testing.T) {
+	for obj := range cacheOptions("krateo-system", false, false).ByObject {
+		switch obj.(type) {
+		case *metav1.PartialObjectMetadata, *v1alpha1.MaintenanceWindow:
 			t.Errorf("%T is cached without the CRD", obj)
 		}
+	}
+	// control: each is named when its CRD is served, and only then
+	var incidents, windows int
+	for obj := range cacheOptions("krateo-system", true, false).ByObject {
+		switch obj.(type) {
+		case *metav1.PartialObjectMetadata:
+			incidents++
+		case *v1alpha1.MaintenanceWindow:
+			windows++
+		}
+	}
+	for obj := range cacheOptions("krateo-system", false, true).ByObject {
+		switch obj.(type) {
+		case *metav1.PartialObjectMetadata:
+			incidents += 10
+		case *v1alpha1.MaintenanceWindow:
+			windows += 10
+		}
+	}
+	if incidents != 1 || windows != 10 {
+		t.Errorf("incident cache entries %d (want 1), window cache entries %d (want 10)", incidents, windows)
 	}
 }
 
@@ -66,12 +107,13 @@ func TestTheCacheNeedsTheAPIsInItsScheme(t *testing.T) {
 		mapper.Add(v1alpha1.SchemeGroupVersion.WithKind(kind), meta.RESTScopeNamespace)
 	}
 	mapper.Add(incident.IncidentGVK, meta.RESTScopeNamespace)
-	o := cacheOptions("krateo-system", true)
+	mapper.Add(v1alpha1.MaintenanceWindowGroupVersionKind, meta.RESTScopeRoot)
+	o := cacheOptions("krateo-system", true, true)
 	o.Scheme, o.Mapper = runtime.NewScheme(), mapper
 	if _, err := cache.New(cfg, o); err == nil {
 		t.Fatal("a cache over a scheme without the APIs was created")
 	}
-	o = cacheOptions("krateo-system", true)
+	o = cacheOptions("krateo-system", true, true)
 	o.Scheme, o.Mapper = runtime.NewScheme(), mapper
 	if err := apis.AddToScheme(o.Scheme); err != nil {
 		t.Fatal(err)
@@ -106,5 +148,130 @@ func TestOnlyASetAndEmptyAgentURLMeansNoAgent(t *testing.T) {
 		if got := agentURL(); got != want {
 			t.Fatalf("%q: %q, want %q", in, got, want)
 		}
+	}
+}
+
+// serves reads the apiserver's discovery for the kind itself, not for its group: the Alert CRD
+// serves the group on its own, and a cluster without the Incident or the MaintenanceWindow CRD
+// must not be taken for one that has it.
+func TestServesNamesTheKindNotTheGroup(t *testing.T) {
+	gv := v1alpha1.SchemeGroupVersion.String()
+	served := map[string]bool{"Alert": true, "Metric": true}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/apis/"+gv {
+			http.NotFound(w, r)
+			return
+		}
+		list := metav1.APIResourceList{TypeMeta: metav1.TypeMeta{Kind: "APIResourceList", APIVersion: "v1"}, GroupVersion: gv}
+		for kind := range served {
+			list.APIResources = append(list.APIResources, metav1.APIResource{Name: strings.ToLower(kind) + "s", Kind: kind})
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(list)
+	}))
+	defer srv.Close()
+	cfg := &rest.Config{Host: srv.URL}
+	if !serves(cfg, gv, "Alert") {
+		t.Fatal("control: the served Alert kind was not found")
+	}
+	if serves(cfg, gv, v1alpha1.MaintenanceWindowKind) || serves(cfg, gv, incident.IncidentGVK.Kind) {
+		t.Fatal("a kind the group does not serve was found")
+	}
+	served[v1alpha1.MaintenanceWindowKind] = true
+	if !serves(cfg, gv, v1alpha1.MaintenanceWindowKind) || serves(cfg, gv, incident.IncidentGVK.Kind) {
+		t.Fatal("the MaintenanceWindow kind is served and the Incident kind is not")
+	}
+	if serves(cfg, "other.example.com/v1", "Alert") {
+		t.Fatal("a group version the apiserver lacks was found")
+	}
+}
+
+// A provider that started without the MaintenanceWindow kind keeps asking, and stops the manager
+// when it appears, so that the restart reads windows: it must not run blind after the kind is
+// there. The control is the watcher while the kind is still absent: it runs, and ends quietly
+// with its context.
+func TestTheWatcherEndsTheProcessWhenTheWindowKindAppears(t *testing.T) {
+	var served atomic.Bool
+	w := &kindWatcher{serves: served.Load, every: 5 * time.Millisecond, log: logging.NewNopLogger()}
+	done := make(chan error, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { done <- w.Start(ctx) }()
+	select {
+	case err := <-done:
+		t.Fatalf("the watcher ended while the kind was absent: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	served.Store(true)
+	select {
+	case err := <-done:
+		if !errors.Is(err, errWindowKindAppeared) {
+			t.Fatalf("ended with %v, want errWindowKindAppeared", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the kind appeared and the watcher kept running")
+	}
+	// control: without the kind it ends with the context and no error
+	served.Store(false)
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	go func() { done <- w.Start(ctx2) }()
+	time.Sleep(30 * time.Millisecond)
+	cancel2()
+	if err := <-done; err != nil {
+		t.Fatalf("a watcher stopped by its context: %v", err)
+	}
+}
+
+// run starts the manager only through startProvider, which the envtests run: a run that stops
+// calling it, or that starts the manager or sets up the controllers itself, fails here. The test
+// reads main.go, since run needs a cluster.
+func TestRunStartsTheManagerOnlyThroughStartProvider(t *testing.T) {
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "main.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var run *ast.FuncDecl
+	for _, d := range f.Decls {
+		if fn, ok := d.(*ast.FuncDecl); ok && fn.Name.Name == "run" {
+			run = fn
+		}
+	}
+	if run == nil {
+		t.Fatal("main.go has no run")
+	}
+	calls := map[string]int{}
+	ast.Inspect(f, func(n ast.Node) bool {
+		c, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		switch fn := c.Fun.(type) {
+		case *ast.Ident:
+			calls[fn.Name]++
+		case *ast.SelectorExpr:
+			calls["."+fn.Sel.Name]++
+		}
+		return true
+	})
+	inRun := map[string]int{}
+	ast.Inspect(run.Body, func(n ast.Node) bool {
+		if c, ok := n.(*ast.CallExpr); ok {
+			if id, ok := c.Fun.(*ast.Ident); ok {
+				inRun[id.Name]++
+			}
+		}
+		return true
+	})
+	if inRun["startProvider"] != 1 {
+		t.Errorf("run calls startProvider %d times, want 1", inRun["startProvider"])
+	}
+	for _, name := range []string{"setupControllers", "Setup"} {
+		if inRun[name] != 0 || calls[name] != 0 {
+			t.Errorf("main.go calls %s itself: the controllers are set up in startProvider", name)
+		}
+	}
+	if calls[".Start"] != 0 {
+		t.Errorf("main.go starts something itself (%d .Start calls): only startProvider starts the manager", calls[".Start"])
 	}
 }
