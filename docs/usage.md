@@ -177,8 +177,11 @@ kubectl patch maintenancewindow nightly-scale-down --type merge \
   -p "{\"spec\":{\"end\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}}"
 ```
 
-The API server refuses an end that is not later than the start, an end that is changed or removed
-once set, and any change to the start or the reason. `spec.settle` (a Go duration, `0s` to `24h`,
+The API server refuses an end that is not later than the start or more than 30 days after it, an
+end that is changed or removed once set, and any change to the start or the reason. **A mistyped
+end cannot be corrected**, since it is write-once, and one far in the future would silence every
+Alert until then: delete the window and declare it again. Deleting it stops its effect at once. A
+downtime longer than 30 days is an open window, or several. `spec.settle` (a Go duration, `0s` to `24h`,
 `10m` when omitted) is how long after the end the window still counts, for what the downtime
 disturbed to settle; it cannot change once the end is set. Creating and patching are the only
 calls a scaler needs, on `maintenancewindows.observability.krateo.io`.
@@ -225,8 +228,15 @@ no window, and its firing opens its incident. `Suppress` is what an Alert that s
 - An Alert with `spec.consecutiveWindows` above 1 evaluates over that many intervals, and the reach
   counts one: it can open an incident a little before the evidence of the downtime has left the
   backend's lookback.
-- The provider reads the `MaintenanceWindow` kind when it starts. In a cluster whose CRD chart is
-  installed after the provider, restart it; its log says when the kind is not served.
+- **Windows that cannot be read suppress nothing.** If the provider cannot read the windows, a firing
+  opens its incident exactly as if no window had been declared: never the other way, an unreadable
+  window does not silence an Alert. Every affected Alert says so with a `MaintenanceWindowsRead`
+  condition, `False`, reason `KindNotServed` (the CRD is not installed) or `ReadFailed`. An Alert
+  that can read them carries no such condition, and the condition is written when the state
+  changes, not on every pass. The provider reads the kind's presence when it starts; one that
+  started before the CRD chart was installed logs it every poll and exits by itself, to be
+  restarted and read windows, when the kind appears. Alerts with `maintenancePolicy: Ignore` do not
+  carry it.
 
 ## Who can see alerts
 

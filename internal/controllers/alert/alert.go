@@ -173,17 +173,19 @@ type windowSource struct {
 	served bool
 }
 
-// list is every window; a read that fails fails the pass, which neither mislabels an Alert nor
-// opens an incident a window would have explained.
-func (s windowSource) list(ctx context.Context) ([]v1alpha1.MaintenanceWindow, error) {
+// read is every window, and why none could be read: a reason when the kind is not served or the
+// read failed. The direction of the failure is fixed here: windows that cannot be read suppress
+// nothing, so a firing opens its incident as it would with no window declared, and the Alert says
+// so (TypeMaintenanceWindowsRead). Never the other way: an unreadable window must not silence.
+func (s windowSource) read(ctx context.Context) (windows []v1alpha1.MaintenanceWindow, unread prv1.ConditionReason, err error) {
 	if !s.served {
-		return nil, nil
+		return nil, v1alpha1.ReasonWindowKindNotServed, nil
 	}
 	var l v1alpha1.MaintenanceWindowList
 	if err := s.kube.List(ctx, &l); err != nil {
-		return nil, fmt.Errorf("cannot read the maintenance windows: %w", err)
+		return nil, v1alpha1.ReasonWindowReadFailed, err
 	}
-	return l.Items, nil
+	return l.Items, "", nil
 }
 
 // maintenance is what a pass knows of the declared windows: the instant it judges at, and the
@@ -192,6 +194,8 @@ func (s windowSource) list(ctx context.Context) ([]v1alpha1.MaintenanceWindow, e
 type maintenance struct {
 	at      time.Time
 	windows []v1alpha1.MaintenanceWindow
+	// unread is why the windows could not be read, empty when they could.
+	unread prv1.ConditionReason
 }
 
 // newReconciler is the Alert controller's reconciler: provider-runtime's, over c, with opts after
@@ -308,12 +312,13 @@ func (c *connector) Connect(ctx context.Context, mg resource.Managed) (reconcile
 	if meta.WasDeleted(a) {
 		return e, nil // removing the HyperDX objects needs neither
 	}
-	// Before anything can return early: every pass says whether the Alert opens incidents.
-	windows, err := c.windows.list(ctx)
+	// Before anything can return early: every pass says whether the Alert opens incidents. A read
+	// that fails does not fail the pass: it suppresses nothing, and the Alert says so.
+	windows, unread, err := c.windows.read(ctx)
 	if err != nil {
-		return nil, err
+		c.log.WithValues("alert", a.Namespace+"/"+a.Name).Info(fmt.Sprintf("[reconciler] cannot read the maintenance windows; none is applied: %v", err))
 	}
-	e.maint = maintenance{at: clock(), windows: windows}
+	e.maint = maintenance{at: clock(), windows: windows, unread: unread}
 	sources, webhookID, err := c.webhook.ensure(ctx, e.hdx, a)
 	if _, throttled := httpx.Throttled(err); throttled {
 		e.throttled = err // Observe defers the pass
@@ -424,11 +429,21 @@ func (e *external) describe(a *v1alpha1.Alert) {
 	describe(e.home, a, e.maint)
 	kept := a.Status.Conditions[:0:0]
 	for _, c := range a.Status.Conditions {
-		if c.Type != v1alpha1.TypeEmptyWindowSafe {
+		if c.Type != v1alpha1.TypeEmptyWindowSafe && c.Type != v1alpha1.TypeMaintenanceWindowsRead {
 			kept = append(kept, c)
 		}
 	}
 	a.Status.Conditions = kept
+	// Only while the windows cannot be read, and the same words every pass: it changes when the
+	// state does, never per pass, and an Alert that can read them carries none.
+	if u := e.maint.unread; u != "" && !a.IgnoresMaintenance() {
+		msg := "The MaintenanceWindow kind is not served, so no window is read and no firing is suppressed; the provider restarts when the kind appears."
+		if u == v1alpha1.ReasonWindowReadFailed {
+			msg = "The maintenance windows could not be read from the provider's cache, so none is applied and no firing is suppressed."
+		}
+		a.SetConditions(prv1.Condition{Type: v1alpha1.TypeMaintenanceWindowsRead, Status: metav1.ConditionFalse,
+			LastTransitionTime: metav1.Now(), Reason: u, Message: msg})
+	}
 	if !a.IsMetric() || a.Spec.Ratio != nil {
 		return
 	}
@@ -965,6 +980,17 @@ func (f *firings) start(ctx context.Context, a *v1alpha1.Alert, source map[strin
 	if state != "ALERT" {
 		return
 	}
+	// Its lines are the span ctx carries: provider-runtime's observe, or update on a creating pass.
+	log := logging.WithContext(f.log, ctx)
+	// The gate is the OpensIncidents condition the status carries, so the two never disagree.
+	c := a.OpensIncidents(f.home, m.at, m.windows)
+	// A firing a declared window explains is recorded, with its own once-per-Alert-interval
+	// bookkeeping (the status), and takes no slot of the once-per-poll gate below: the first firing
+	// after the window must not wait for a slot that a suppressed one used.
+	if c.Reason == v1alpha1.ReasonMaintenanceWindow {
+		f.suppressed(log, a, m, c.Message)
+		return
+	}
 	f.mu.Lock()
 	if t, ok := f.last[a.UID]; ok && m.at.Sub(t) < f.interval {
 		f.mu.Unlock()
@@ -972,10 +998,7 @@ func (f *firings) start(ctx context.Context, a *v1alpha1.Alert, source map[strin
 	}
 	f.last[a.UID] = m.at
 	f.mu.Unlock()
-	// Its lines are the span ctx carries: provider-runtime's observe, or update on a creating pass.
-	log := logging.WithContext(f.log, ctx)
-	// The gate is the OpensIncidents condition the status carries, so the two never disagree.
-	if c := a.OpensIncidents(f.home, m.at, m.windows); c.Status != metav1.ConditionTrue {
+	if c.Status != metav1.ConditionTrue {
 		switch c.Reason {
 		// The incident writer compares and root-causes the RECORDS (log records or spans) an
 		// alert counts. A metric has none, and an aggregated value is not a count (the prompt
@@ -985,12 +1008,6 @@ func (f *firings) start(ctx context.Context, a *v1alpha1.Alert, source map[strin
 			log.Info(fmt.Sprintf("[reconciler] Alert %s fires on an aggregated value; no incident (incidents read counted log records)", hyperdxName(f.home, a)))
 		case v1alpha1.ReasonPaused:
 			log.Info(fmt.Sprintf("[reconciler] Alert %s is paused; firing skipped", hyperdxName(f.home, a)))
-		// A declared window explains the firing. It opens no incident, and is recorded: on the
-		// Alert's status (the trace that stays after the condition is True again), and as an
-		// Event. The interval gate above lets one firing through per interval, so that is the
-		// most either is written.
-		case v1alpha1.ReasonMaintenanceWindow:
-			f.suppressed(log, a, m, c.Message)
 		default:
 			log.Info(fmt.Sprintf("[reconciler] Alert %s opens no incident: %s", hyperdxName(f.home, a), c.Message))
 		}

@@ -10,7 +10,7 @@ metadata:
   name: nightly-scale-down
 spec:
   start: "2026-12-18T01:49:00Z"
-  reason: nightly scale-down of the demo cluster
+  reason: nightly scale-down
 ---
 # A past window declared afterwards, from a record written at the time: both times, and the object
 # says it was declared late (status.declaredLate). settle is how long after the end the window still
@@ -31,14 +31,14 @@ spec:
 apiVersion: observability.krateo.io/v1alpha1
 kind: Alert
 metadata:
-  name: llm-spend-over-budget
+  name: spend-over-budget
   namespace: krateo-system
 spec:
-  displayName: LLM spend over budget
+  displayName: Spend over budget
   where: >-
-    ServiceName = 'agentgateway' AND positionCaseInsensitive(Body, 'budget exceeded') > 0
+    ServiceName = 'billing' AND positionCaseInsensitive(Body, 'budget exceeded') > 0
   interval: 1h
   threshold: 1
   thresholdType: above
-  description: The LLM spend passed its budget.
+  description: The spend passed its budget.
   maintenancePolicy: Ignore

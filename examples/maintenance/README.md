@@ -13,3 +13,13 @@ kubectl patch maintenancewindow nightly-scale-down --type merge \
 
 The end is written once. Nothing else of a window changes after it is created except its end, and
 its settle until the end is set.
+
+What a window costs, and what to say wherever one is shown:
+
+- A real fault that begins inside a window is seen `settle` plus the Alert's `interval` after the
+  window ends, at the earliest.
+- An Alert with a long interval is suppressed for that long after each window: with a window every
+  night, a `1d` Alert never opens an incident. Give an Alert that must still be heard
+  `maintenancePolicy: Ignore`, or a shorter interval.
+- The end cannot be corrected once set, and is at most 30 days after the start. If it was mistyped,
+  delete the window (its effect stops at once) and declare it again.

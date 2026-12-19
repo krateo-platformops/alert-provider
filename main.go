@@ -28,18 +28,12 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
-	"github.com/krateo-platformops/provider-runtime/pkg/controller"
 	"github.com/krateo-platformops/provider-runtime/pkg/logging"
-	"github.com/krateo-platformops/provider-runtime/pkg/ratelimiter"
 
 	"github.com/krateo-platformops/alert-provider/apis"
 	"github.com/krateo-platformops/alert-provider/apis/alert/v1alpha1"
 	"github.com/krateo-platformops/alert-provider/internal/bootstrap"
 	"github.com/krateo-platformops/alert-provider/internal/compare"
-	"github.com/krateo-platformops/alert-provider/internal/controllers/alert"
-	"github.com/krateo-platformops/alert-provider/internal/controllers/common/option"
-	"github.com/krateo-platformops/alert-provider/internal/controllers/maintenancewindow"
-	"github.com/krateo-platformops/alert-provider/internal/controllers/reanalysis"
 	"github.com/krateo-platformops/alert-provider/internal/hyperdx"
 	"github.com/krateo-platformops/alert-provider/internal/incident"
 	"github.com/krateo-platformops/alert-provider/internal/tracing"
@@ -193,7 +187,7 @@ func run(log logging.Logger) error {
 	}
 	windows := serves(cfg, v1alpha1.SchemeGroupVersion.String(), v1alpha1.MaintenanceWindowKind)
 	if !windows {
-		log.Info("[reconciler] the MaintenanceWindow kind is not served: no maintenance window is read (install the alert-provider-crds chart, then restart)")
+		log.Info("[reconciler] the MaintenanceWindow kind is not served: no maintenance window is read and no firing is suppressed; the provider restarts by itself when the kind appears")
 	}
 	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
 		Cache:                  cacheOptions(namespace, servesIncidents(cfg), windows),
@@ -217,6 +211,9 @@ func run(log logging.Logger) error {
 	// Before any firing can open an incident, so only incidents a previous process left are swept.
 	writer.RecoverInterrupted(ctx)
 
+	set := controllerSet{Namespace: namespace, Interval: interval, WebhookName: getenv("WEBHOOK_NAME", "krateo-alert-provider"),
+		WebhookTarget: getenv("WEBHOOK_TARGET_URL", "http://krateo-alert-provider.krateo-system.svc:8080/webhook"),
+		DefaultAlerts: getenv("DEFAULT_ALERTS_JSON", ""), Writer: writer, Windows: windows, KindCheck: interval, Log: log}
 	reconcilerEnabled := strings.ToLower(getenv("RECONCILER_ENABLED", "true")) == "true"
 	switch {
 	case !reconcilerEnabled:
@@ -224,52 +221,11 @@ func run(log logging.Logger) error {
 	case accessKey == "":
 		log.Info("[reconciler] HYPERDX_ACCESS_KEY unset — reconciler disabled")
 	default:
-		hdx := func() *hyperdx.Client { return hyperdx.New(apiURL, accessKey) }
-		maxThrottle := alert.MaxThrottle
-		controllerOptions := controller.Options{
-			Logger:       log,
-			PollInterval: interval,
-			// A token bucket: provider-runtime consults it on every reconcile, not only
-			// after an error, so a failure back-off here would delay every pass.
-			GlobalRateLimiter: ratelimiter.NewGlobal(20),
-			// One worker, as the Alert controller runs (see alert.Setup).
-			MaxConcurrentReconciles: 1,
-			// HyperDX rate-limits its API: the governor holds every Alert's calls until the
-			// time a 429 asked for, and the passes in between are deferred, not failed.
-			RateLimit: controller.RateLimitOptions{Enabled: true, MaxHold: &maxThrottle},
-		}
-		if err := controllerOptions.SetupRateLimitGovernor(mgr); err != nil {
-			return fmt.Errorf("cannot set up the rate-limit governor: %w", err)
-		}
-		if err := alert.Setup(mgr, alert.Options{
-			Controller: option.ControllerOptions{
-				Options: controllerOptions,
-				Timeout: 2 * time.Minute,
-			},
-			Namespace:     namespace,
-			HyperDX:       hdx,
-			WebhookName:   getenv("WEBHOOK_NAME", "krateo-alert-provider"),
-			WebhookTarget: getenv("WEBHOOK_TARGET_URL", "http://krateo-alert-provider.krateo-system.svc:8080/webhook"),
-			Writer:        writer,
-			FiringContext: ctx,
-			Windows:       windows,
-		}); err != nil {
-			return fmt.Errorf("cannot set up the Alert controller: %w", err)
-		}
-		if err := mgr.Add(&alert.Seeder{Reader: mgr.GetAPIReader(), Client: mgr.GetClient(), Namespace: namespace,
-			Defaults: getenv("DEFAULT_ALERTS_JSON", ""), Interval: interval, Log: log}); err != nil {
-			return err
-		}
+		set.HyperDX = func() *hyperdx.Client { return hyperdx.New(apiURL, accessKey) }
 		log.Info("[reconciler] started", "interval", interval.String(), "api", apiURL)
 	}
-
-	if windows {
-		if err := maintenancewindow.Setup(mgr); err != nil {
-			return fmt.Errorf("cannot set up the MaintenanceWindow controller: %w", err)
-		}
-	}
-	if err := reanalysis.Setup(mgr, reanalysis.Options{Writer: writer, AnalysisContext: ctx, Log: log}); err != nil {
-		return fmt.Errorf("cannot set up the reanalysis controller: %w", err)
+	if err := setupControllers(ctx, mgr, set); err != nil {
+		return err
 	}
 
 	errs := make(chan error, 1)

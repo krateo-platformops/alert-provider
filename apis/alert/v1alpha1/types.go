@@ -87,6 +87,20 @@ const (
 	ReasonMaintenanceWindow prv1.ConditionReason = "MaintenanceWindow"
 )
 
+// TypeMaintenanceWindowsRead is the condition an Alert carries only while the declared
+// MaintenanceWindows cannot be read: it is False, and then no window suppresses anything, so a
+// firing opens its incident whatever downtime was declared. An Alert that can read them carries
+// no such condition, so it is no per-pass write and no change to an Alert nothing affects.
+const (
+	TypeMaintenanceWindowsRead prv1.ConditionType = "MaintenanceWindowsRead"
+
+	// ReasonWindowKindNotServed: the API server does not serve the MaintenanceWindow kind (its CRD
+	// is not installed). The provider restarts itself when the kind appears.
+	ReasonWindowKindNotServed prv1.ConditionReason = "KindNotServed"
+	// ReasonWindowReadFailed: the read of the windows from the provider's cache failed this pass.
+	ReasonWindowReadFailed prv1.ConditionReason = "ReadFailed"
+)
+
 // Maintenance policies of an Alert (spec.maintenancePolicy): what a MaintenanceWindow does to it.
 const (
 	// MaintenanceSuppress: a firing a window explains opens no incident. An Alert that sets no

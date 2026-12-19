@@ -37,8 +37,9 @@ Alerts, and reads the Metrics, of every namespace: the Role `krateo-alert-provid
 release namespace, the ClusterRole `krateo-alert-provider-alerts` (bound to the
 `krateo-alert-provider` ServiceAccount) the Alerts, their status, Metrics and Events everywhere,
 and the cluster-scoped MaintenanceWindows (read, and the status of each written). The provider
-reads the MaintenanceWindow kind when it starts: install `alert-provider-crds` before it, or
-restart it after, or it reads no window (it says so in its log). No value of the chart is added
+decides at start whether the MaintenanceWindow kind is served. Started before `alert-provider-crds`,
+it reads no window, says so on every Alert (condition `MaintenanceWindowsRead`) and in its log each
+poll, and exits by itself when the kind appears, to be restarted. No value of the chart is added
 for windows.
 
 Runtime env (set on the Deployment) carries these, plus `A2A_TIMEOUT` (900 s, the longest silence on the RCA stream) and

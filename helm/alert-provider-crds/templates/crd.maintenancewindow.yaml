@@ -4,6 +4,12 @@
 # incident and says so (the OpensIncidents condition, reason MaintenanceWindow). The provider
 # keeps status.phase current at the window's edges. apis/alert/v1alpha1 holds its Go type;
 # crd_test.go holds this schema to it.
+#
+# What a window costs, wherever it is shown: a real fault that begins inside a window is seen
+# settle + the Alert's interval after the window ends, at the earliest; and an Alert with a long
+# interval is suppressed for that long after each window, so with a window every night a 1d Alert
+# never opens an incident. A mistyped end cannot be corrected (it is write-once): delete the window,
+# which stops its effect at once, and declare it again.
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
@@ -65,6 +71,10 @@ spec:
               x-kubernetes-validations:
                 - rule: "!has(self.end) || timestamp(self.end) > timestamp(self.start)"
                   message: "end must be later than start"
+                # end is write-once, so a mistyped far-future end could not be corrected, and would
+                # silence every Alert until then. A planned window is not longer than a month.
+                - rule: "!has(self.end) || timestamp(self.end) <= timestamp(self.start) + duration('720h')"
+                  message: "end must be at most 30 days after start; a longer downtime is declared as an open window, or as several"
                 # A window's end is written once: a later end would make a decision already taken
                 # (an Alert that opened an incident after it) wrong, and removing it would reopen it.
                 - rule: "!has(oldSelf.end) || (has(self.end) && self.end == oldSelf.end)"
@@ -88,7 +98,8 @@ spec:
                   description: >
                     When the downtime ended, later than start. Absent, the window is open: it lasts
                     until end is set. Write-once: set it when the cluster is ready again; it cannot
-                    be changed or removed afterwards.
+                    be changed or removed afterwards, and at most 30 days after start. If it was
+                    mistyped, delete the window (its effect stops at once) and declare it again.
                 settle:
                   type: string
                   default: 10m
@@ -100,7 +111,10 @@ spec:
                   description: >
                     How long after end the window still counts, for what the downtime disturbed to
                     settle: a Go duration from 0s to 24h (10m when omitted). An Alert is suppressed
-                    for its own interval beyond that. It cannot change once end is set.
+                    for its own interval beyond that, so a real fault that begins inside the window
+                    is seen settle plus that interval after end at the earliest, and an Alert with
+                    a long interval and a window every night never opens an incident. It cannot
+                    change once end is set.
                 reason:
                   type: string
                   minLength: 1

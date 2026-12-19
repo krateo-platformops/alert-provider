@@ -1,6 +1,8 @@
 package alert
 
 import (
+	"context"
+	"errors"
 	"reflect"
 	"testing"
 	"time"
@@ -12,6 +14,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	prevent "github.com/krateo-platformops/plumbing/kubeutil/event"
+	prv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
 
 	"github.com/krateo-platformops/alert-provider/apis/alert/v1alpha1"
 )
@@ -391,4 +394,106 @@ func TestWithoutTheKindNoWindowIsRead(t *testing.T) {
 	h.conn.windows.served = true
 	h.pass(1)
 	eq(t, "control: served", incidentsOf(t, h.get(quiet)).Reason, v1alpha1.ReasonMaintenanceWindow)
+}
+
+// failingList is a reader whose List fails: the cache read that cannot be made.
+type failingList struct{ client.Reader }
+
+func (failingList) List(context.Context, client.ObjectList, ...client.ListOption) error {
+	return errors.New("the cache is not available")
+}
+
+func readCondition(a *v1alpha1.Alert) (prv1.Condition, bool) {
+	for _, c := range a.Status.Conditions {
+		if c.Type == v1alpha1.TypeMaintenanceWindowsRead {
+			return c, true
+		}
+	}
+	return prv1.Condition{}, false
+}
+
+// Windows that cannot be read suppress nothing: the firing opens its incident, as with no window
+// declared, and the Alert says that it read none, for each reason. The failure never silences.
+// Controls: with the windows readable the same window suppresses, and the Alert carries no such
+// condition; an Ignore Alert, which reads none anyway, carries none either.
+func TestWindowsThatCannotBeReadSuppressNothingAndTheAlertSaysSo(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		break_ func(h *harness)
+		reason prv1.ConditionReason
+	}{
+		{"the kind is not served", func(h *harness) { h.conn.windows.served = false }, v1alpha1.ReasonWindowKindNotServed},
+		{"the read fails", func(h *harness) { h.conn.windows.kube = failingList{h.kube} }, v1alpha1.ReasonWindowReadFailed},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			now := clockAt(4, 0, 0)
+			ignore := alertCR("maintenance-ignore", "w", v1alpha1.AlertStatus{})
+			ignore.Spec.Interval, ignore.Spec.MaintenancePolicy = "5m", v1alpha1.MaintenanceIgnore
+			a := alertCR(quiet, "w", v1alpha1.AlertStatus{})
+			a.Spec.Interval = "5m"
+			h, events := maintained(t, &now, a, ignore)
+			h.declare(declared(nightly, clockAt(2, 0, 0), timePtr(clockAt(7, 0, 0)), 10*time.Minute))
+			got := h.recordFirings()
+
+			// readable: suppressed, no condition (the control)
+			h.raise()
+			h.pass(1)
+			if _, ok := readCondition(h.get(quiet)); ok {
+				t.Fatal("control: an Alert that reads the windows carries the read condition")
+			}
+			eq(t, "control: suppressed", incidentsOf(t, h.get(quiet)).Reason, v1alpha1.ReasonMaintenanceWindow)
+			eq(t, "control: fired", *got, []firing{{ns, "maintenance-ignore"}})
+			events.got = nil
+
+			// not readable: the incident opens, the Alert says why, once
+			c.break_(h)
+			now = clockAt(4, 10, 0)
+			h.pass(1)
+			cond, ok := readCondition(h.get(quiet))
+			if !ok || cond.Status != metav1.ConditionFalse || cond.Reason != c.reason {
+				t.Fatalf("read condition %+v %v, want False %s", cond, ok, c.reason)
+			}
+			eq(t, "reason", incidentsOf(t, h.get(quiet)).Reason, v1alpha1.ReasonCountsRecords)
+			eq(t, "fired", *got, []firing{{ns, "maintenance-ignore"}, {ns, quiet}, {ns, "maintenance-ignore"}})
+			eq(t, "no suppression recorded", len(events.got), 0)
+			if _, ok := readCondition(h.get("maintenance-ignore")); ok {
+				t.Error("an Ignore Alert carries the read condition")
+			}
+
+			// quiet passes write nothing more: the condition keeps its time
+			for i := 1; i <= 2; i++ {
+				now = clockAt(4, 10+i, 0)
+				time.Sleep(5 * time.Millisecond)
+				h.pass(1)
+			}
+			again, _ := readCondition(h.get(quiet))
+			eq(t, "the condition keeps its time", again.LastTransitionTime, cond.LastTransitionTime)
+		})
+	}
+}
+
+// A suppressed firing takes no slot of the once-per-poll gate: a window deleted mid-firing lets
+// the next reconcile, 20 seconds later, open the incident. The control is an Alert with no window,
+// which a second reconcile 20 seconds after its firing does not fire again.
+func TestASuppressedFiringLeavesTheSlotToTheFirstRealOne(t *testing.T) {
+	now := clockAt(4, 0, 0)
+	h, _ := maintained(t, &now)
+	w := declared(nightly, clockAt(2, 0, 0), timePtr(clockAt(7, 0, 0)), 10*time.Minute)
+	h.declare(w)
+	got := h.recordFirings()
+	h.raise()
+	h.pass(1)
+	eq(t, "suppressed", len(*got), 0)
+	if err := h.kube.Delete(ctx, w); err != nil {
+		t.Fatal(err)
+	}
+	now = clockAt(4, 0, 20)
+	h.pass(1)
+	eq(t, "the incident opens on the next reconcile", *got, []firing{{ns, quiet}})
+	now = clockAt(4, 0, 40)
+	h.pass(1)
+	eq(t, "control: the slot a real firing takes still holds", len(*got), 1)
+	now = clockAt(4, 1, 20)
+	h.pass(1)
+	eq(t, "the next poll fires again", len(*got), 2)
 }

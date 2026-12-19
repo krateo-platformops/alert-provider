@@ -1,11 +1,14 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -14,6 +17,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
+
+	"github.com/krateo-platformops/provider-runtime/pkg/logging"
 
 	"github.com/krateo-platformops/alert-provider/apis"
 	"github.com/krateo-platformops/alert-provider/apis/alert/v1alpha1"
@@ -175,5 +180,41 @@ func TestServesNamesTheKindNotTheGroup(t *testing.T) {
 	}
 	if serves(cfg, "other.example.com/v1", "Alert") {
 		t.Fatal("a group version the apiserver lacks was found")
+	}
+}
+
+// A provider that started without the MaintenanceWindow kind keeps asking, and stops the manager
+// when it appears, so that the restart reads windows: it must not run blind after the kind is
+// there. The control is the watcher while the kind is still absent: it runs, and ends quietly
+// with its context.
+func TestTheWatcherEndsTheProcessWhenTheWindowKindAppears(t *testing.T) {
+	var served atomic.Bool
+	w := &kindWatcher{serves: served.Load, every: 5 * time.Millisecond, log: logging.NewNopLogger()}
+	done := make(chan error, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { done <- w.Start(ctx) }()
+	select {
+	case err := <-done:
+		t.Fatalf("the watcher ended while the kind was absent: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	served.Store(true)
+	select {
+	case err := <-done:
+		if !errors.Is(err, errWindowKindAppeared) {
+			t.Fatalf("ended with %v, want errWindowKindAppeared", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the kind appeared and the watcher kept running")
+	}
+	// control: without the kind it ends with the context and no error
+	served.Store(false)
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	go func() { done <- w.Start(ctx2) }()
+	time.Sleep(30 * time.Millisecond)
+	cancel2()
+	if err := <-done; err != nil {
+		t.Fatalf("a watcher stopped by its context: %v", err)
 	}
 }

@@ -348,7 +348,9 @@ spec:
                     False when it does not, with reason AggregatedValue, Paused or MaintenanceWindow (a
                     declared window explains the firing: the Alert has been, or is, inside one's
                     reach; see spec.maintenancePolicy), in that order of precedence, and a message
-                    saying why; EmptyWindowSafe on a metric Alert whose rule is below or
+                    saying why; MaintenanceWindowsRead, present only while the declared windows cannot be
+                    read (False, reason KindNotServed or ReadFailed; then no window suppresses and
+                    a firing opens its incident); EmptyWindowSafe on a metric Alert whose rule is below or
                     below_or_equal (True when an empty window stays OK, False when the HyperDX is
                     too old or its version unreadable). An Alert in a tenant namespace opens its
                     incident in that namespace.

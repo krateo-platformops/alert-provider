@@ -54,8 +54,8 @@ and dashboard. A reconcile is one pass, every `config.reconcileInterval`:
 - The finalizer `observability.krateo.io/hyperdx-cleanup` removes the HyperDX alert and dashboard
   before the Alert goes, best-effort, so a delete is never wedged on HyperDX.
 - `status.conditions` carries provider-runtime's `Ready` and `Synced`, and the provider's
-  `OpensIncidents` (see [Alert status](#alert-status)), and on a metric `below` rule
-  `EmptyWindowSafe`; `status.phase` keeps its meaning. The controller emits no warning Events: the
+  `OpensIncidents` (see [Alert status](#alert-status)), on a metric `below` rule
+  `EmptyWindowSafe`, and `MaintenanceWindowsRead` only while the windows cannot be read; `status.phase` keeps its meaning. The controller emits no warning Events: the
   seeded reconcile-error alert counts `CannotObserveExternalResource` Events, and a HyperDX outage
   would make it fire on itself. Its one Event of its own is a normal one, `SuppressedForMaintenance`,
   for a firing a maintenance window suppressed.
@@ -539,6 +539,17 @@ holds the downtime, a firing is the downtime's.
   creation, end or deletion reconciles every Alert. A second controller writes each window's
   `status.phase`, `status.declaredLate` and `InEffect` condition at the window's edges and asks to
   be woken at the next one.
+- **Windows that cannot be read suppress nothing.** The direction of the failure is fixed: if the
+  kind is not served or the read fails, no window applies, a firing opens its incident, and the
+  Alert carries the condition `MaintenanceWindowsRead` (`False`, reason `KindNotServed` or
+  `ReadFailed`), only while that holds, so there is no per-pass write. A provider that started
+  before the CRD chart logs it each poll and exits when the kind appears (a deliberate restart: the
+  cache and the controllers that read windows are decided at start). Nothing is silent.
+- **What it costs.** A real fault that begins inside a window is seen `settle + L` after the window
+  ends at the earliest, and an Alert with a long interval is suppressed for that long after each
+  window: with a window every night, a `1d` Alert never opens an incident. A mistyped `end` is
+  corrected by deleting the window (its effect stops at once) and declaring it again; `end` is
+  at most 30 days after `start`.
 - **What it cannot see.** The reach counts one interval, so an Alert with `consecutiveWindows`
   above 1, which evaluates over several, can open an incident a little early. A long-interval Alert
   with a window every night never opens one, by design. Undeclared downtime is not detected and is
