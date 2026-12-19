@@ -178,6 +178,10 @@ func (in *AlertStatus) DeepCopyInto(out *AlertStatus) {
 		*out = new(Suppression)
 		(*in).DeepCopyInto(*out)
 	}
+	if in.FirstSyncedAt != nil {
+		in, out := &in.FirstSyncedAt, &out.FirstSyncedAt
+		*out = (*in).DeepCopy()
+	}
 	if in.SuppressedBy != nil {
 		in, out := &in.SuppressedBy, &out.SuppressedBy
 		*out = new(ActiveSuppression)

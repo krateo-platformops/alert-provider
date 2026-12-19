@@ -2,6 +2,7 @@ package v1alpha1
 
 import (
 	"encoding/json"
+	"strings"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -85,6 +86,9 @@ const (
 	ReasonPaused          prv1.ConditionReason = "Paused"
 	// ReasonMaintenanceWindow: a MaintenanceWindow explains the firing, see Alert.OpensIncidents.
 	ReasonMaintenanceWindow prv1.ConditionReason = "MaintenanceWindow"
+	// ReasonWarmingUp: an absence alert (Alert.Absence) has not yet had one full evaluation span
+	// since it was first synced to HyperDX, see Alert.OpensIncidents.
+	ReasonWarmingUp prv1.ConditionReason = "WarmingUp"
 )
 
 // TypeMaintenanceWindowsRead is the condition an Alert carries only while the declared
@@ -322,6 +326,17 @@ type AlertStatus struct {
 	// +optional
 	LastSuppressed *Suppression `json:"lastSuppressed,omitempty"`
 
+	// FirstSyncedAt is when the Alert was first synced to HyperDX (RFC 3339, to the second): the
+	// anchor of the warm-up of an absence alert (OpensIncidents reason WarmingUp), which lasts one
+	// evaluation span (interval x consecutiveWindows) from it. Set once, in the status write in
+	// which hyperdxAlertId is first obtained, and never moved again, not when the HyperDX alert is
+	// recreated and not when hyperdxAlertId is cleared. An Alert that already had a
+	// hyperdxAlertId when the field was introduced gets its metadata.creationTimestamp here, in
+	// its first pass, so an upgrade does not put it back into warm-up (an Alert that old has
+	// long been past its span).
+	// +optional
+	FirstSyncedAt *metav1.Time `json:"firstSyncedAt,omitempty"`
+
 	// SuppressedBy is the suppression in force now: present only while the OpensIncidents condition
 	// is False with reason MaintenanceWindow, and removed in the status write in which the
 	// condition leaves that reason. Window is the one the condition's message names, so the two
@@ -450,7 +465,15 @@ func (mg *Alert) AlertType() string {
 // why not. home is the provider's home namespace. The firing gate reads the same condition, so the
 // status says what the provider does. The reasons that a person cannot lift come first:
 // resuming a paused metric Alert would still open no incident, so it reads AggregatedValue, then
-// Paused, then MaintenanceWindow, which ends by itself.
+// Paused, then MaintenanceWindow, then WarmingUp, the two that end by themselves; a window comes
+// first because it is declared by an operator and leaves a trace of what it suppressed
+// (status.lastSuppressed, an Event), which the implicit warm-up does not.
+//
+// WarmingUp: an absence alert (Absence) opens no incident until one full evaluation span
+// (WarmupSpan) has passed since it was first synced (WarmupAnchor), because its first windows reach
+// back to a time when the rows it counts could not exist, so it is true by construction. The
+// firing is not hidden (status.state still mirrors HyperDX); only its incident waits. A component
+// that never comes up still opens its incident once the span has passed.
 //
 // A window explains a firing at now when it has started and is open or has not been over for the
 // Alert's interval (Suppressing), so the condition changes at two instants of a window, never
@@ -468,6 +491,12 @@ func (mg *Alert) OpensIncidents(home string, now time.Time, windows []Maintenanc
 	case mg.SuppressedBy(now, windows) != nil:
 		c.Reason = ReasonMaintenanceWindow
 		c.Message = MaintenanceMessagePrefix + mg.SuppressedBy(now, windows).Name
+	case warmingAt(mg, now):
+		until, _ := mg.WarmingUntil()
+		c.Reason = ReasonWarmingUp
+		c.Message = "warming up until " + until.UTC().Format(time.RFC3339) + ": an absence alert opens no incident " +
+			"until one full evaluation span (interval x consecutiveWindows) has passed since it was first synced; " +
+			"a firing meanwhile is still shown in status.state"
 	default:
 		c.Status, c.Reason = metav1.ConditionTrue, ReasonCountsRecords
 		records := "log lines"
@@ -481,6 +510,91 @@ func (mg *Alert) OpensIncidents(home string, now time.Time, windows []Maintenanc
 		}
 	}
 	return c
+}
+
+// Absence says the Alert's firing means too few rows: its comparison already holds on an
+// evaluation window with no rows at all, which HyperDX reads as the value 0 (checkAlerts:
+// "zeroValueIsAlert = doesExceedThreshold(alert, 0)"; see IdleFires and Shortfall in the
+// controller). Such an alert is true by construction until one full window of the data it counts
+// can exist, which is the whole of its warm-up.
+//
+// It is the comparison evaluated at 0, over every thresholdType the CRD admits, so there is no
+// list of names to keep in step:
+//
+//	below T, T > 0           yes   (0 < T); a count cannot be below 0, so T <= 0 never fires
+//	below_or_equal T, T >= 0 yes   (0 <= T)
+//	equal 0                  yes   "no rows" itself
+//	not_equal T, T != 0      yes   (0 != T)
+//	not_between [T, M], T>0  yes   the lower side of the range: a count under T fires
+//	between [T, M]           only when T <= 0 <= M; a range over T > 0 fires on rows that are there
+//	above, above_exclusive   no    an empty window never fires them (above 0 is refused as a tautology)
+//
+// between with a positive lower bound is NOT an absence alert: it fires inside the range, and an
+// empty window is outside it, so a fresh Alert is not true by construction. An aggregated alert
+// is never one (it opens no incident at all). Mirrors the controller's Exceeds at 0, and a test
+// holds the two together.
+func (mg *Alert) Absence() bool {
+	t := mg.Spec.Threshold
+	if t == "" {
+		t = "1" // the controller's default threshold
+	}
+	lo, err := t.Float64()
+	if err != nil {
+		return false
+	}
+	switch strings.ToLower(mg.Spec.ThresholdType) {
+	case "below":
+		return 0 < lo
+	case "below_or_equal":
+		return 0 <= lo
+	case "equal":
+		return lo == 0
+	case "not_equal":
+		return lo != 0
+	case "not_between":
+		hi, err := mg.Spec.ThresholdMax.Float64()
+		return err == nil && (0 < lo || 0 > hi)
+	case "between":
+		hi, err := mg.Spec.ThresholdMax.Float64()
+		return err == nil && lo <= 0 && 0 <= hi
+	}
+	return false
+}
+
+// WarmupSpan is how long an absence alert is warming up: one full evaluation span, interval x
+// consecutive windows (HyperDX needs that many consecutive intervals before it fires).
+func (mg *Alert) WarmupSpan() time.Duration {
+	return mg.IntervalDuration() * time.Duration(mg.Windows())
+}
+
+// WarmupAnchor is the instant the warm-up counts from: status.firstSyncedAt; for an Alert that
+// has a hyperdxAlertId and no firstSyncedAt (it was synced before the field existed), its
+// creationTimestamp; none (false) for an Alert not yet synced.
+func (mg *Alert) WarmupAnchor() (time.Time, bool) {
+	switch {
+	case mg.Status.FirstSyncedAt != nil:
+		return mg.Status.FirstSyncedAt.Time, true
+	case mg.Status.HyperdxAlertID != "":
+		return mg.CreationTimestamp.Time, true
+	}
+	return time.Time{}, false
+}
+
+// WarmingUntil is when the warm-up of an absence alert ends, rounded up to the second, and false
+// when the Alert is not an absence alert or is not synced yet.
+func (mg *Alert) WarmingUntil() (time.Time, bool) {
+	if !mg.Absence() {
+		return time.Time{}, false
+	}
+	anchor, ok := mg.WarmupAnchor()
+	if !ok {
+		return time.Time{}, false
+	}
+	t := anchor.Add(mg.WarmupSpan())
+	if r := t.Truncate(time.Second); r.Before(t) {
+		t = r.Add(time.Second)
+	}
+	return t, true
 }
 
 // IntervalDuration is spec.interval as a duration; the CRD's default, 5m, when it is empty.
@@ -516,6 +630,12 @@ func (mg *Alert) SuppressionAt(home string, now time.Time, windows []Maintenance
 		s.Until = &until
 	}
 	return s
+}
+
+// warmingAt says the Alert is an absence alert still inside its warm-up at now.
+func warmingAt(mg *Alert, now time.Time) bool {
+	until, ok := mg.WarmingUntil()
+	return ok && now.Before(until)
 }
 
 // IgnoresMaintenance says the Alert's maintenancePolicy is Ignore.

@@ -383,6 +383,17 @@ spec:
                     at:
                       type: string
                       format: date-time
+                firstSyncedAt:
+                  type: string
+                  format: date-time
+                  description: >
+                    When the Alert was first synced to HyperDX, to the second: the anchor of the
+                    warm-up of an absence alert (OpensIncidents reason WarmingUp), which lasts one
+                    evaluation span, interval times consecutiveWindows. Set once, in the status write
+                    in which hyperdxAlertId is first obtained, and never moved again, not when the
+                    HyperDX alert is recreated. An Alert that already had a hyperdxAlertId before the
+                    field existed gets its metadata.creationTimestamp, so an upgrade does not put it
+                    back into warm-up.
                 suppressedBy:
                   type: object
                   required: [window]

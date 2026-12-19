@@ -251,6 +251,26 @@ no window, and its firing opens its incident. `Suppress` is what an Alert that s
   restarted and read windows, when the kind appears (so the provider restarts once when the CRD chart is first installed after it). Alerts with `maintenancePolicy: Ignore` do not
   carry it.
 
+## A new absence alert warms up
+
+An alert whose firing means too few rows is true by construction on a fresh install: its first
+windows reach back to a time when the rows it counts could not exist, and HyperDX reads a window
+with no rows as 0. So an **absence alert** opens no incident until one full evaluation span,
+`spec.interval` times `spec.consecutiveWindows` (1 when unset), has passed since the Alert was first
+synced to HyperDX (`status.firstSyncedAt`). It is the comparison that decides, evaluated at 0:
+`below` a positive threshold, `below_or_equal` a non-negative one, `equal 0`, `not_equal` a
+non-zero one, `not_between` whose lower bound is above 0, and `between` only when its range
+contains 0. `above` and `above_exclusive` alerts, and a `between` over a positive range (it fires
+on rows that are there), are not absence alerts and are unchanged.
+
+While it warms up, the `OpensIncidents` condition is `False`, reason `WarmingUp`, and its message
+names until when (rounded up to the second). The firing is not hidden: `status.state` mirrors
+HyperDX, and a firing is logged, but no incident opens. `MaintenanceWindow` comes before it in
+precedence, `AggregatedValue` and `Paused` before both. Nothing is armed by a healthy sample: a
+component that never comes up fires, and opens its incident, once the span has passed. The anchor
+is set once and never moves, not when the HyperDX alert is recreated; an Alert that was synced
+before the field existed gets its `metadata.creationTimestamp`, so an upgrade does not warm it up.
+
 ## Who can see alerts
 
 The portal reads `Alert` CRs with the signed-in user's own token. The chart ships the ClusterRole
