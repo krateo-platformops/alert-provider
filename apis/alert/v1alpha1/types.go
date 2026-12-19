@@ -337,7 +337,8 @@ type ActiveSuppression struct {
 	// Window is the name of the MaintenanceWindow.
 	Window string `json:"window"`
 	// Until is the window's end, plus its settle period, plus the Alert's interval: the moment
-	// this Alert stops being suppressed by it (RFC 3339). Absent while the window is open.
+	// this Alert stops being suppressed by it (RFC 3339), rounded up to the second. Absent while
+	// the window is open.
 	// +optional
 	Until *metav1.Time `json:"until,omitempty"`
 }
@@ -505,7 +506,13 @@ func (mg *Alert) SuppressionAt(home string, now time.Time, windows []Maintenance
 	w := mg.SuppressedBy(now, windows)
 	s := &ActiveSuppression{Window: w.Name}
 	if end, closed := w.EffectiveEnd(); closed {
-		until := metav1.NewTime(end.Add(mg.IntervalDuration()).Truncate(time.Second))
+		// Rounded up to the second, never down: until is not earlier than the moment the
+		// suppression really ends (a second-aligned end stays exact).
+		t := end.Add(mg.IntervalDuration())
+		if r := t.Truncate(time.Second); r.Before(t) {
+			t = r.Add(time.Second)
+		}
+		until := metav1.NewTime(t)
 		s.Until = &until
 	}
 	return s

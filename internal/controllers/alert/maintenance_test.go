@@ -705,3 +705,28 @@ func TestSuppressedByWritesNothingOnAQuietPass(t *testing.T) {
 		t.Fatal("control: moving the end changed nothing")
 	}
 }
+
+// until is rounded UP to the second, so it is never earlier than the moment the suppression really
+// ends: a settle of 1.5 s puts the true end 1.5 s after the end, and until the next whole second.
+// A second-aligned end stays exact (the control, and every other test of the field).
+func TestSuppressedByUntilIsRoundedUpToTheSecond(t *testing.T) {
+	now := clockAt(4, 0, 0)
+	h, _ := maintained(t, &now)
+	h.declare(declared(nightly, clockAt(2, 0, 0), timePtr(clockAt(7, 0, 0)), 1500*time.Millisecond))
+	h.raise()
+	h.pass(1)
+	// end 07:00:00 + 1.5 s + 5 m = 07:05:01.5: suppressed until then, so until is 07:05:02
+	eq(t, "until", suppressedBy(h.get(quiet)), [2]string{nightly, "07:05:02"})
+	now = clockAt(7, 5, 1).Add(200 * time.Millisecond)
+	h.pass(1)
+	eq(t, "still suppressed just before the true end", incidentsOf(t, h.get(quiet)).Reason, v1alpha1.ReasonMaintenanceWindow)
+	if u := h.get(quiet).Status.SuppressedBy.Until.Time; u.Before(now) {
+		t.Fatalf("until %s is earlier than a moment the Alert is still suppressed (%s)", u, now)
+	}
+	// control: a whole-second settle is exact
+	h.editWindow(nightly, func(w *v1alpha1.MaintenanceWindow) {})
+	w2 := declared("exact", clockAt(2, 0, 0), timePtr(clockAt(8, 0, 0)), 2*time.Second)
+	h.declare(w2)
+	h.pass(1)
+	eq(t, "exact", suppressedBy(h.get(quiet)), [2]string{"exact", "08:05:02"})
+}
