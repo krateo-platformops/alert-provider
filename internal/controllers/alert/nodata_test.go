@@ -2,10 +2,13 @@ package alert
 
 import (
 	"encoding/json"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/krateo-platformops/alert-provider/apis/alert/v1alpha1"
 	"github.com/krateo-platformops/alert-provider/internal/hyperdx/hyperdxtest"
@@ -329,4 +332,79 @@ func TestAnUpgradedHyperDXIsRewrittenAndABlipKeepsTheVersion(t *testing.T) {
 	h.pass(2)
 	eq(t, "blip: no writes", nonWebhookWrites(h.api), []hyperdxtest.Write{})
 	eq(t, "blip: still the shortfall", h.byName()["disk-headroom"]["thresholdType"], "above_exclusive")
+}
+
+// pinEWS sets the EmptyWindowSafe transition time of the Alert to a fixed past instant, so that a
+// re-stamp to now is visible.
+func pinEWS(t *testing.T, h *harness) metav1.Time {
+	t.Helper()
+	past := metav1.NewTime(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
+	h.editStatus("disk-headroom", func(s *v1alpha1.AlertStatus) {
+		for i := range s.Conditions {
+			if s.Conditions[i].Type == v1alpha1.TypeEmptyWindowSafe {
+				s.Conditions[i].LastTransitionTime = past
+			}
+		}
+	})
+	if got := h.get("disk-headroom").Status.GetCondition(v1alpha1.TypeEmptyWindowSafe).LastTransitionTime; !got.Equal(&past) {
+		t.Fatal("the transition time was not pinned")
+	}
+	return past
+}
+
+// A pass that finds EmptyWindowSafe unchanged leaves its lastTransitionTime, and writes nothing to
+// the status: the whole status stays as it was.
+func TestEmptyWindowSafeKeepsItsTransitionTimeWhileUnchanged(t *testing.T) {
+	for _, v := range []string{"2.46.0", "2.35.0"} {
+		t.Run(v, func(t *testing.T) {
+			h := diskHarness(t, v)
+			h.pass(2)
+			past := pinEWS(t, h)
+			before := h.status("disk-headroom")
+			h.pass(3)
+			got := h.get("disk-headroom").Status.GetCondition(v1alpha1.TypeEmptyWindowSafe).LastTransitionTime
+			if !got.Equal(&past) {
+				t.Fatalf("the transition time moved from %v to %v", past, got)
+			}
+			if after := h.status("disk-headroom"); !reflect.DeepEqual(after, before) {
+				t.Fatalf("a quiet pass changed the status:\n before %+v\n after  %+v", before, after)
+			}
+		})
+	}
+}
+
+// A real change gets a new transition time, with the new status and reason.
+func TestEmptyWindowSafeGetsANewTransitionTimeWhenItChanges(t *testing.T) {
+	h := diskHarness(t, "")
+	h.api.NoVersion = true
+	h.pass(2)
+	status, reason := h.emptyWindowSafe()
+	eq(t, "control status", status, "False")
+	eq(t, "control reason", reason, "HyperDXVersionUnknown")
+	past := pinEWS(t, h)
+
+	h.api.NoVersion = false
+	h.api.Version = "2.46.0"
+	h.conn.verAt = time.Time{}
+	h.pass(2)
+	status, reason = h.emptyWindowSafe()
+	eq(t, "status", status, "True")
+	eq(t, "reason", reason, "ShortfallEvaluated")
+	if got := h.get("disk-headroom").Status.GetCondition(v1alpha1.TypeEmptyWindowSafe).LastTransitionTime; got.Equal(&past) || got.Before(&past) {
+		t.Errorf("the transition time stayed at %v after a real change", got)
+	}
+}
+
+// An Alert that stops qualifying loses the condition; one kept in place would be stale.
+func TestEmptyWindowSafeGoesWhenTheAlertStopsQualifying(t *testing.T) {
+	h := diskHarness(t, "2.46.0")
+	h.pass(2)
+	if c := h.get("disk-headroom").Status.GetCondition(v1alpha1.TypeEmptyWindowSafe); c.Reason == "" {
+		t.Fatal("control: the below alert carries no condition")
+	}
+	h.edit("disk-headroom", func(a *v1alpha1.Alert) { a.Spec.ThresholdType, a.Spec.Threshold = "above", "6" })
+	h.pass(2)
+	if c := h.get("disk-headroom").Status.GetCondition(v1alpha1.TypeEmptyWindowSafe); c.Reason != "" {
+		t.Errorf("an above alert keeps %s", c.Reason)
+	}
 }
