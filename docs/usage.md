@@ -132,6 +132,14 @@ spec:
   It groups a gauge, or a sum with any aggregation but `increase`. Grouped `increase` and grouped
   histograms are refused for now (see [Grouped alerts](overview.md#grouped-alerts)).
 
+## A silent analysis is bounded
+
+An incident's root-cause analysis is one call to the analysis agent. `config.analysisTimeout` (a Go duration, default `30m`) bounds each such call. A call that runs past it is cancelled and counts as a transient failure, like a refused connection or a 5xx: it is retried `config.analysisRetries` times (2 by default), waiting `config.analysisRetryDelay` seconds before the first retry and twice as long before each next one. When the retries are used up the incident is closed as a failed analysis, its `status.error` says `timed out after <d>`, and the analysis slot is free for the next incident.
+
+The retry line in the provider's log says why the call failed: `connection refused`, `DNS lookup failed`, `HTTP status <code>`, `timed out after <d>`, an empty answer, or an answer that was only the model's error. It never carries the prompt or the answer.
+
+Raise the value when the model is slow (a CPU-only model can take longer than 30 minutes). `"0"` removes the bound: an agent that never answers then keeps its incident `Analyzing`, holding a slot, until the provider restarts. Quote it in a values file, or pass `--set-string config.analysisTimeout=0`.
+
 ## Pause an alert
 
 `krateo.io/paused: "true"` on an `Alert` skips its firings: no incident opens, so no comparison

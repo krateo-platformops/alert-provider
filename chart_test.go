@@ -215,9 +215,9 @@ func TestTheRCAConcurrencyAndRetriesReachTheDeployment(t *testing.T) {
 		set  []string
 		want map[string]string
 	}{
-		{nil, map[string]string{"MAX_CONCURRENT_ANALYSES": "2", "ANALYSIS_RETRIES": "2", "ANALYSIS_RETRY_DELAY": "120"}},
-		{[]string{"--set", "config.maxConcurrentAnalyses=4,config.analysisRetries=5,config.analysisRetryDelay=30"},
-			map[string]string{"MAX_CONCURRENT_ANALYSES": "4", "ANALYSIS_RETRIES": "5", "ANALYSIS_RETRY_DELAY": "30"}},
+		{nil, map[string]string{"MAX_CONCURRENT_ANALYSES": "2", "ANALYSIS_RETRIES": "2", "ANALYSIS_RETRY_DELAY": "120", "ANALYSIS_TIMEOUT": "30m"}},
+		{[]string{"--set", "config.maxConcurrentAnalyses=4,config.analysisRetries=5,config.analysisRetryDelay=30", "--set-string", "config.analysisTimeout=0"},
+			map[string]string{"MAX_CONCURRENT_ANALYSES": "4", "ANALYSIS_RETRIES": "5", "ANALYSIS_RETRY_DELAY": "30", "ANALYSIS_TIMEOUT": "0"}},
 	} {
 		dep, _ := render(t, c.set...)
 		got := map[string]string{}

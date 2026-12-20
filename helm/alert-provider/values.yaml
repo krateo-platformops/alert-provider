@@ -53,6 +53,13 @@ config:
   analysisRetries: 2
   # Seconds before the first retry; each next retry waits twice as long.
   analysisRetryDelay: 120
+  # Go duration (e.g. 30m, 2h) that bounds ONE analysis call, each retry on its own. A call that
+  # runs past it is cancelled and counts as a transient failure ("timed out after <d>"): it is
+  # retried analysisRetries times, and when those are used up the incident is closed as a failed
+  # analysis and its slot is free. Raise it for a slow model; "0" disables the bound, so a silent
+  # agent keeps its incident Analyzing and its slot until the provider restarts. This is not
+  # A2A's idle read timeout, which ends a stream that goes quiet.
+  analysisTimeout: 30m
   # Intra-service auth (Option A). Base URL of the authn service. When set, the handler exchanges its
   # projected SA token (audience "authn") at <authnUrl>/serviceaccount/login for a Krateo JWT and
   # presents it on the A2A calls (the RCA and the comparisons), so the gated agents accept them; a

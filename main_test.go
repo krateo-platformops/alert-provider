@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -273,5 +274,26 @@ func TestRunStartsTheManagerOnlyThroughStartProvider(t *testing.T) {
 	}
 	if calls[".Start"] != 0 {
 		t.Errorf("main.go starts something itself (%d .Start calls): only startProvider starts the manager", calls[".Start"])
+	}
+}
+
+// A malformed ANALYSIS_TIMEOUT stops the process at start, as the other durations do; "0" and a
+// duration are accepted.
+func TestABadAnalysisTimeoutStopsTheProcess(t *testing.T) {
+	if os.Getenv("BE_BAD_TIMEOUT") == "1" {
+		envDuration("ANALYSIS_TIMEOUT", "30m")
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=TestABadAnalysisTimeoutStopsTheProcess")
+	cmd.Env = append(os.Environ(), "BE_BAD_TIMEOUT=1", "ANALYSIS_TIMEOUT=soon")
+	out, err := cmd.CombinedOutput()
+	if ee, ok := err.(*exec.ExitError); !ok || ee.ExitCode() != 1 || !strings.Contains(string(out), "ANALYSIS_TIMEOUT") {
+		t.Fatalf("err=%v out=%s", err, out)
+	}
+	for in, want := range map[string]time.Duration{"0": 0, "0s": 0, "45m": 45 * time.Minute} {
+		t.Setenv("ANALYSIS_TIMEOUT", in)
+		if d := envDuration("ANALYSIS_TIMEOUT", "30m"); d != want {
+			t.Errorf("%q = %s, want %s", in, d, want)
+		}
 	}
 }

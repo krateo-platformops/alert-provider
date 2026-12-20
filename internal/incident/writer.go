@@ -175,6 +175,9 @@ type Config struct {
 	// incident stays Analyzing meanwhile.
 	AnalysisRetries    int
 	AnalysisRetryDelay time.Duration
+	// AnalysisTimeout bounds ONE analysis call (each attempt, each correction turn), not the retry
+	// loop. A call it cuts is a transient failure ("timed out after <d>"). 0 sets no bound.
+	AnalysisTimeout time.Duration
 	// NoAgent says there is no analysis agent to call. Every alert is then handled as one a person
 	// analyses (AnalysisHuman): one open incident per alert takes its firings, no model is called,
 	// and no reanalysis runs. Its incidents do not carry LabelAnalysis, so once there is an agent
@@ -1179,7 +1182,7 @@ func (w *Writer) RunAnalysis(ctx context.Context, ns, name, prompt, key string) 
 		}
 	}
 	if r.transient != "" {
-		span.SetStatus(codes.Error, r.transient) // e.g. "the call failed"; the A2A client span has the error
+		span.SetStatus(codes.Error, r.transient) // e.g. "connection refused"; the A2A client span has the error
 	}
 	turns := 0
 	for ; turns < correctionTurns && !r.unconfined && r.transient == "" && len(r.correct) > 0; turns++ {
@@ -1222,9 +1225,9 @@ func (w *Writer) RunAnalysis(ctx context.Context, ns, name, prompt, key string) 
 	log.Info(fmt.Sprintf("[ok] incident %s/%s: analysis written (howToFix=yes)", ns, name))
 }
 
-// ask is one call to the analysis agent for an incident in ns. The home namespace's is the plain
+// askOnce is one call to the analysis agent for an incident in ns. The home namespace's is the plain
 // call; a tenant's is confined to ns, and fails with ErrNotConfined where it cannot be.
-func (w *Writer) ask(ctx context.Context, ns, prompt, contextID string) (string, []report.ToolResult, error) {
+func (w *Writer) askOnce(ctx context.Context, ns, prompt, contextID string) (string, []report.ToolResult, error) {
 	if ns == w.cfg.Namespace {
 		return w.analyze(ctx, prompt, contextID)
 	}
@@ -1271,8 +1274,17 @@ func (w *Writer) analysis(ctx context.Context, ns, name, prompt, contextID strin
 		return result{st: map[string]any{}, unconfined: true, contextID: contextID}
 	}
 	if err != nil { // a failed RCA still writes why
-		return result{st: map[string]any{"error": "The analysis failed: " + pyfmt.Cut(err.Error(), 500)},
-			transient: "the call failed", contextID: contextID}
+		reason := failureReason(err)
+		msg := pyfmt.Cut(err.Error(), 500)
+		if ctx.Err() != nil { // a shutdown, not a failure of the call
+			reason = "the call failed"
+		}
+		var to *errTimedOut
+		if errors.As(err, &to) {
+			msg = reason
+		}
+		return result{st: map[string]any{"error": "The analysis failed: " + msg},
+			transient: reason, contextID: contextID}
 	}
 	log := logging.WithContext(w.log, ctx)
 	log.Info(fmt.Sprintf("[a2a] %s/%s: %d chars, %d tool results", ns, name, pyfmt.Len(raw), len(ledger)))
@@ -1366,7 +1378,7 @@ func parsed(prose string, v2 map[string]any, fixProblems []string, served *scrip
 	case len(v2) == 0:
 		st["error"] = "The analysis returned no structured block, so the incident has no scripts to check or fix it."
 		if strings.HasPrefix(pyfmt.Strip(prose), llmError) {
-			return result{st: st, transient: "the model call failed"}
+			return result{st: st, transient: "the answer was only the model's error"}
 		}
 		return result{st: st, correct: []string{"the answer has no ```json block, so it gives no scripts."}}
 	}

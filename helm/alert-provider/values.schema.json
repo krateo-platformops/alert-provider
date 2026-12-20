@@ -144,6 +144,13 @@
           "description": "Seconds before the first RCA retry; each next retry waits twice as long.",
           "default": 120
         },
+        "analysisTimeout": {
+          "type": "string",
+          "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$",
+          "title": "RCA call timeout",
+          "description": "Go duration (e.g. 30m, 2h) that bounds one analysis call. A call past it is cancelled and is a transient failure (\"timed out after <d>\"), retried analysisRetries times; then the incident is closed as a failed analysis and the slot is freed. \"0\" disables the bound.",
+          "default": "30m"
+        },
         "authnUrl": {
           "type": "string",
           "title": "authn base URL (intra-service auth)",
