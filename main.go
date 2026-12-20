@@ -165,6 +165,7 @@ func run(log logging.Logger) error {
 		CoverWindow:           envDuration("INCIDENT_COVER_WINDOW", "24h"),
 		AnalysisRetries:       envInt("ANALYSIS_RETRIES", 2, 0),
 		AnalysisRetryDelay:    time.Duration(envInt("ANALYSIS_RETRY_DELAY", 120, 1)) * time.Second,
+		AnalysisTimeout:       envDuration("ANALYSIS_TIMEOUT", "30m"),
 		NoAgent:               a2a.URL == "",
 		TenantTools:           envList("TENANT_ANALYSIS_TOOLS"),
 	}

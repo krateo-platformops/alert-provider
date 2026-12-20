@@ -248,6 +248,9 @@ spec:
               value: {{ .Values.config.analysisRetries | quote }}
             - name: ANALYSIS_RETRY_DELAY
               value: {{ .Values.config.analysisRetryDelay | quote }}
+            # A Go duration: bounds one analysis call; "0" sets no bound.
+            - name: ANALYSIS_TIMEOUT
+              value: {{ .Values.config.analysisTimeout | quote }}
             # Intra-service auth (Option A): when set, the handler exchanges the projected SA token
             # (audience "authn", mounted below) at <authnUrl>/serviceaccount/login for a Krateo JWT and
             # presents it on the A2A calls (the RCA and the comparisons), so the gated agents accept them.

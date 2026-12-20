@@ -359,7 +359,10 @@ state but `Resolved` and `Closed`. For each firing, the incident writer (`intern
 - An RCA that failed transiently (the call failed, the answer was empty, or it was only
   kagent's `LLM error:`) runs again `config.analysisRetries` (2) times, `config.analysisRetryDelay`
   (120 s) after the first failure and twice as long after each next one, each on a kagent thread
-  of its own. The incident stays `Analyzing` meanwhile.
+  of its own. The incident stays `Analyzing` meanwhile. One call is bounded by
+  `config.analysisTimeout` (30 m; `0` disables it): a call past it is such a failure too, and the
+  retry line and the failed analysis's `status.error` name the reason (`connection refused`,
+  `HTTP status 503`, `timed out after 30m0s`, an empty answer).
 - An answer without scripts that can run (no `json` block, a `howToFix` the parser drops, or
   scripts the [script checks](#script-checks) refuse) goes back to the agent once, on the same
   kagent thread, with what is wrong with it, and the corrected answer is checked the same way. A

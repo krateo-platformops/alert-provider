@@ -21,6 +21,7 @@ timestamp: 2026-08-20T00:00:00Z
 | `config.maxConcurrentAnalyses` | `2` | how many RCAs run at once; more wait, `Analyzing`, for a free slot (`MAX_CONCURRENT_ANALYSES`) |
 | `config.analysisRetries` | `2` | how many more times an RCA that failed transiently runs |
 | `config.analysisRetryDelay` | `120` | seconds before the first RCA retry; each next one waits twice as long |
+| `config.analysisTimeout` | `30m` | Go duration that bounds one RCA call (`ANALYSIS_TIMEOUT`); a call past it is a transient failure, retried like any other, then the incident is closed as a failed analysis. `"0"` disables it |
 | `config.authnUrl` | `""` | authn, for the service JWT on both A2A calls; empty = unauthenticated |
 | `config.reconcileInterval` | `60` | seconds between reconciler passes; each pass that finds an alert ALERT is one firing |
 | `crdReaderGroups` | `[]` | groups granted `get` on `customresourcedefinitions/alerts.observability.krateo.io` only (the alert edit drawer's read); empty renders nothing |
