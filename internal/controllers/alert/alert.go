@@ -487,12 +487,19 @@ func (e *external) fields(a *v1alpha1.Alert) hyperdx.AlertFields {
 func (e *external) describe(a *v1alpha1.Alert) {
 	describe(e.home, a, e.maint)
 	unread := e.maint.unread != "" && !a.IgnoresMaintenance()
+	// EmptyWindowSafe is kept while the Alert qualifies, for the same reason: SetConditions
+	// compares type, status, reason and message, so an unchanged condition keeps its
+	// lastTransitionTime and a pass writes nothing.
+	qualifies := a.IsMetric() && a.Spec.Ratio == nil
+	if qualifies {
+		_, _, _, qualifies = Shortfall(threshold(a.Spec), a.Spec.ThresholdType)
+	}
 	kept := a.Status.Conditions[:0:0]
 	for _, c := range a.Status.Conditions {
 		// MaintenanceWindowsRead is kept while it holds, so that SetConditions finds it unchanged
 		// and leaves its lastTransitionTime: a pass in that state writes nothing. It goes when
 		// the windows can be read again.
-		if c.Type == v1alpha1.TypeEmptyWindowSafe || (c.Type == v1alpha1.TypeMaintenanceWindowsRead && !unread) {
+		if (c.Type == v1alpha1.TypeEmptyWindowSafe && !qualifies) || (c.Type == v1alpha1.TypeMaintenanceWindowsRead && !unread) {
 			continue
 		}
 		kept = append(kept, c)
@@ -509,10 +516,7 @@ func (e *external) describe(a *v1alpha1.Alert) {
 		a.SetConditions(prv1.Condition{Type: v1alpha1.TypeMaintenanceWindowsRead, Status: metav1.ConditionFalse,
 			LastTransitionTime: metav1.Now(), Reason: u, Message: msg})
 	}
-	if !a.IsMetric() || a.Spec.Ratio != nil {
-		return
-	}
-	if _, _, _, ok := Shortfall(threshold(a.Spec), a.Spec.ThresholdType); !ok {
+	if !qualifies {
 		return
 	}
 	c := prv1.Condition{Type: v1alpha1.TypeEmptyWindowSafe, Status: metav1.ConditionTrue, LastTransitionTime: metav1.Now(),
