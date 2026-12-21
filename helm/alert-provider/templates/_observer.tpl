@@ -19,7 +19,7 @@ every entry as written.
 {{- if and (not $resources) (not $urls) -}}{{- $problems = append $problems (printf "extraRules[%d] names no resources and no nonResourceURLs (an empty rule)" $i) -}}{{- end -}}
 {{- if and $resources (not $groups) -}}{{- $problems = append $problems (printf "extraRules[%d] names resources but no apiGroups" $i) -}}{{- end -}}
 {{- if has "*" $groups -}}{{- $problems = append $problems (printf "extraRules[%d] covers every API group (apiGroups \"*\")" $i) -}}{{- end -}}
-{{- if has "*" $urls -}}{{- $problems = append $problems (printf "extraRules[%d] covers every non-resource URL (\"*\")" $i) -}}{{- end -}}
+{{- range $urls -}}{{- if and (hasSuffix "*" .) (has (trimSuffix "*" .) (list "" "/")) -}}{{- $problems = append $problems (printf "extraRules[%d] covers every non-resource URL (%q)" $i .) -}}{{- end -}}{{- end -}}
 {{- if $r.resourceNames -}}{{- $problems = append $problems (printf "extraRules[%d] is limited by resourceNames" $i) -}}{{- end -}}
 {{- range $verbs -}}{{- if not (has . $readOnly) -}}{{- $problems = append $problems (printf "extraRules[%d] grants the verb %q, and this identity is read-only (get, list, watch)" $i .) -}}{{- end -}}{{- end -}}
 {{- if $coreish -}}

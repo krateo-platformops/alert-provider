@@ -320,6 +320,8 @@ func TestTheObserverRefusesSensitiveExtraRules(t *testing.T) {
 		{"wildcard verb", `[{"apiGroups":["x"],"resources":["y"],"verbs":["*"]}]`, `verb "*"`},
 		{"a write verb", `[{"apiGroups":["x"],"resources":["y"],"verbs":["get","patch"]}]`, `verb "patch"`},
 		{"every non-resource URL", `[{"nonResourceURLs":["*"],"verbs":["get"]}]`, "non-resource URL"},
+		{"every non-resource URL, as a prefix", `[{"nonResourceURLs":["/*"],"verbs":["get"]}]`, "non-resource URL"},
+		{"one URL among narrow ones", `[{"nonResourceURLs":["/healthz","/*"],"verbs":["get"]}]`, "non-resource URL"},
 		{"resourceNames", `[{"apiGroups":[""],"resources":["configmaps"],"resourceNames":["a"],"verbs":["get"]}]`, "resourceNames"},
 		{"an empty rule", `[{}]`, "empty rule"},
 		{"no verbs", `[{"apiGroups":["x"],"resources":["y"]}]`, "no verbs"},
@@ -345,6 +347,7 @@ func TestTheObserverExtraRulesGuardAdmitsReadsAndTheSwitchLiftsIt(t *testing.T) 
 		`[{"apiGroups":["helm.example.io"],"resources":["releases"],"verbs":["get","list","watch"]}]`,
 		`[{"apiGroups":["argoproj.io"],"resources":["*"],"verbs":["get","list"]}]`,
 		`[{"nonResourceURLs":["/healthz"],"verbs":["get"]}]`,
+		`[{"nonResourceURLs":["/healthz/*"],"verbs":["get"]}]`,
 		`[{"apiGroups":[""],"resources":["configmaps/status"],"verbs":["get"]}]`,
 	} {
 		if _, _, err := renderRBAC(t, "--set-json", "observer.extraRules="+rules); err != nil {
