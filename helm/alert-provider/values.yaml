@@ -169,3 +169,8 @@ observer:
   # reads (Helm keeps a release in a Secret) in one namespace, as a Role rather than here, see
   # docs/configuration.md: this field takes ClusterRole rules, which are cluster-wide.
   extraRules: []
+  # While false, an extraRules entry is refused at render when it covers Secrets, a session, proxy
+  # or token subresource (pods/exec, */proxy, serviceaccounts/token ...), every API group, the core
+  # group's "*", every non-resource URL, a verb other than get, list and watch, or is limited by
+  # resourceNames. The message names the entry. Set true to render extraRules as written.
+  allowSensitiveRules: false

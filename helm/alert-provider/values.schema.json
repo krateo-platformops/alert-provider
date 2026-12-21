@@ -232,6 +232,11 @@
           "uniqueItems": true,
           "items": {"type": "string", "minLength": 1, "pattern": "^[^*]+$"}
         },
+        "allowSensitiveRules": {
+          "type": "boolean",
+          "title": "Allow sensitive extra rules",
+          "description": "While false, the render refuses an extraRules entry that covers Secrets, a session, proxy or token subresource, every API group, the core group's wildcard, every non-resource URL, a verb other than get, list and watch, or that is limited by resourceNames. True renders extraRules as written."
+        },
         "extraRules": {
           "type": "array",
           "title": "Extra rules",

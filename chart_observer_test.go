@@ -294,3 +294,69 @@ func TestTheSchemaFitsASparseObserver(t *testing.T) {
 	}
 	walk("observer", schema["properties"].(map[string]any)["observer"])
 }
+
+// extraRules cannot hand back by accident what the default role leaves out: while
+// observer.allowSensitiveRules is false the render refuses an entry for what it COVERS under RBAC
+// semantics, names the entry and what it covers, and says to set the switch.
+// MUTATION: removing the guard include in the template, or "*/exec" from its session forms, fails this.
+func TestTheObserverRefusesSensitiveExtraRules(t *testing.T) {
+	for _, c := range []struct{ name, rules, covers string }{
+		{"secrets", `[{"apiGroups":[""],"resources":["secrets"],"verbs":["get"]}]`, "covers secrets"},
+		{"secrets subresources", `[{"apiGroups":[""],"resources":["secrets/*"],"verbs":["get"]}]`, "covers secrets"},
+		{"every resource of every group", `[{"apiGroups":["*"],"resources":["*"],"verbs":["get"]}]`, "every API group"},
+		{"every resource, core", `[{"apiGroups":[""],"resources":["*"],"verbs":["get"]}]`, "every resource of the core group"},
+		{"star star, core", `[{"apiGroups":[""],"resources":["*/*"],"verbs":["get"]}]`, "covers secrets"},
+		{"secrets in a mixed group list", `[{"apiGroups":["apps",""],"resources":["secrets"],"verbs":["get"]}]`, "covers secrets"},
+		{"pods/exec", `[{"apiGroups":[""],"resources":["pods/exec"],"verbs":["get"]}]`, "session, proxy or token"},
+		{"pods/attach", `[{"apiGroups":[""],"resources":["pods/attach"],"verbs":["get"]}]`, "session, proxy or token"},
+		{"pods/portforward", `[{"apiGroups":[""],"resources":["pods/portforward"],"verbs":["get"]}]`, "session, proxy or token"},
+		{"pods/proxy", `[{"apiGroups":[""],"resources":["pods/proxy"],"verbs":["get"]}]`, "session, proxy or token"},
+		{"services/proxy", `[{"apiGroups":[""],"resources":["services/proxy"],"verbs":["get"]}]`, "session, proxy or token"},
+		{"nodes/proxy", `[{"apiGroups":[""],"resources":["nodes/proxy"],"verbs":["get"]}]`, "session, proxy or token"},
+		{"serviceaccounts/token", `[{"apiGroups":[""],"resources":["serviceaccounts/token"],"verbs":["get"]}]`, "session, proxy or token"},
+		{"a wildcard resource with a subresource", `[{"apiGroups":[""],"resources":["*/exec"],"verbs":["get"]}]`, "session, proxy or token"},
+		{"every subresource of pods", `[{"apiGroups":[""],"resources":["pods/*"],"verbs":["get"]}]`, "session, proxy or token"},
+		{"wildcard group", `[{"apiGroups":["*"],"resources":["pods"],"verbs":["get"]}]`, "every API group"},
+		{"wildcard verb", `[{"apiGroups":["x"],"resources":["y"],"verbs":["*"]}]`, `verb "*"`},
+		{"a write verb", `[{"apiGroups":["x"],"resources":["y"],"verbs":["get","patch"]}]`, `verb "patch"`},
+		{"every non-resource URL", `[{"nonResourceURLs":["*"],"verbs":["get"]}]`, "non-resource URL"},
+		{"resourceNames", `[{"apiGroups":[""],"resources":["configmaps"],"resourceNames":["a"],"verbs":["get"]}]`, "resourceNames"},
+		{"an empty rule", `[{}]`, "empty rule"},
+		{"no verbs", `[{"apiGroups":["x"],"resources":["y"]}]`, "no verbs"},
+		{"resources without groups", `[{"resources":["y"],"verbs":["get"]}]`, "no apiGroups"},
+		{"the second entry only", `[{"apiGroups":["x"],"resources":["y"],"verbs":["get"]},{"apiGroups":[""],"resources":["secrets"],"verbs":["get"]}]`, "extraRules[1]"},
+	} {
+		_, _, err := renderRBAC(t, "--set-json", "observer.extraRules="+c.rules)
+		if err == nil {
+			t.Errorf("%s: accepted", c.name)
+			continue
+		}
+		for _, want := range []string{"observer.extraRules refused", c.covers, "observer.allowSensitiveRules=true"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("%s: the message lacks %q: %v", c.name, want, err)
+			}
+		}
+	}
+}
+
+// What a read-only extra rule needs is not refused, and the switch renders everything as written.
+func TestTheObserverExtraRulesGuardAdmitsReadsAndTheSwitchLiftsIt(t *testing.T) {
+	for _, rules := range []string{
+		`[{"apiGroups":["helm.example.io"],"resources":["releases"],"verbs":["get","list","watch"]}]`,
+		`[{"apiGroups":["argoproj.io"],"resources":["*"],"verbs":["get","list"]}]`,
+		`[{"nonResourceURLs":["/healthz"],"verbs":["get"]}]`,
+		`[{"apiGroups":[""],"resources":["configmaps/status"],"verbs":["get"]}]`,
+	} {
+		if _, _, err := renderRBAC(t, "--set-json", "observer.extraRules="+rules); err != nil {
+			t.Errorf("%s refused: %v", rules, err)
+		}
+	}
+	got := observerRules(t, "--set", "observer.allowSensitiveRules=true", "--set-json",
+		`observer.extraRules=[{"apiGroups":[""],"resources":["secrets"],"resourceNames":["a"],"verbs":["get","delete"]},{}]`)
+	if !allows(got, "", "secrets", "delete") {
+		t.Error("with the switch on, the rule was not rendered as written")
+	}
+	if _, _, err := renderRBAC(t, "--set-json", `observer.allowSensitiveRules="yes"`); err == nil {
+		t.Error("a non-boolean switch was accepted")
+	}
+}

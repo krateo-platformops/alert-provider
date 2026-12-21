@@ -27,6 +27,7 @@ timestamp: 2026-08-20T00:00:00Z
 | `crdReaderGroups` | `[]` | groups granted `get` on `customresourcedefinitions/alerts.observability.krateo.io` only (the alert edit drawer's read); empty renders nothing |
 | `alertPatcherGroups` | `[]` | groups granted `patch` on `alerts` in the release namespace only (Role + RoleBinding; approving a fix in the portal); empty renders nothing |
 | `observer.apiGroups` | the built-in, Krateo and platform groups listed in `values.yaml` | API groups the analysis reads in full (`get`, `list`, `watch` on every resource); setting it replaces the whole list. See "What the analysis may read" |
+| `observer.allowSensitiveRules` | `false` | lets `extraRules` carry Secrets, sessions, proxies, wildcards, writes and `resourceNames`; refused at render otherwise |
 | `observer.extraRules` | `[]` | raw ClusterRole rules appended as written, for what an installation needs beyond the list |
 | `otel.enabled` | `false` | export OpenTelemetry traces (see Tracing) |
 | `otel.tracesSampler` | `parentbased_always_on` | `OTEL_TRACES_SAMPLER` |
@@ -100,8 +101,18 @@ observer:
       verbs: [get, list, watch]
 ```
 
+`extraRules` is guarded. While `observer.allowSensitiveRules` is false (the default), the render
+refuses an entry that covers Secrets (`secrets`, `secrets/*`, or a wildcard resource, in the core
+group or in `*`), a session, proxy or token subresource (`pods/exec`, `*/proxy`, `pods/*`,
+`serviceaccounts/token` and the like), every API group, the core group's `*`, every non-resource
+URL, any verb other than `get`, `list` and `watch`, or that is limited by `resourceNames`, and an
+empty or incomplete entry. It judges what the entry covers, not how it is spelled. The message names
+the entry and what it covers. Set `observer.allowSensitiveRules: true` to render `extraRules` as
+written.
+
 To let the analysis read Secrets, which includes Helm releases, grant them in the named
-namespaces only, with a Role and RoleBinding of your own, never through `extraRules`:
+namespaces only, with a Role and RoleBinding of your own. That goes around `extraRules`, so it needs
+no switch:
 
 ```yaml
 apiVersion: rbac.authorization.k8s.io/v1

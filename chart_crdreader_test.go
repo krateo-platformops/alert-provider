@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -32,7 +33,7 @@ func renderRBAC(t *testing.T, args ...string) (map[string]rbacv1.ClusterRole, ma
 	_ = os.WriteFile(filepath.Join(dst, "Chart.yaml"), bytes.ReplaceAll(raw, []byte("CHART_VERSION"), []byte("0.0.0")), 0o600)
 	out, err := exec.Command(helm, append([]string{"template", "t", dst, "--namespace", "krateo-system"}, args...)...).CombinedOutput()
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("%w: %s", err, out)
 	}
 	roles, bindings := map[string]rbacv1.ClusterRole{}, map[string]rbacv1.ClusterRoleBinding{}
 	for _, doc := range strings.Split(string(out), "\n---") {

@@ -180,6 +180,7 @@ rules:
     verbs: ["get", "list", "watch"]
 {{- end }}
 {{- with .Values.observer.extraRules }}
+  {{- if not $.Values.observer.allowSensitiveRules }}{{- include "alert-provider.observerGuard" $ }}{{- end }}
   {{- toYaml . | nindent 2 }}
 {{- end }}
 ---
