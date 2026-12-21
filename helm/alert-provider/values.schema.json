@@ -219,6 +219,43 @@
       "uniqueItems": true,
       "items": {"type": "string", "minLength": 1}
     },
+    "observer": {
+      "type": "object",
+      "title": "What the analysis may read",
+      "description": "The ClusterRole krateo-alert-provider-observer, bound to the Group krateo:alert-provider (the identity the root-cause analysis's Kubernetes tool calls run as): get, list and watch on the core group's named resources, on every resource of each group in apiGroups, and on extraRules. Never Secrets, and no exec, attach, portforward, proxy or token subresource, unless extraRules grants it.",
+      "additionalProperties": false,
+      "properties": {
+        "apiGroups": {
+          "type": "array",
+          "title": "API groups read in full",
+          "description": "Replaces the default list. Each group gets resources \"*\" with get, list and watch. The core group is not listed here, and a wildcard is refused: widen with extraRules, on purpose.",
+          "uniqueItems": true,
+          "items": {"type": "string", "minLength": 1, "pattern": "^[^*]+$"}
+        },
+        "allowSensitiveRules": {
+          "type": "boolean",
+          "title": "Allow sensitive extra rules",
+          "description": "While false, the render refuses an extraRules entry that covers Secrets, a session, proxy or token subresource, every API group, the core group's wildcard, every non-resource URL, a verb other than get, list and watch, or that is limited by resourceNames. True renders extraRules as written."
+        },
+        "extraRules": {
+          "type": "array",
+          "title": "Extra rules",
+          "description": "Raw PolicyRules appended to the ClusterRole as written, cluster-wide. Empty by default.",
+          "items": {
+            "type": "object",
+            "description": "A Kubernetes PolicyRule.",
+            "additionalProperties": false,
+            "properties": {
+              "apiGroups": {"type": "array", "items": {"type": "string"}},
+              "resources": {"type": "array", "items": {"type": "string"}},
+              "resourceNames": {"type": "array", "items": {"type": "string"}},
+              "nonResourceURLs": {"type": "array", "items": {"type": "string"}},
+              "verbs": {"type": "array", "items": {"type": "string", "minLength": 1}}
+            }
+          }
+        }
+      }
+    },
     "otel": {
       "type": "object",
       "title": "OpenTelemetry tracing",

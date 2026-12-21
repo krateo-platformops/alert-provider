@@ -237,6 +237,10 @@ home namespace, the release namespace (`NAMESPACE`).
   `krateo-alert-provider-alerts` reads and writes Alerts and their status, reads Metrics and writes
   Events everywhere, and `krateo-alert-provider-incidents` reads and writes Incidents and their
   status everywhere, both bound to the controller's own ServiceAccount.
+- **What the analysis reads.** The RCA's Kubernetes reads run as the Group `krateo:alert-provider`
+  and are limited to the ClusterRole `krateo-alert-provider-observer`: `get`, `list` and `watch`
+  on an explicit list of kinds, never Secrets and never a session or proxy subresource. See
+  [configuration](configuration.md#what-the-analysis-may-read).
 
 ### Confined analysis
 
