@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -11,7 +13,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -295,5 +299,71 @@ func TestABadAnalysisTimeoutStopsTheProcess(t *testing.T) {
 		if d := envDuration("ANALYSIS_TIMEOUT", "30m"); d != want {
 			t.Errorf("%q = %s, want %s", in, d, want)
 		}
+	}
+}
+
+// The analysis call asks for a JWT that outlives ANALYSIS_TIMEOUT, not the one-minute margin, and
+// the comparison call for one that outlives its own timeout.
+func TestTheAnalysisClientAsksForTheAnalysisTimeout(t *testing.T) {
+	life := 10 * time.Minute
+	var mu sync.Mutex
+	n := 0
+	authn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		n++
+		c := n
+		mu.Unlock()
+		enc := base64.RawURLEncoding.EncodeToString
+		claims, _ := json.Marshal(map[string]any{"exp": time.Now().Add(life).Unix()})
+		tok := strings.Join([]string{enc([]byte("h")), enc(claims), enc([]byte(fmt.Sprint("s", c)))}, ".")
+		_ = json.NewEncoder(w).Encode(map[string]string{"accessToken": tok})
+	}))
+	defer authn.Close()
+	f := filepath.Join(t.TempDir(), "sa")
+	if err := os.WriteFile(f, []byte("projected"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	jwt := &incident.ServiceJWT{URL: authn.URL, TokenFile: f, Log: logging.NewNopLogger()}
+	forAnalysis, forCompare := serviceAuth(jwt, 30*time.Minute, time.Minute)
+	ctx := context.Background()
+	forCompare(ctx)
+	forCompare(ctx)
+	mu.Lock()
+	got := n
+	mu.Unlock()
+	if got != 1 {
+		t.Fatalf("the comparison call exchanged %d times, want 1 (a 10m JWT outlives 1m)", got)
+	}
+	forAnalysis(ctx)
+	mu.Lock()
+	got = n
+	mu.Unlock()
+	if got != 2 {
+		t.Fatalf("the analysis call reused a 10m JWT for a 30m call (%d exchanges)", got)
+	}
+}
+
+// run hands the analysis timeout from its Config to serviceAuth, not a constant.
+func TestRunBindsTheAnalysisClientToTheAnalysisTimeout(t *testing.T) {
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "main.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	ast.Inspect(f, func(n ast.Node) bool {
+		c, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		if id, ok := c.Fun.(*ast.Ident); ok && id.Name == "serviceAuth" && len(c.Args) == 3 {
+			a, _ := c.Args[1].(*ast.SelectorExpr)
+			b, _ := c.Args[2].(*ast.Ident)
+			found = a != nil && a.Sel.Name == "AnalysisTimeout" && b != nil && b.Name == "compareTimeout"
+		}
+		return true
+	})
+	if !found {
+		t.Error("run does not call serviceAuth(jwt, <config>.AnalysisTimeout, compareTimeout)")
 	}
 }
