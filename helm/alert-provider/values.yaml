@@ -110,3 +110,62 @@ crdReaderGroups: []
 # approves fixes needs it. Empty (the default) renders nothing. A Role and RoleBinding, never a
 # ClusterRole: tenants' Alerts in their own namespaces stay out of reach.
 alertPatcherGroups: []
+
+# What the root-cause analysis may READ in the cluster. Its Kubernetes tool calls run as the Group
+# krateo:alert-provider (templates/deployment.yaml, ClusterRole krateo-alert-provider-observer),
+# which holds get, list and watch on an explicit list and nothing else. It never reads Secrets,
+# and never opens a session or proxy (pods/exec, pods/attach, pods/portforward, */proxy,
+# serviceaccounts/token). A read outside the list comes back Forbidden, and the analysis records
+# it in missingContext and lowers its confidence; it does not guess.
+#
+# The list is the core group's named resources (fixed in the template), plus every resource of
+# each API group below. Built-in groups first, then the groups of Krateo's own kinds, then the
+# ones its workloads commonly run on. A group is left out when it holds a kind that carries
+# credentials or opens a session: external-secrets generators (generators.external-secrets.io),
+# the installer's own kind (krateo.io), kagent's agents and model providers (api.kagent.dev),
+# agentgateway's backends (agentgateway.dev), break-glass grants (breakglass.krateo.io), and
+# certificate signing (certificates.k8s.io).
+observer:
+  # API groups read in full (resources "*"; get, list, watch). Setting it REPLACES the whole list,
+  # so copy the default and edit it. The core group ("") is not here, and a wildcard is refused.
+  apiGroups:
+    # Kubernetes
+    - apps
+    - batch
+    - autoscaling
+    - policy
+    - networking.k8s.io
+    - rbac.authorization.k8s.io
+    - storage.k8s.io
+    - scheduling.k8s.io
+    - node.k8s.io
+    - discovery.k8s.io
+    - events.k8s.io
+    - coordination.k8s.io
+    - apiextensions.k8s.io
+    - apiregistration.k8s.io
+    - admissionregistration.k8s.io
+    - flowcontrol.apiserver.k8s.io
+    - resource.k8s.io
+    - metrics.k8s.io
+    - snapshot.storage.k8s.io
+    - gateway.networking.k8s.io
+    # Krateo
+    - observability.krateo.io
+    - core.krateo.io
+    - composition.krateo.io
+    - templates.krateo.io
+    - widgets.templates.krateo.io
+    - resourcetrees.krateo.io
+    - eventrouter.krateo.io
+    - events.agentiko.krateo.io
+    # What the platform's workloads run on
+    - cert-manager.io
+    - external-secrets.io
+    - kyverno.io
+    - policies.kyverno.io
+  # Raw PolicyRules appended to the ClusterRole as written, for what a given installation needs
+  # beyond the list: [] by default. Whatever it grants, the analysis can read. Example, Helm release
+  # reads (Helm keeps a release in a Secret) in one namespace, as a Role rather than here, see
+  # docs/configuration.md: this field takes ClusterRole rules, which are cluster-wide.
+  extraRules: []

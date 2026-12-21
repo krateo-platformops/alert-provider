@@ -26,6 +26,8 @@ timestamp: 2026-08-20T00:00:00Z
 | `config.reconcileInterval` | `60` | seconds between reconciler passes; each pass that finds an alert ALERT is one firing |
 | `crdReaderGroups` | `[]` | groups granted `get` on `customresourcedefinitions/alerts.observability.krateo.io` only (the alert edit drawer's read); empty renders nothing |
 | `alertPatcherGroups` | `[]` | groups granted `patch` on `alerts` in the release namespace only (Role + RoleBinding; approving a fix in the portal); empty renders nothing |
+| `observer.apiGroups` | the built-in, Krateo and platform groups listed in `values.yaml` | API groups the analysis reads in full (`get`, `list`, `watch` on every resource); setting it replaces the whole list. See "What the analysis may read" |
+| `observer.extraRules` | `[]` | raw ClusterRole rules appended as written, for what an installation needs beyond the list |
 | `otel.enabled` | `false` | export OpenTelemetry traces (see Tracing) |
 | `otel.tracesSampler` | `parentbased_always_on` | `OTEL_TRACES_SAMPLER` |
 | `otel.serviceName` | `krateo-alert-provider` | `OTEL_SERVICE_NAME`, the spans' `service.name` |
@@ -42,6 +44,85 @@ decides at start whether the MaintenanceWindow kind is served. Started before `a
 it reads no window, says so on every Alert (condition `MaintenanceWindowsRead`) and in its log each
 poll, and exits by itself when the kind appears, to be restarted. No value of the chart is added
 for windows.
+
+## What the analysis may read
+
+The root-cause analysis reads the cluster through the Kubernetes tools of the RCA agent, which run
+as the Group `krateo:alert-provider` (the identity `config.authnUrl` maps the provider's
+ServiceAccount to). The ClusterRole `krateo-alert-provider-observer`, bound to that Group, grants
+`get`, `list` and `watch` on an explicit list and nothing else:
+
+- the core group's named resources: `pods`, `pods/log`, `pods/status`, `services`, `endpoints`,
+  `events`, `configmaps`, `namespaces`, `nodes`, `persistentvolumes`, `persistentvolumeclaims`,
+  `replicationcontrollers`, `resourcequotas`, `limitranges`, `serviceaccounts`, `podtemplates`,
+  `componentstatuses`, and the `status` of those that have one;
+- every resource of each group in `observer.apiGroups`: the Kubernetes groups (apps, batch,
+  networking, rbac, storage, apiextensions, metrics, and the rest of the list in `values.yaml`),
+  Krateo's own kinds (`observability`, `core`, `composition`, `templates`, `widgets.templates`,
+  `resourcetrees`, `eventrouter`, `events.agentiko`), and what the platform's workloads run on
+  (cert-manager, external-secrets, Kyverno);
+- whatever `observer.extraRules` adds.
+
+It grants no `nonResourceURLs`: discovery and the version belong to `system:discovery`, which
+every authenticated caller holds, and no tool of the agent reads any other raw URL.
+
+**Never granted by default:** Secrets, and every subresource that opens a session or carries a
+credential: `pods/exec`, `pods/attach`, `pods/portforward`, `pods/ephemeralcontainers`,
+`pods/proxy`, `nodes/proxy`, `services/proxy`, `serviceaccounts/token`. Groups left out of the
+list because a kind in them carries credentials or opens a session: `generators.external-secrets.io`
+(generator kinds and their state), `krateo.io` (the installer's own kind, whose spec holds the
+platform's values), `api.kagent.dev` (model providers and tool servers, whose headers can be
+inline), `agentgateway.dev` (backends, whose provider keys can be inline), `breakglass.krateo.io`
+(grants) and `certificates.k8s.io`. A ConfigMap, a pod's environment and a composition's values can still
+hold a credential somebody put there in clear; that is not something a role can tell apart.
+
+**What the analysis loses:** it cannot read Helm releases (Helm keeps each one in a Secret), so it
+cannot compare a release's rendered manifest with its chart, and it cannot check a key or a value
+inside a Secret. A Secret that is missing, or lacks a key a pod mounts, still shows in the pod's
+events (`CreateContainerConfigError`, `FailedMount`), and the analysis says so from there. A read
+outside the list comes back Forbidden; the analysis records it in `missingContext` and in its
+retrieval ledger, the evidence policy lowers its confidence to at most 0.4 when a source it
+depended on was denied, and the report carries a degraded-analysis banner. An analysis that could
+not read something must say so; it never fills the gap.
+
+A chart upgrade narrows an existing install: the earlier role granted `get`, `list` and `watch` on
+every resource of every group, Secrets included.
+
+**Widening it, on purpose.** `observer.apiGroups` replaces the list (copy the default and edit it;
+a wildcard is refused). `observer.extraRules` takes ClusterRole rules, so it is cluster-wide. To
+add a group whose kinds are safe to read:
+
+```yaml
+observer:
+  extraRules:
+    - apiGroups: [argoproj.io]
+      resources: [applications, appprojects]
+      verbs: [get, list, watch]
+```
+
+To let the analysis read Secrets, which includes Helm releases, grant them in the named
+namespaces only, with a Role and RoleBinding of your own, never through `extraRules`:
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: { name: alert-provider-observer-secrets, namespace: shop }
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [get, list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: alert-provider-observer-secrets, namespace: shop }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: alert-provider-observer-secrets }
+subjects:
+  - { apiGroup: rbac.authorization.k8s.io, kind: Group, name: "krateo:alert-provider" }
+```
+
+What this exposes: every Secret in `shop`, in clear, to the agent and to the model behind it, and
+into the analysis it writes (a root cause, sources and scripts are stored on the Incident). Secrets
+read this way are not masked by anything in this chart.
 
 Runtime env (set on the Deployment) carries these, plus `A2A_TIMEOUT` (900 s, the longest silence on the RCA stream) and
 `COMPARE_TIMEOUT` (60 s, one comparison). See `helm/alert-provider/templates/deployment.yaml`.

@@ -132,37 +132,56 @@ subjects:
     name: krateo-alert-provider
     namespace: krateo-system
 ---
-# The cluster-wide READ of the analyzer identity, group krateo:alert-provider: the RCA's k8s
-# tool calls. The namespaced Role above covers the pod's own writes (incidents, the seeded alerts,
+# The read of the analyzer identity, group krateo:alert-provider: the RCA's k8s tool calls, on an
+# explicit list (see the rules). The namespaced Role above covers the pod's own writes (incidents, the seeded alerts,
 # the hyperdx-token Secret), krateo-alert-provider-alerts the Alerts of every namespace.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
   name: krateo-alert-provider-observer
 rules:
-  # CLUSTER-WIDE READ. The RCA is asked to explain arbitrary cluster failures, so it must be able to
-  # READ arbitrary cluster objects. Without this it could read nothing but its own CRDs, and every
-  # k8s tool call in an analysis came back Forbidden — on a production cluster three separate reports recorded
-  # it in status.missingContext ("User krateo-alert-troubleshooter cannot get/list ..."), and the
-  # analysis silently fell back to ClickHouse logs alone while still publishing 0.95-0.98 confidence.
-  # An RCA that never read a live object is indistinguishable from a grounded one unless you open
-  # that field, which is the worst property a diagnostic can have.
-  #
-  # This is READ-ONLY and deliberate. It does NOT restore the old confused deputy: that was
-  # `kagent-tools` bound to apiGroups/resources/verbs ALL — full WRITE as a shared, user-facing
-  # identity. That binding was removed when tool calls moved to the caller's identity via the
-  # agentgateway cert-replay hop, and nothing here brings it back. This grants get/list/watch to ONE
-  # non-user-facing analyzer.
-  #
-  # It does include secrets cluster-wide, which is the honest cost of "read everything". The
-  # mitigating control is on the LLM path, not here: the agentgateway promptGuard masks key material
-  # and connection strings before anything reaches a model. The subject below is this one
-  # non-user-facing analyzer.
-  - apiGroups: ["*"]
+  # What the root-cause analysis may read: get, list and watch, on an explicit list. No Secrets,
+  # and no exec, attach, portforward, proxy or token subresource. A read outside the list comes
+  # back Forbidden; an analysis that could not read something must say so (missingContext), and
+  # its confidence is capped when a source it depended on was denied. The groups are
+  # observer.apiGroups, plus observer.extraRules as written. Discovery and version come from
+  # system:discovery, so no nonResourceURLs are granted here.
+  - apiGroups: [""]
+    resources:
+      - pods
+      - pods/log
+      - pods/status
+      - services
+      - services/status
+      - endpoints
+      - events
+      - configmaps
+      - namespaces
+      - namespaces/status
+      - nodes
+      - nodes/status
+      - persistentvolumes
+      - persistentvolumes/status
+      - persistentvolumeclaims
+      - persistentvolumeclaims/status
+      - replicationcontrollers
+      - replicationcontrollers/status
+      - resourcequotas
+      - resourcequotas/status
+      - limitranges
+      - serviceaccounts
+      - podtemplates
+      - componentstatuses
+    verbs: ["get", "list", "watch"]
+{{- with .Values.observer.apiGroups }}
+  - apiGroups:
+      {{- toYaml . | nindent 6 }}
     resources: ["*"]
     verbs: ["get", "list", "watch"]
-  - nonResourceURLs: ["*"]
-    verbs: ["get"]
+{{- end }}
+{{- with .Values.observer.extraRules }}
+  {{- toYaml . | nindent 2 }}
+{{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
