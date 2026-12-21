@@ -147,6 +147,12 @@ func buildVersion() string {
 	return "dev"
 }
 
+// serviceAuth binds the service JWT to how long each caller may hold it: the analysis call runs up
+// to the analysis timeout and the comparison call up to its own, and the token must outlive that.
+func serviceAuth(jwt *incident.ServiceJWT, analysis, compare time.Duration) (forAnalysis, forCompare func(context.Context) string) {
+	return jwt.ValidFor(analysis), jwt.ValidFor(compare)
+}
+
 func run(log logging.Logger) error {
 	namespace := getenv("NAMESPACE", "krateo-system")
 	interval := time.Duration(envInt("RECONCILE_INTERVAL", 60, 0)) * time.Second
@@ -156,7 +162,6 @@ func run(log logging.Logger) error {
 		Timeout: time.Duration(envInt("A2A_TIMEOUT", 900, 0)) * time.Second,
 	}
 	jwt := &incident.ServiceJWT{URL: getenv("AUTHN_URL", ""), TokenFile: getenv("AUTHN_TOKEN_FILE", "/var/run/secrets/authn/token"), Log: log}
-	a2a.JWT = jwt.Get
 	writerConfig := incident.Config{
 		Namespace:             namespace,
 		MaxConcurrentAnalyses: envInt("MAX_CONCURRENT_ANALYSES", 2, 1),
@@ -171,6 +176,8 @@ func run(log logging.Logger) error {
 	}
 	compareModelConfig := getenv("COMPARE_MODEL_CONFIG", "gemini-flash")
 	compareTimeout := time.Duration(envInt("COMPARE_TIMEOUT", 60, 0)) * time.Second
+	var compareJWT func(context.Context) string
+	a2a.JWT, compareJWT = serviceAuth(jwt, writerConfig.AnalysisTimeout, compareTimeout)
 	apiURL := getenv("HYPERDX_API_URL", "http://krateo-clickstack-api.krateo-system.svc:8000")
 	accessKey := getenv("HYPERDX_ACCESS_KEY", "")
 	addr := ":" + getenv("PORT", "8080")
@@ -199,7 +206,7 @@ func run(log logging.Logger) error {
 	}
 
 	comparer := &incident.Comparer{Reader: mgr.GetAPIReader(), Namespace: namespace, ModelConfig: compareModelConfig,
-		Timeout: compareTimeout, JWT: jwt.Get}
+		Timeout: compareTimeout, JWT: compareJWT}
 	disc, err := discovery.NewDiscoveryClientForConfig(cfg)
 	if err != nil {
 		return fmt.Errorf("cannot create the discovery client: %w", err)

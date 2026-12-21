@@ -8,6 +8,9 @@ timestamp: 2026-08-20T00:00:00Z
 
 # Log
 
+## 2026-12-21
+- The service JWT now outlives the call that carries it. It is sent once, at the start of an A2A call, and the agent forwards that bearer to the gateway for the whole run, so a JWT cached until a minute before its expiry could expire partway through a long analysis and fail the rest with 401. A cached JWT is now reused only if it outlives the call's own bound (`config.analysisTimeout` for an analysis, the comparison timeout for the comparison) plus the minute; otherwise a new one is exchanged. With `analysisTimeout` `"0"` (no bound) every analysis exchanges its own. If a fresh JWT is still shorter than the bound, it is used and one log line says its life is shorter than the analysis timeout. If the exchange fails while the cached JWT is still valid, that JWT is used instead of none.
+
 ## 2026-12-20
 - EmptyWindowSafe kept its `lastTransitionTime` only until the next resync: `describe` removed the condition before setting it again, so `SetConditions` never saw it unchanged and re-stamped the time on a pass that changed nothing, with a status write each time (about every ten minutes on a live cluster). It is now kept while the Alert qualifies, as MaintenanceWindowsRead is, and the time moves only when the status, reason or message does. An Alert that stops being a metric `below` rule loses it.
 - `config.analysisTimeout` (`ANALYSIS_TIMEOUT`, a Go duration, default `30m`) bounds one analysis call, each attempt and each correction turn on its own; `"0"` disables it. A call is cut by a context deadline, so a stream that keeps talking is bounded too, which A2A's idle read timeout does not do. A cut call is a transient failure, `timed out after <d>`: it is retried `config.analysisRetries` times with the existing delays, then the incident is closed as a failed analysis, and the analysis slot is released either way. A shutdown is not a timeout. An invalid value stops the provider at start.

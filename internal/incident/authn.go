@@ -35,6 +35,8 @@ type ServiceJWT struct {
 	mu    sync.Mutex // serializes the exchange so concurrent calls reuse one JWT
 	token string
 	exp   float64
+
+	shortLogged bool // the short-life line is logged once, not per call
 }
 
 // authnHTTP is the authn client, with a client span per call when tracing is on. The projected
@@ -43,9 +45,25 @@ func authnHTTP() *http.Client {
 	return &http.Client{Timeout: 15 * time.Second, Transport: tracing.WrapTransport(nil)}
 }
 
-// Get is the JWT, cached until shortly before its own expiry, or "" when the exchange is disabled
-// or fails: the caller then proceeds unauthenticated, so an auth hiccup never breaks the RCA.
+// Get is the JWT for a short call: cached until shortly before its own expiry, or "" when the
+// exchange is disabled or fails with nothing usable cached; the caller then proceeds
+// unauthenticated, so an auth hiccup never breaks the RCA. A call that runs long uses ValidFor.
 func (s *ServiceJWT) Get(ctx context.Context) string {
+	return s.get(ctx, 0, false)
+}
+
+// ValidFor is Get for a call that may run up to d: the JWT is sent once, at the start, and the
+// agent forwards that same bearer to the gateway for the whole run, so a token that expires
+// mid-call fails the rest of it with 401. A cached JWT is reused only if it outlives d plus the
+// one-minute margin; otherwise a new one is exchanged. A d of 0 is a call with no bound, which
+// no JWT can be known to outlive: it exchanges on every call.
+func (s *ServiceJWT) ValidFor(d time.Duration) func(context.Context) string {
+	return func(ctx context.Context) string { return s.get(ctx, d, d <= 0) }
+}
+
+const jwtMargin = 60 // seconds a JWT must still have left, beyond what the call needs
+
+func (s *ServiceJWT) get(ctx context.Context, need time.Duration, unbounded bool) string {
 	url := strings.TrimRight(s.URL, "/")
 	if url == "" {
 		return ""
@@ -53,17 +71,28 @@ func (s *ServiceJWT) Get(ctx context.Context) string {
 	if _, err := os.Stat(s.TokenFile); err != nil {
 		return ""
 	}
+	// Held across the exchange: a concurrent call waits for it and then sees the fresh token,
+	// never the stale one.
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.token != "" && float64(time.Now().UnixNano())/1e9 < s.exp-60 {
+	now := float64(time.Now().UnixNano()) / 1e9
+	if !unbounded && s.token != "" && now+need.Seconds() < s.exp-jwtMargin {
 		return s.token
 	}
 	jwt, exp, err := s.exchange(ctx, url)
 	if err != nil {
+		if s.token != "" && now < s.exp {
+			logging.WithContext(s.Log, ctx).Info(fmt.Sprintf("[authn] service-JWT exchange failed (%s); using the cached JWT, still valid", err))
+			return s.token
+		}
 		logging.WithContext(s.Log, ctx).Info(fmt.Sprintf("[authn] service-JWT exchange failed (%s); continuing without a JWT", err))
 		return ""
 	}
 	s.token, s.exp = jwt, exp
+	if !unbounded && now+need.Seconds() >= exp-jwtMargin && !s.shortLogged {
+		s.shortLogged = true
+		logging.WithContext(s.Log, ctx).Info(fmt.Sprintf("[authn] the service JWT's life is shorter than the %s a call may run; a long call can get 401 before it ends (raise the JWT's life at authn or lower the timeout)", need))
+	}
 	return jwt
 }
 
