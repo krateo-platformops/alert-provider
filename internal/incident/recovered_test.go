@@ -510,8 +510,8 @@ func TestRecoveredGoesOnOnceTheFirstHistoryIsRight(t *testing.T) {
 	eq(t, "once verified, all at once", c.w.CloseRecovered(context.Background(), recoveredOf()), 2)
 }
 
-// While the first incident has no resolution yet (the controller is slow), nothing more is closed;
-// after ten minutes with none it counts as not recorded.
+// While the first incident has no resolution yet (incident-provider writes it a moment after the
+// close), nothing more is closed; after two minutes with none it counts as not recorded.
 func TestRecoveredWaitsForTheFirstResolutionThenGivesUp(t *testing.T) {
 	c, _ := recoveredCase(t)
 	cur := t0
@@ -520,7 +520,7 @@ func TestRecoveredWaitsForTheFirstResolutionThenGivesUp(t *testing.T) {
 	c.seedOpen("i-1", nil)
 	c.seedOpen("i-2", nil)
 	eq(t, "first", c.w.CloseRecovered(context.Background(), recoveredOf()), 1)
-	cur = t0.Add(2 * time.Minute)
+	cur = t0.Add(time.Minute)
 	c.w.quiet = map[string]quietMark{}
 	eq(t, "waiting", c.w.CloseRecovered(context.Background(), recoveredOf()), 0)
 	if c.w.closeOff {
@@ -532,4 +532,89 @@ func TestRecoveredWaitsForTheFirstResolutionThenGivesUp(t *testing.T) {
 	if !c.w.closeOff {
 		t.Error("closing stayed on after the first resolution never came")
 	}
+}
+
+// incident-provider writes the resolution a moment after the close: the second incident closes only
+// once it is there, and not before.
+// MUTATION: closing the second incident while the first has no resolution fails this.
+func TestRecoveredClosesTheSecondOnlyAfterTheResolutionAppears(t *testing.T) {
+	c, _ := recoveredCase(t)
+	cur := t0
+	c.w.now = func() time.Time { return cur }
+	c.kube.noController = true // the close is made, the resolution is not written yet
+	c.seedOpen("i-1", nil)
+	c.seedOpen("i-2", nil)
+	eq(t, "first", c.w.CloseRecovered(context.Background(), recoveredOf()), 1)
+	for _, d := range []time.Duration{20 * time.Second, 40 * time.Second, 90 * time.Second} {
+		cur = t0.Add(d)
+		c.w.quiet = map[string]quietMark{}
+		eq(t, "no resolution yet", c.w.CloseRecovered(context.Background(), recoveredOf()), 0)
+	}
+	// the resolution appears, 100 seconds after the close
+	first := ns + "/i-1"
+	c.kube.mu.Lock()
+	st := c.kube.incidents[first]["status"].(map[string]any)
+	st["state"] = "Closed"
+	st["resolution"] = map[string]any{"by": ClosedAlertRecovered, "at": "2026-12-22T12:01:40+00:00"}
+	c.kube.mu.Unlock()
+	cur = t0.Add(100 * time.Second)
+	c.w.quiet = map[string]quietMark{}
+	eq(t, "the second closes afterwards", c.w.CloseRecovered(context.Background(), recoveredOf()), 1)
+	if c.w.closeOff {
+		t.Error("closing was switched off though the resolution was right")
+	}
+}
+
+// A resolution that never appears is treated like a wrong one: the incident stays open, the error is
+// logged, and nothing more is closed.
+func TestRecoveredNeverSeeingTheResolutionStopsWithTheError(t *testing.T) {
+	c, _ := recoveredCase(t)
+	cur := t0
+	c.w.now = func() time.Time { return cur }
+	c.kube.noController = true
+	c.seedOpen("i-1", nil)
+	c.seedOpen("i-2", nil)
+	eq(t, "first", c.w.CloseRecovered(context.Background(), recoveredOf()), 1)
+	cur = t0.Add(resolutionWait + time.Second)
+	c.w.quiet = map[string]quietMark{}
+	eq(t, "after the deadline", c.w.CloseRecovered(context.Background(), recoveredOf()), 0)
+	eq(t, "the second stays open", statusOf(c.kube.get(ns, "i-2"))["state"], "Open")
+	if !strings.Contains(strings.Join(c.log.lines, "\n"), ResolutionWrongText) {
+		t.Errorf("the error is not logged: %v", c.log.lines)
+	}
+}
+
+// The check starts anew after every restart: a process closes ONE incident and reads it back before
+// the second, unless the alert already holds an incident the provider closed as recovered, whose
+// history then stands for the first check.
+func TestRecoveredChecksAgainAfterARestart(t *testing.T) {
+	closedBefore := func(by string) func(map[string]any) {
+		return func(o map[string]any) {
+			o["metadata"].(map[string]any)["annotations"] = map[string]any{AnnotationClosedReason: ClosedAlertRecovered}
+			statusOf(o)["state"] = "Closed"
+			statusOf(o)["resolution"] = map[string]any{"by": by, "at": "2026-12-22T09:00:00+00:00"}
+		}
+	}
+	t.Run("nothing closed before: one now, the second after the read-back", func(t *testing.T) {
+		c, _ := recoveredCase(t)
+		c.seedOpen("i-1", nil)
+		c.seedOpen("i-2", nil)
+		eq(t, "first pass", c.w.CloseRecovered(context.Background(), recoveredOf()), 1)
+	})
+	t.Run("an earlier close shows the right history: both close at once", func(t *testing.T) {
+		c, _ := recoveredCase(t)
+		c.seedOpen("old", closedBefore(ClosedAlertRecovered))
+		c.seedOpen("i-1", nil)
+		c.seedOpen("i-2", nil)
+		eq(t, "first pass", c.w.CloseRecovered(context.Background(), recoveredOf()), 2)
+	})
+	t.Run("an earlier close shows a wrong history: nothing closes", func(t *testing.T) {
+		c, _ := recoveredCase(t)
+		c.seedOpen("old", closedBefore("user"))
+		c.seedOpen("i-1", nil)
+		eq(t, "first pass", c.w.CloseRecovered(context.Background(), recoveredOf()), 0)
+		if !strings.Contains(strings.Join(c.log.lines, "\n"), ResolutionWrongText) {
+			t.Errorf("the error is not logged: %v", c.log.lines)
+		}
+	})
 }

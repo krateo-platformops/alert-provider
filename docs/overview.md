@@ -503,10 +503,10 @@ An incident closes only when ALL of these hold; any other is left as it is:
   (`/api/v2/charts/series`), with no new right.
 - The history can be written. After the FIRST incident this process closes, it is read back: if its
   `status.resolution.by` is not `alert-recovered` (incident-provider does not list this writer in
-  `closedReason.writers`, so it recorded `user`), or it has none ten minutes later, the provider
+  `closedReason.writers`, so it recorded `user`), or it has none two minutes later (incident-provider writes it a moment after the close, so the check waits for it over the normal passes and closes nothing more meanwhile), the provider
   logs an error, `[incident] ERROR incidents are no longer closed as recovered: the first one closed carries a
   resolution.by other than alert-recovered, so incident-provider does not record the reason (set closedReason.writers there); incidents
-  closed so far: 1`, and closes no more until it restarts. Until that read-back the first close is the only one, so at most ONE incident gets a wrong history.
+  closed so far: 1`, and closes no more until it restarts. The check starts anew after every restart, but costs nothing when an earlier close is still in the alert's list: the history of the latest incident the provider closed as recovered stands for the first check. Until that read-back the first close is the only one, so at most ONE incident gets a wrong history.
 
 When does an incident close by itself, and when on purpose not? It closes by itself when its alert
 has read OK, in an evaluation that happened after the last push, with data in every piece of the

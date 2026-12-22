@@ -174,14 +174,16 @@ type firstClose struct {
 const ResolutionWrongText = "[incident] ERROR incidents are no longer closed as recovered: the first one closed carries a resolution.by other than " + ClosedAlertRecovered + ", so incident-provider does not record the reason (set closedReason.writers there); incidents closed so far: 1"
 
 // resolutionWait is how long the first close has to show its resolution before it counts as not
-// recorded.
-const resolutionWait = 10 * time.Minute
+// recorded: incident-provider writes it a moment AFTER the close, so the read-back waits for it,
+// over the normal passes and without blocking one, and closes nothing more meanwhile.
+const resolutionWait = 2 * time.Minute
 
 // mayCloseMore reads back the first incident this process closed as recovered, and says whether
 // more may be closed: yes once its status.resolution.by is alert-recovered (and then always), no
 // while it has no resolution yet (within resolutionWait), and no for good, with an error in the log,
 // when it has another one (user, when incident-provider does not know the reason) or none after
-// resolutionWait. Nothing is read before the first close.
+// resolutionWait. Nothing is read before the first close. The check is per process: a restart asks
+// again, unless an incident of the alert closed earlier already shows the history (see useHistory).
 func (w *Writer) mayCloseMore(ctx context.Context) bool {
 	w.mu.Lock()
 	off, verified, first := w.closeOff, w.closeVerified, w.firstClose
@@ -214,6 +216,47 @@ func (w *Writer) mayCloseMore(ctx context.Context) bool {
 	w.mu.Unlock()
 	w.log.Info(ResolutionWrongText)
 	return false
+}
+
+// useHistory lets the history of the latest incident of this alert that the provider closed as
+// recovered, already in the list, stand for the first check: with resolution.by alert-recovered
+// the process is verified at once (after a restart, nothing waits for a new first close); with
+// another value closing is switched off, as after a wrong first close. An incident closed as
+// recovered that shows no resolution yet decides nothing.
+func (w *Writer) useHistory(items []map[string]any) {
+	w.mu.Lock()
+	decided := w.closeOff || w.closeVerified || w.firstClose != nil
+	w.mu.Unlock()
+	if decided {
+		return
+	}
+	var latest map[string]any
+	var latestAt time.Time
+	for _, i := range items {
+		ann, _ := metadata(i)["annotations"].(map[string]any)
+		res, _ := status(i)["resolution"].(map[string]any)
+		if str(ann, AnnotationClosedReason) != ClosedAlertRecovered || str(res, "by") == "" {
+			continue
+		}
+		at, _ := timestamp(res["at"])
+		if latest == nil || at.After(latestAt) {
+			latest, latestAt = i, at
+		}
+	}
+	if latest == nil {
+		return
+	}
+	res, _ := status(latest)["resolution"].(map[string]any)
+	w.mu.Lock()
+	if str(res, "by") == ClosedAlertRecovered {
+		w.closeVerified = true
+		w.mu.Unlock()
+		w.log.Info("[incident] an incident this provider closed as recovered earlier carries resolution.by " + ClosedAlertRecovered + ": no first check is needed")
+		return
+	}
+	w.closeOff = true
+	w.mu.Unlock()
+	w.log.Info(ResolutionWrongText)
 }
 
 // RecoveredAfter is Config.RecoveredAfter: the pass over an Alert asks it before it hands anything
@@ -261,6 +304,7 @@ func (w *Writer) CloseRecovered(ctx context.Context, r Recovered) int {
 		log.Info(fmt.Sprintf("[incident] alert %s: incidents unread (%s); none closed as recovered", key, pyfmt.Cut(err.Error(), 200)))
 		return 0
 	}
+	w.useHistory(items)
 	var candidates []map[string]any
 	possible := false
 	for _, i := range items {
