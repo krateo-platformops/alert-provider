@@ -443,6 +443,52 @@ starts `Open`, with `status.error` saying why it has no scripts. The newest open
 every later firing without a write, until a person closes it. The next firing after that opens a
 new one, past the `Resolved` grace window. A person is the only reader of the matched row.
 
+## An alert that recovers
+
+Where no analysis agent runs, nothing but a person closes an incident, and every one of them would
+stay `Open` for good. So an incident with no analysis closes by itself once its alert has been back
+to normal for `config.recoveredAfter` (1h; `"0"` switches it off). It is the close a failed analysis
+gets, one patch: `spec.closed: true`, the annotation
+`observability.krateo.io/closed-reason: alert-recovered` and
+`observability.krateo.io/recovered-since` (when the alert turned OK). incident-provider turns that
+into `Closed` and records `resolution.by: alert-recovered`; the incident stays in the history.
+
+```
+                     alert OK for config.recoveredAfter,
+                     no analysis, not Critical, untouched
+   Open (no analysis) ------------------------------------> Closed ("alert recovered")
+     |                                                          ^
+     | alert fires again before the hour: stateSince restarts   |
+     v                                                          |
+   Open (no analysis) ... (a new incident opens, as after any Closed one)
+```
+
+An incident closes only when ALL of these hold; any other is left as it is:
+
+- It is `Open`, closed in neither spec nor state, with no analysis and nothing to run:
+  `AnalysisUnavailable` True, no `howToFix`, no `confinedHowToFix`, no root cause. One with
+  scripts is closed by its checks, as before. Not `Analyzing`, not `Verifying`, and not one a
+  person touched: a person's incident (`observability.krateo.io/analysis: human`), `spec.applied`,
+  a reanalysis requested or answered.
+- The alert is `OK` in the state HyperDX reported in this pass, and `status.stateSince` is at least
+  `config.recoveredAfter` old. `stateSince` moves on every transition, so OK for 59 minutes, ALERT,
+  OK starts the hour again. An alert that reports no state, an empty or unreadable `stateSince`, a
+  PENDING alert, a paused one, one in a maintenance window or whose windows could not be read, and
+  any pass that failed to read, close nothing: a read error is never "recovered".
+- The severity is known and is not `Critical`: the higher of the incident's (`status.severity`,
+  else its label) and the Alert's now. A severity nobody recognises, or none at all, counts as
+  `Critical`, so an Alert without a severity never closes its incidents this way.
+- The Incident CRD admits `alert-recovered` in its `status.resolution.by` enum (read, by name, once
+  in five minutes). Without it incident-provider would record the close as the user's; nothing is
+  closed, and the log says so once.
+
+It runs in the pass over the Alert, which already knows state and `stateSince`, and asks HyperDX for
+nothing more. It lists the alert's incidents (the live read, not a cache, which would hold the whole
+object of every incident) only while one could still qualify: an alert whose last list found none
+that could, and that has not fired since, is not listed again. The close is conditioned on the
+`resourceVersion` listed, so a person who touches the incident meanwhile wins. On an upgrade it also
+applies to incidents that are already open.
+
 ## Reanalysis
 
 A new analysis of an `Open` or `Verifying` incident is requested by setting `spec.reanalysis`,

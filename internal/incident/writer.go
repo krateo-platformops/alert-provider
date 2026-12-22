@@ -183,6 +183,9 @@ type Config struct {
 	// and no reanalysis runs. Its incidents do not carry LabelAnalysis, so once there is an agent
 	// the alert's next analyzed incident supersedes them.
 	NoAgent bool
+	// RecoveredAfter is how long an Alert must have been back to normal (OK) before an incident of
+	// it that has no analysis closes by itself (see CloseRecovered). 0 switches it off.
+	RecoveredAfter time.Duration
 }
 
 // Writer writes the Incidents of firing alerts.
@@ -206,10 +209,24 @@ type Writer struct {
 	// discovery is the cluster's API discovery for scriptcheck.Unserved; nil judges nothing.
 	discovery *Discovery
 
+	// resolution reads what the Incident CRD admits for status.resolution.by (see
+	// WithResolutionReader); crdAt, crdKnows and crdNote are its last reading, under mu.
+	resolution ResolutionReader
+	crdAt      time.Time
+	crdKnows   bool
+	crdNote    string
+
 	slots    chan struct{}
 	mu       sync.Mutex
 	firing   map[string]bool    // namespace/alert pairs with an evaluation in progress
 	verdicts map[string]verdict // namespace/alert: its last comparison the model answered
+	// fired counts the firings of each namespace/alert this process handled; quiet holds, for an
+	// alert whose last list found no incident that could ever close as recovered, the count it was
+	// found at, so nothing is listed again until a firing writes to the alert. closing marks the
+	// pairs CloseRecovered is working on.
+	fired   map[string]uint64
+	quiet   map[string]uint64
+	closing map[string]bool
 }
 
 // verdict is a comparison the model answered: the incidents it weighed, the records it saw, and
@@ -247,6 +264,9 @@ func newWriter(cfg Config, kube Kube,
 		spawn:    func(f func()) { go f() },
 		slots:    make(chan struct{}, cfg.MaxConcurrentAnalyses),
 		firing:   map[string]bool{},
+		fired:    map[string]uint64{},
+		quiet:    map[string]uint64{},
+		closing:  map[string]bool{},
 		verdicts: map[string]verdict{}}
 }
 
@@ -1094,6 +1114,7 @@ func (w *Writer) Fire(ctx context.Context, alert Alert, records Records) {
 	}
 	key := ns + "/" + alert.Name
 	w.mu.Lock()
+	w.fired[key]++ // a firing may write to the alert: CloseRecovered looks again
 	if w.firing[key] {
 		w.mu.Unlock()
 		log.Info(fmt.Sprintf("[incident] alert %s: the previous evaluation is still running; skipping this firing", key))

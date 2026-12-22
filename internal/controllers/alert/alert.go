@@ -111,6 +111,7 @@ func Setup(mgr ctrl.Manager, o Options) error {
 
 	events := prevent.NewAPIRecorder(recorder)
 	f := &firings{home: o.Namespace, interval: o.Controller.PollInterval, fire: o.Writer.Fire, ctx: o.FiringContext,
+		recoveredAfter: o.Writer.RecoveredAfter(), recovered: func(ctx context.Context, r incident.Recovered) { o.Writer.CloseRecovered(ctx, r) },
 		hdx: o.HyperDX, log: log, last: map[types.UID]time.Time{}, run: func(f func()) { go f() }, events: events}
 	c := &connector{
 		home:     o.Namespace,
@@ -832,6 +833,7 @@ func (e *external) observe(ctx context.Context, mg resource.Managed) (reconciler
 	e.plan.drift = hyperdx.AlertDrift(alert, hyperdxName(e.home, a), e.fields(a))
 
 	e.firings.start(ctx, a, e.rows, st, e.maint)
+	e.firings.recover(ctx, a, liveState(alert), e.maint)
 	if e.plan.deleteShared != "" || e.plan.where || len(e.plan.drift) > 0 {
 		return reconciler.ExternalObservation{ResourceExists: true, ResourceUpToDate: false, Diff: e.plan.String()}, nil
 	}
@@ -1034,9 +1036,13 @@ type firings struct {
 	home     string // the home namespace: the one whose incidents are analysed unconfined
 	interval time.Duration
 	fire     func(context.Context, incident.Alert, incident.Records)
-	ctx      context.Context
-	hdx      func() *hyperdx.Client
-	log      logging.Logger
+	// recovered closes the incidents of an Alert that has been OK for recoveredAfter (see recover);
+	// nil, or a zero recoveredAfter, closes nothing.
+	recovered      func(context.Context, incident.Recovered)
+	recoveredAfter time.Duration
+	ctx            context.Context
+	hdx            func() *hyperdx.Client
+	log            logging.Logger
 	// run runs a firing; off the reconcile, in its own goroutine.
 	run func(func())
 	// events records on an Alert the firing a MaintenanceWindow suppressed; nil records nothing.
@@ -1112,6 +1118,42 @@ func (f *firings) start(ctx context.Context, a *v1alpha1.Alert, source map[strin
 	}
 	fireCtx := tracing.Detach(f.ctx, ctx)
 	f.run(func() { f.fire(fireCtx, alert, records) })
+}
+
+// liveState is the state the HyperDX alert reports, "" when it reports none: an absent state key
+// reads as OK everywhere else in a pass, but a close is never judged on a state nobody read.
+func liveState(alert map[string]any) string {
+	v, ok := alert["state"]
+	if !ok || v == nil {
+		return ""
+	}
+	return pyfmt.Str(v)
+}
+
+// recover hands an Alert that is back to normal to the incident writer, off the reconcile: the
+// writer closes the incidents of it that have no analysis (incident.Writer.CloseRecovered). The
+// Alert is judged here, from what the pass already read, so nothing else is asked of HyperDX:
+//   - the live state was read and is OK, and has been since status.stateSince, at least
+//     recoveredAfter ago; an empty or unparseable stateSince is not recovered, and neither is a
+//     PENDING or ALERT state (stateSince moves on every transition, so OK, ALERT, OK starts again);
+//   - the Alert is not paused, in a maintenance window or warming up, and the windows could be read.
+//
+// A read that failed never gets here: Observe returns before.
+func (f *firings) recover(ctx context.Context, a *v1alpha1.Alert, live string, m maintenance) {
+	if f.recovered == nil || f.recoveredAfter <= 0 || live != "OK" || a.Status.State != "OK" || m.unread != "" {
+		return
+	}
+	since, err := time.Parse(time.RFC3339, a.Status.StateSince)
+	if err != nil || m.at.Sub(since) < f.recoveredAfter {
+		return
+	}
+	switch a.OpensIncidents(f.home, m.at, m.windows).Reason {
+	case v1alpha1.ReasonPaused, v1alpha1.ReasonMaintenanceWindow, v1alpha1.ReasonWarmingUp:
+		return
+	}
+	r := incident.Recovered{Namespace: a.Namespace, Name: a.Name, Since: since, At: m.at, Severity: a.Spec.Severity}
+	runCtx := tracing.Detach(f.ctx, ctx)
+	f.run(func() { f.recovered(runCtx, r) })
 }
 
 // suppressed records a firing a MaintenanceWindow explained. message is the OpensIncidents

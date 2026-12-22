@@ -1,0 +1,355 @@
+package incident
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/krateo-platformops/alert-provider/internal/compare"
+)
+
+// An incident with no analysis closes by itself once its alert has been back to normal for
+// Config.RecoveredAfter. Each rule has a case that closes and the one change that keeps it open.
+
+var t0 = time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+
+// fakeResolution is the Incident CRD's status.resolution.by enum, as the reader reports it.
+type fakeResolution struct {
+	values []string
+	err    error
+	reads  int
+}
+
+func (f *fakeResolution) ResolutionBy(context.Context) ([]string, error) {
+	f.reads++
+	return f.values, f.err
+}
+
+var knowsAll = []string{"verify", "user", "alert-gone", "analysis-failed", ClosedAlertRecovered}
+
+// recoveredCase is a writer with no agent, a CRD that admits the value, and an hour to wait.
+func recoveredCase(t *testing.T) (*writerCase, *fakeResolution) {
+	c := newCaseNoAgent(t)
+	c.w.cfg.RecoveredAfter = time.Hour
+	c.w.now = func() time.Time { return t0 }
+	res := &fakeResolution{values: knowsAll}
+	c.w.WithResolutionReader(res)
+	return c, res
+}
+
+// recoveredOf is the hand-over of an Alert that has been OK for 61 minutes, severity Low.
+func recoveredOf() Recovered {
+	return Recovered{Namespace: ns, Name: alertName, Since: t0.Add(-61 * time.Minute), At: t0, Severity: "Low"}
+}
+
+// seedOpen seeds an Open incident with no analysis (what a start with no agent opens), severity
+// Low, then lets mod change it.
+func (c *writerCase) seedOpen(name string, mod func(obj map[string]any)) {
+	c.kube.put(ns, name, alertName, seed{state: "Open"})
+	c.kube.mu.Lock()
+	defer c.kube.mu.Unlock()
+	obj := c.kube.incidents[ns+"/"+name]
+	st := obj["status"].(map[string]any)
+	st["severity"] = "Low"
+	st["conditions"] = []any{map[string]any{"type": ConditionAnalysisUnavailable, "status": "True", "reason": ReasonNoAgent}}
+	if mod != nil {
+		mod(obj)
+	}
+}
+
+func specOf(obj map[string]any) map[string]any   { return obj["spec"].(map[string]any) }
+func statusOf(obj map[string]any) map[string]any { return obj["status"].(map[string]any) }
+
+func closedCount(c *writerCase, name string) int { return len(c.kube.objectPatches(name)) }
+
+func TestRecoveredClosesAnIncidentWithNoAnalysis(t *testing.T) {
+	c, _ := recoveredCase(t)
+	c.seedOpen("i-1", nil)
+	eq(t, "closed", c.w.CloseRecovered(context.Background(), recoveredOf()), 1)
+	patches := c.kube.objectPatches("i-1")
+	eq(t, "one patch", len(patches), 1)
+	p := patches[0]
+	eq(t, "spec", p["spec"], map[string]any{"closed": true})
+	ann := p["metadata"].(map[string]any)["annotations"].(map[string]any)
+	eq(t, "reason", ann[AnnotationClosedReason], ClosedAlertRecovered)
+	eq(t, "since", ann[AnnotationRecoveredSince], "2026-12-22T10:59:00+00:00")
+	// conditioned on the version listed: a person who touched it meanwhile wins
+	if p["metadata"].(map[string]any)["resourceVersion"] == nil {
+		t.Error("the close is not conditioned on the resourceVersion read")
+	}
+	eq(t, "state", statusOf(c.kube.get(ns, "i-1"))["state"], "Closed")
+	if !strings.Contains(strings.Join(c.log.lines, "\n"), "closed, alert "+alertName+" has been OK since") {
+		t.Errorf("the close is not logged: %v", c.log.lines)
+	}
+}
+
+// Rule 1: only an Open incident with no analysis and no scripts that nobody touched. Each row is
+// the good record with one change.
+func TestRecoveredLeavesWhatIsNotAnIncidentWithoutAnAnalysis(t *testing.T) {
+	for _, row := range []struct {
+		name string
+		mod  func(obj map[string]any)
+	}{
+		{"Analyzing", func(o map[string]any) { statusOf(o)["state"] = "Analyzing" }},
+		{"Verifying", func(o map[string]any) { statusOf(o)["state"] = "Verifying" }},
+		{"Resolved", func(o map[string]any) { statusOf(o)["state"] = "Resolved" }},
+		{"Closed", func(o map[string]any) { statusOf(o)["state"] = "Closed" }},
+		{"closed in spec", func(o map[string]any) { specOf(o)["closed"] = true }},
+		{"no state yet", func(o map[string]any) { delete(statusOf(o), "state") }},
+		{"with scripts", func(o map[string]any) { statusOf(o)["howToFix"] = map[string]any{"apply": "true"} }},
+		{"with confined scripts in status", func(o map[string]any) { statusOf(o)["confinedHowToFix"] = map[string]any{"apply": "true"} }},
+		{"with confined scripts in spec", func(o map[string]any) { specOf(o)["confinedHowToFix"] = map[string]any{"apply": "true"} }},
+		{"with a root cause", func(o map[string]any) { statusOf(o)["rootCause"] = map[string]any{"statement": "x"} }},
+		{"no AnalysisUnavailable condition", func(o map[string]any) { delete(statusOf(o), "conditions") }},
+		{"AnalysisUnavailable False", func(o map[string]any) {
+			statusOf(o)["conditions"].([]any)[0].(map[string]any)["status"] = "False"
+		}},
+		{"a person's incident", func(o map[string]any) {
+			o["metadata"].(map[string]any)["labels"].(map[string]any)[LabelAnalysis] = AnalysisHuman
+		}},
+		{"a fix applied", func(o map[string]any) { specOf(o)["applied"] = true }},
+		{"a reanalysis requested", func(o map[string]any) { specOf(o)["reanalysis"] = map[string]any{"feedback": "again"} }},
+		{"a reanalysis answered", func(o map[string]any) { statusOf(o)["reanalysis"] = map[string]any{"count": 1} }},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			c, _ := recoveredCase(t)
+			c.seedOpen("i-1", row.mod)
+			eq(t, "closed", c.w.CloseRecovered(context.Background(), recoveredOf()), 0)
+			eq(t, "patches", closedCount(c, "i-1"), 0)
+		})
+	}
+}
+
+// Rule 3: never Critical, and an unknown severity counts as Critical. The higher of the incident's
+// and the Alert's decides.
+// MUTATION: taking Critical out of severityRank, reading an unknown or absent severity as Low, or
+// judging only the incident's severity, fails this.
+func TestRecoveredNeverClosesCriticalOrUnknownSeverity(t *testing.T) {
+	for _, row := range []struct {
+		name            string
+		incident, alert string // "" = absent
+		label           string // the incident's label when its status has none
+		want            int
+	}{
+		{"low and low", "Low", "Low", "", 1},
+		{"medium", "Medium", "Medium", "", 1},
+		{"high", "High", "High", "", 1},
+		{"low, the alert has none yet", "Low", "", "", 1},
+		{"no status severity, the label says Low", "", "Low", "Low", 1},
+		{"the Alert is Medium, the incident has none", "", "Medium", "", 1},
+		{"critical incident", "Critical", "Low", "", 0},
+		{"critical alert", "Low", "Critical", "", 0},
+		{"the higher of two: incident Low, alert Critical", "Low", "Critical", "", 0},
+		{"the higher of two: incident Critical, alert Low", "Critical", "Low", "", 0},
+		{"critical by the label", "", "Low", "Critical", 0},
+		{"no severity anywhere", "", "", "", 0},
+		{"a severity nobody knows, on the incident", "Urgent", "Low", "", 0},
+		{"a severity nobody knows, on the Alert", "Low", "Urgent", "", 0},
+		{"lower case critical is unknown", "critical", "Low", "", 0},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			c, _ := recoveredCase(t)
+			c.seedOpen("i-1", func(o map[string]any) {
+				if row.incident == "" {
+					delete(statusOf(o), "severity")
+				} else {
+					statusOf(o)["severity"] = row.incident
+				}
+				if row.label != "" {
+					o["metadata"].(map[string]any)["labels"].(map[string]any)[LabelSeverity] = row.label
+				}
+			})
+			r := recoveredOf()
+			r.Severity = row.alert
+			eq(t, "closed", c.w.CloseRecovered(context.Background(), r), row.want)
+		})
+	}
+}
+
+// Rule 2 as far as the writer sees it: the Alert has been OK long enough, by the hand-over.
+func TestRecoveredWaitsForTheTime(t *testing.T) {
+	for _, row := range []struct {
+		name  string
+		after time.Duration
+		since time.Time
+		want  int
+	}{
+		{"61 minutes", time.Hour, t0.Add(-61 * time.Minute), 1},
+		{"exactly an hour", time.Hour, t0.Add(-time.Hour), 1},
+		{"59 minutes", time.Hour, t0.Add(-59 * time.Minute), 0},
+		{"no start time", time.Hour, time.Time{}, 0},
+		{"switched off", 0, t0.Add(-100 * time.Hour), 0},
+		{"a shorter wait", 10 * time.Minute, t0.Add(-11 * time.Minute), 1},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			c, _ := recoveredCase(t)
+			c.w.cfg.RecoveredAfter = row.after
+			c.seedOpen("i-1", nil)
+			r := recoveredOf()
+			r.Since = row.since
+			eq(t, "closed", c.w.CloseRecovered(context.Background(), r), row.want)
+		})
+	}
+}
+
+// A read that fails is never "recovered": nothing is closed, and the next pass tries again.
+func TestRecoveredNeverClosesOnAFailedRead(t *testing.T) {
+	c, _ := recoveredCase(t)
+	c.seedOpen("i-1", nil)
+	c.kube.fail = errors.New("the apiserver is down")
+	eq(t, "closed", c.w.CloseRecovered(context.Background(), recoveredOf()), 0)
+	c.kube.fail = nil
+	eq(t, "closed on the next pass", c.w.CloseRecovered(context.Background(), recoveredOf()), 1)
+}
+
+// A refused close is logged and the incident stays Open; another incident of the alert still closes.
+func TestRecoveredCarriesOnPastARefusedClose(t *testing.T) {
+	c, _ := recoveredCase(t)
+	c.seedOpen("i-1", nil)
+	c.kube.failPatch = errors.New("refused")
+	eq(t, "closed", c.w.CloseRecovered(context.Background(), recoveredOf()), 0)
+	eq(t, "still open", statusOf(c.kube.get(ns, "i-1"))["state"], "Open")
+	if !strings.Contains(strings.Join(c.log.lines, "\n"), "not closed as recovered") {
+		t.Errorf("a refusal is not logged: %v", c.log.lines)
+	}
+}
+
+// A person who touches the incident between the list and the close wins: the close is conditioned on
+// the resourceVersion read.
+func TestRecoveredYieldsToAPersonWhoTouchedItMeanwhile(t *testing.T) {
+	c, _ := recoveredCase(t)
+	c.seedOpen("i-1", nil)
+	c.w.kube = &afterList{Kube: c.kube, after: func() { c.kube.writeSpec(ns, "i-1", map[string]any{"reanalysis": map[string]any{"feedback": "x"}}) }}
+	eq(t, "closed", c.w.CloseRecovered(context.Background(), recoveredOf()), 0)
+	eq(t, "spec.closed", specOf(c.kube.get(ns, "i-1"))["closed"], nil)
+}
+
+// afterList runs after once the list has been read.
+type afterList struct {
+	Kube
+	after func()
+}
+
+func (a *afterList) List(ctx context.Context, namespace, selector string) ([]map[string]any, error) {
+	out, err := a.Kube.List(ctx, namespace, selector)
+	a.after()
+	return out, err
+}
+
+// The Incident CRD must admit the value: without it incident-provider would record the close as the
+// user's, which would be false. Said once, not at every pass.
+func TestRecoveredWaitsForACRDThatKnowsTheValue(t *testing.T) {
+	for _, row := range []struct {
+		name string
+		res  *fakeResolution // nil: no reader at all
+	}{
+		{"no reader", nil},
+		{"the CRD cannot be read", &fakeResolution{err: errors.New("forbidden")}},
+		{"the CRD has no enum", &fakeResolution{}},
+		{"the enum lacks the value", &fakeResolution{values: []string{"verify", "user", "alert-gone", "analysis-failed"}}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			c, _ := recoveredCase(t)
+			c.w.resolution = nil
+			if row.res != nil {
+				c.w.WithResolutionReader(row.res)
+			}
+			c.seedOpen("i-1", nil)
+			eq(t, "closed", c.w.CloseRecovered(context.Background(), recoveredOf()), 0)
+			eq(t, "closed again", c.w.CloseRecovered(context.Background(), recoveredOf()), 0)
+			notes := 0
+			for _, l := range c.log.lines {
+				if strings.Contains(l, "NOT closed") {
+					notes++
+				}
+			}
+			if row.res != nil {
+				eq(t, "said once", notes, 1)
+				eq(t, "read once, within the TTL", row.res.reads, 1)
+			}
+		})
+	}
+}
+
+// The reading holds for a few minutes and is then taken again: a CRD upgrade turns closing on.
+func TestRecoveredPicksUpAnUpgradedCRD(t *testing.T) {
+	c, res := recoveredCase(t)
+	res.values = []string{"verify", "user"}
+	cur := t0
+	c.w.now = func() time.Time { return cur }
+	c.seedOpen("i-1", nil)
+	eq(t, "before the upgrade", c.w.CloseRecovered(context.Background(), recoveredOf()), 0)
+	res.values = knowsAll
+	cur = t0.Add(time.Minute)
+	eq(t, "inside the TTL", c.w.CloseRecovered(context.Background(), recoveredOf()), 0)
+	cur = t0.Add(recoveredCRDTTL + time.Second)
+	eq(t, "after the TTL", c.w.CloseRecovered(context.Background(), recoveredOf()), 1)
+	if !strings.Contains(strings.Join(c.log.lines, "\n"), "the Incident CRD admits resolution.by") {
+		t.Errorf("the change is not logged: %v", c.log.lines)
+	}
+}
+
+// An alert with nothing that could ever close is listed once, and again only after a firing wrote to
+// it: an Alert that is OK with nothing open costs no list.
+func TestRecoveredListsAnAlertWithNothingToCloseOnce(t *testing.T) {
+	c, _ := recoveredCase(t)
+	// a closed incident: it never qualifies
+	c.seedOpen("i-1", func(o map[string]any) { statusOf(o)["state"] = "Closed" })
+	lists := func() int {
+		n := 0
+		c.kube.mu.Lock()
+		defer c.kube.mu.Unlock()
+		for _, k := range c.kube.calls {
+			if k.method == "LIST" {
+				n++
+			}
+		}
+		return n
+	}
+	eq(t, "closed", c.w.CloseRecovered(context.Background(), recoveredOf()), 0)
+	eq(t, "lists", lists(), 1)
+	for i := 0; i < 5; i++ {
+		c.w.CloseRecovered(context.Background(), recoveredOf())
+	}
+	eq(t, "lists after five more passes", lists(), 1)
+	// a firing writes to the alert: the next pass looks again
+	before := lists()
+	c.w.Fire(context.Background(), Alert{Namespace: ns, Severity: "Low", Alert: compare.Alert{
+		Name: alertName, Where: "match(Body, 'x')", Interval: "15m", Threshold: "1"}}, c.recordsOf)
+	eq(t, "closed the new one", c.w.CloseRecovered(context.Background(), recoveredOf()), 1)
+	if lists() <= before {
+		t.Error("a firing did not make the writer look again")
+	}
+}
+
+// An incident that may still become closable keeps the alert listed on each pass.
+func TestRecoveredKeepsLookingWhileAnIncidentMayQualify(t *testing.T) {
+	c, _ := recoveredCase(t)
+	c.seedOpen("i-1", func(o map[string]any) { statusOf(o)["state"] = "Analyzing" })
+	c.w.CloseRecovered(context.Background(), recoveredOf())
+	c.w.CloseRecovered(context.Background(), recoveredOf())
+	n := 0
+	for _, k := range c.kube.calls {
+		if k.method == "LIST" {
+			n++
+		}
+	}
+	eq(t, "lists", n, 2)
+}
+
+// The incident an alert opens on a firing is closed in the same way once the alert has recovered, and
+// a new firing afterwards opens a new incident.
+func TestRecoveredThenTheAlertFiresAgain(t *testing.T) {
+	c, _ := recoveredCase(t)
+	fire := func() {
+		c.w.Fire(context.Background(), Alert{Namespace: ns, Severity: "Low", Alert: compare.Alert{
+			Name: alertName, Where: "match(Body, 'x')", Interval: "15m", Threshold: "1"}}, c.recordsOf)
+	}
+	fire()
+	eq(t, "closed", c.w.CloseRecovered(context.Background(), recoveredOf()), 1)
+	c.w.now = func() time.Time { return t0.Add(2 * time.Hour) } // a later firing is a new incident's name
+	fire()
+	eq(t, "incidents", len(c.kube.incidents), 2)
+}

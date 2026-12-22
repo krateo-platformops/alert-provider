@@ -41,6 +41,13 @@ config:
   # observability.krateo.io/last-covered-at on its incident, so a problem that keeps firing stays
   # covered. "0" disables it: every open incident is compared, however old.
   incidentCoverWindow: 24h
+  # How long an Alert must have been back to normal (OK) before an incident of it that has NO analysis
+  # (no agent installed here, no scripts) closes by itself, marked observability.krateo.io/closed-reason:
+  # alert-recovered; the incident stays in the history. Never an incident of a Critical or an unknown
+  # severity, one a person touched, or one with scripts (its checks close it). It needs an Incident CRD that
+  # admits resolution.by alert-recovered: without it nothing is closed, and the log says so once. A Go
+  # duration (1h, 90m); "0" switches it off. On an upgrade it also applies to incidents already open.
+  recoveredAfter: 1h
   # Comma-separated tools the analysis agent may call when it analyses a tenant's incident (sent
   # as `tools` in the namespace-scope extension; docs/overview.md). Empty sends none, which leaves
   # the choice of read tools to the agent, still confined to the tenant's namespace.

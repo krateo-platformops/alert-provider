@@ -270,6 +270,12 @@ func (f *fakeKube) Patch(_ context.Context, ns, name string, patch map[string]an
 	}
 	body := clone(patch)
 	delete(body, "status")
+	// As the apiserver: a merge patch that carries metadata.resourceVersion is conditioned on it.
+	if pm, ok := body["metadata"].(map[string]any); ok {
+		if want, ok := pm["resourceVersion"]; ok && want != nil && want != obj["metadata"].(map[string]any)["resourceVersion"] {
+			return apierrors.NewConflict(incidentsGR, name, fmt.Errorf("the object has been modified"))
+		}
+	}
 	// Of metadata, only the annotations take a merge here; the rest is the apiserver's.
 	if pm, ok := body["metadata"].(map[string]any); ok {
 		if ann, ok := pm["annotations"].(map[string]any); ok {
