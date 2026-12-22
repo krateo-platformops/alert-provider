@@ -10,11 +10,17 @@ Deliberately regex-driven, not YAML-parsed: most of these files are Helm templat
 are not valid YAML, and the references live in printf blocks and doc comments as often as in
 values. Matching text finds them all.
 
-Exit 1 if any reference is unresolvable.
+Exit 1 if any reference is unresolvable. Exit 2 if none is, but some could not be checked because the
+registry did not answer (HTTP 429, 5xx, timeout) after the retries: that says nothing about the reference.
 """
-import base64, json, os, re, sys, urllib.error, urllib.parse, urllib.request
+import base64, email.utils, json, os, re, sys, time, urllib.error, urllib.parse, urllib.request
 
 TIMEOUT = 25
+# A registry that answers 429 or 5xx, or does not answer, is retried this many times in all, waiting
+# Retry-After (at most MAX_WAIT seconds) or else the BACKOFF steps. Not a fact about the reference.
+ATTEMPTS = 4
+BACKOFF = (3, 8, 15)
+MAX_WAIT = 60
 
 # oci://host/path/chart  — the chart's version is looked for nearby (see pair_version)
 OCI = re.compile(r'oci://([a-z0-9.-]+)/([a-zA-Z0-9._/-]+)')
@@ -28,17 +34,85 @@ VERSION_NEAR = re.compile(r'version:\s*"?([0-9]+\.[0-9]+\.[0-9]+[^"\s]*)"?')
 SKIP = re.compile(r'\{\{|\$\{|%[sqvd]|CHART_VERSION|VERSION|<[a-zA-Z]|x\.y\.z|\.\.\.|latest$')
 
 
+class NoAnswer(Exception):
+    """The registry (or the path to it) did not ANSWER: HTTP 429, a 5xx, a reset, a timeout, DNS.
+
+    That says nothing about whether the reference exists. 404 and 401 are answers about the
+    reference; this is not, and it must never be reported as "unresolvable".
+    """
+
+    def __init__(self, code, retry_after=None):
+        Exception.__init__(self, "HTTP %s" % code if code else "no HTTP response")
+        self.code = code
+        self.retry_after = retry_after
+
+
+def unanswered(code):
+    """True for a status that means the registry did not answer (0 = no HTTP response at all)."""
+    return code == 0 or code == 429 or code >= 500
+
+
+def retry_after_seconds(headers):
+    """A Retry-After header (seconds, or an HTTP date) as a number of seconds, or None."""
+    v = headers.get("Retry-After") if headers is not None else None
+    if not v:
+        return None
+    try:
+        return max(0, int(v))
+    except ValueError:
+        pass
+    try:
+        when = email.utils.parsedate_to_datetime(v)
+        return max(0, int(when.timestamp() - time.time()))
+    except Exception:
+        return None
+
+
+def open_or_no_answer(req):
+    """urlopen that turns "the registry did not answer" into NoAnswer; other HTTP errors pass."""
+    try:
+        return urllib.request.urlopen(req, timeout=TIMEOUT)
+    except urllib.error.HTTPError as e:
+        if unanswered(e.code):
+            raise NoAnswer(e.code, retry_after_seconds(e.headers))
+        raise
+    except Exception:
+        raise NoAnswer(0)
+
+
 def ghcr_token(repo):
     url = "https://%s/token?scope=repository:%s:pull" % ("ghcr.io", repo)
     try:
-        with urllib.request.urlopen(url, timeout=TIMEOUT) as r:
+        with open_or_no_answer(url) as r:
             return json.load(r).get("token", "")
-    except Exception:
+    except urllib.error.HTTPError:
         return ""
 
 
 def registry_get(host, repo, ref):
-    """HEAD-ish GET of a manifest, ANONYMOUSLY. Returns HTTP status.
+    """registry_get_once, retried while the registry does not ANSWER.
+
+    429, 5xx and "no response" are the registry or the runner's path to it having a bad
+    moment, not a fact about the reference: retried up to ATTEMPTS times, waiting what
+    Retry-After says (capped at MAX_WAIT) or else BACKOFF. If it stays that way the last
+    code is returned and main() reports the reference as NOT CHECKED. 401 and 404 are answers
+    about the reference and are never retried, so a missing or private package fails at once.
+    """
+    last = 0
+    for attempt in range(ATTEMPTS):
+        try:
+            return registry_get_once(host, repo, ref)
+        except NoAnswer as e:
+            last = e.code
+            if attempt == ATTEMPTS - 1:
+                break
+            wait = e.retry_after if e.retry_after is not None else BACKOFF[min(attempt, len(BACKOFF) - 1)]
+            time.sleep(min(wait, MAX_WAIT))
+    return last
+
+
+def registry_get_once(host, repo, ref):
+    """HEAD-ish GET of a manifest, ANONYMOUSLY. Returns HTTP status; raises NoAnswer.
 
     401 counts as a failure and that is deliberate: the child's kubelet and core-provider
     pull without credentials, so "exists but needs auth" is indistinguishable from "gone"
@@ -55,11 +129,11 @@ def registry_get(host, repo, ref):
         # the exact cry-wolf failure that gets a check disabled.
         if "/" not in repo:
             repo = "library/" + repo
+        u = "https://auth.docker.io/token?service=registry.docker.io&scope=repository:%s:pull" % repo
         try:
-            u = "https://auth.docker.io/token?service=registry.docker.io&scope=repository:%s:pull" % repo
-            with urllib.request.urlopen(u, timeout=TIMEOUT) as r:
+            with open_or_no_answer(u) as r:
                 tok = json.load(r)["token"]
-        except Exception:
+        except urllib.error.HTTPError:
             tok = ""
         auth = {"Authorization": "Bearer " + tok} if tok else {}
         base = "https://registry-1.docker.io/v2"
@@ -76,7 +150,7 @@ def registry_get(host, repo, ref):
     ])
     url = "%s/%s/manifests/%s" % (base, repo, ref)
     try:
-        with urllib.request.urlopen(urllib.request.Request(url, headers=hdrs), timeout=TIMEOUT) as r:
+        with open_or_no_answer(urllib.request.Request(url, headers=hdrs)) as r:
             return r.status
     except urllib.error.HTTPError as e:
         # A registry fronting another one (docker.hyperdx.io -> Docker Hub) answers 401 with the
@@ -87,21 +161,21 @@ def registry_get(host, repo, ref):
             return e.code
         hdrs["Authorization"] = "Bearer " + tok
         try:
-            with urllib.request.urlopen(urllib.request.Request(url, headers=hdrs), timeout=TIMEOUT) as r:
+            with open_or_no_answer(urllib.request.Request(url, headers=hdrs)) as r:
                 return r.status
         except urllib.error.HTTPError as e2:
             return e2.code
-        except Exception:
-            return 0
-    except Exception:
-        return 0
 
 
 CHALLENGE = re.compile(r'(\w+)="([^"]*)"')
 
 
 def anonymous_token(www_authenticate):
-    """An anonymous pull token from a registry's Bearer challenge, or "" if there is none."""
+    """An anonymous pull token from a registry's Bearer challenge, or "" if there is none.
+
+    Raises NoAnswer when the token service itself does not answer (429 included): a missing
+    token then says nothing about the reference.
+    """
     if not www_authenticate.lower().startswith("bearer "):
         return ""
     p = dict(CHALLENGE.findall(www_authenticate))
@@ -110,10 +184,10 @@ def anonymous_token(www_authenticate):
         return ""
     q = urllib.parse.urlencode({k: p[k] for k in ("service", "scope") if k in p})
     try:
-        with urllib.request.urlopen(realm + ("?" + q if q else ""), timeout=TIMEOUT) as r:
+        with open_or_no_answer(realm + ("?" + q if q else "")) as r:
             d = json.load(r)
             return d.get("token") or d.get("access_token") or ""
-    except Exception:
+    except urllib.error.HTTPError:
         return ""
 
 
@@ -252,29 +326,32 @@ def scan(root):
     return charts, images
 
 
+def check_all(charts, images, get=None):
+    """Resolve every reference; returns (bad, unchecked), each a list of (kind, ref, rel, ln, code)."""
+    get = get or registry_get
+    bad, unchecked = [], []
+    for kind, label, refs in (("chart", "chart references", charts), ("image", "image references", images)):
+        print("%s (%d)" % (label, len(refs)))
+        for host, path, ver, rel, ln in sorted(refs):
+            code = get(host, path, ver)
+            name = "%s/%s:%s" % (host, path, ver)
+            if code == 200:
+                status = "OK"
+            elif unanswered(code):
+                status = "SKIP"
+                unchecked.append((kind, name, rel, ln, code))
+            else:
+                status = "FAIL"
+                bad.append((kind, name, rel, ln, code))
+            print("  %-4s %s   (%s:%d)" % (status, name, rel, ln))
+        print()
+    return bad, unchecked
+
+
 def main():
     root = sys.argv[1] if len(sys.argv) > 1 else "."
     charts, images = scan(root)
-    bad = []
-
-    print("chart references (%d)" % len(charts))
-    for host, path, ver, rel, ln in sorted(charts):
-        code = registry_get(host, path, ver)
-        ok = code == 200
-        print("  %-4s %s/%s:%s   (%s:%d)" % ("OK" if ok else "FAIL", host, path, ver, rel, ln))
-        if not ok:
-            bad.append(("chart", "%s/%s:%s" % (host, path, ver), rel, ln, code))
-
-    print()
-    print("image references (%d)" % len(images))
-    for host, path, tag, rel, ln in sorted(images):
-        code = registry_get(host, path, tag)
-        ok = code == 200
-        print("  %-4s %s/%s:%s   (%s:%d)" % ("OK" if ok else "FAIL", host, path, tag, rel, ln))
-        if not ok:
-            bad.append(("image", "%s/%s:%s" % (host, path, tag), rel, ln, code))
-
-    print()
+    bad, unchecked = check_all(charts, images)
     if bad:
         print("UNRESOLVABLE REFERENCES: %d" % len(bad))
         for kind, ref, rel, ln, code in bad:
@@ -282,7 +359,18 @@ def main():
         print()
         print("A reference that does not resolve here fails at provisioning time instead,")
         print("as an ImagePullBackOff or a composition that reports Ready=True and deploys nothing.")
+    if unchecked:
+        print("REGISTRY REFUSED TO ANSWER, REFERENCE NOT CHECKED: %d" % len(unchecked))
+        for kind, ref, rel, ln, code in unchecked:
+            print("  %-6s %s  -> %s after %d attempts   %s:%d" % (
+                kind, ref, "HTTP %s" % code if code else "no HTTP response", ATTEMPTS, rel, ln))
+        print()
+        print("This is not a finding about the reference: the registry answered 429, a 5xx or nothing")
+        print("every time. Nothing was verified for these; run the check again later.")
+    if bad:
         return 1
+    if unchecked:
+        return 2
     print("all references resolve")
     return 0
 
