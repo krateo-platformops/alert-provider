@@ -389,7 +389,9 @@ spec:
                   description: >
                     When the Alert was first synced to HyperDX, to the second: the anchor of the
                     warm-up of an absence alert (OpensIncidents reason WarmingUp), which lasts one
-                    evaluation span, interval times consecutiveWindows. Set once, in the status write
+                    evaluation span (interval times consecutiveWindows) plus one more interval,
+                    because the first windows are aligned to the clock and can begin before the
+                    alert existed (a short slack for one pass and HyperDX's run is added). Set once, in the status write
                     in which hyperdxAlertId is first obtained, and never moved again, not when the
                     HyperDX alert is recreated. An Alert that already had a hyperdxAlertId before the
                     field existed gets its metadata.creationTimestamp, so an upgrade does not put it

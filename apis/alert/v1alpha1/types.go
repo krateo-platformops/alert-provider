@@ -328,7 +328,8 @@ type AlertStatus struct {
 
 	// FirstSyncedAt is when the Alert was first synced to HyperDX (RFC 3339, to the second): the
 	// anchor of the warm-up of an absence alert (OpensIncidents reason WarmingUp), which lasts one
-	// evaluation span (interval x consecutiveWindows) from it. Set once, in the status write in
+	// evaluation span (interval x consecutiveWindows) plus one more interval from it, because the
+	// first windows are aligned to the clock and can begin before the alert existed (and a short slack). Set once, in the status write in
 	// which hyperdxAlertId is first obtained, and never moved again, not when the HyperDX alert is
 	// recreated and not when hyperdxAlertId is cleared. An Alert that already had a
 	// hyperdxAlertId when the field was introduced gets its metadata.creationTimestamp here, in
