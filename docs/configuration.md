@@ -34,6 +34,8 @@ timestamp: 2026-08-20T00:00:00Z
 | `otel.tracesSampler` | `parentbased_always_on` | `OTEL_TRACES_SAMPLER` |
 | `otel.serviceName` | `krateo-alert-provider` | `OTEL_SERVICE_NAME`, the spans' `service.name` |
 
+The key-bootstrap Job runs as its own ServiceAccount, which may only `patch` the Secret `hyperdx-api-token` by name. It cannot read it. An operator who tries `kubectl patch secret hyperdx-api-token` with that ServiceAccount will be refused, because `kubectl patch` reads the object first; send the PATCH request directly, as the Job does.
+
 The release namespace is the home namespace (`NAMESPACE`): its Alerts keep their bare names in
 HyperDX, and it holds the `hyperdx-api-token` Secret and the ModelConfig. An Alert in any other
 namespace is named `<namespace>/<name>` in HyperDX and opens its Incident in its own namespace,
