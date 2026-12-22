@@ -77,7 +77,7 @@ func failureSentence(err error, shutdown bool) string {
 		return "The analysis failed: the provider was stopped before the agent answered."
 	case code == 401 || code == 403:
 		return fmt.Sprintf("The analysis isn't possible: the agent gateway refused access (%d). Check that the group %s is allowed.", code, GatewayRefusedGroup)
-	case errors.As(err, &to), errors.Is(err, context.DeadlineExceeded), strings.Contains(err.Error(), "read timed out"):
+	case errors.As(err, &to), errors.Is(err, context.DeadlineExceeded), strings.Contains(err.Error(), "timed out"):
 		return "The analysis failed: the agent gave no answer in time."
 	case errors.As(err, &dns), errors.Is(err, syscall.ECONNREFUSED), errors.Is(err, syscall.ECONNRESET):
 		return "The analysis failed: the agent could not be reached."
