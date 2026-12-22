@@ -494,12 +494,15 @@ An incident closes only when ALL of these hold; any other is left as it is:
 - Data arrived. An alert that reads OK may be one nobody is measuring: when collection stops, an
   `above` rule reads the empty window as 0. So, only once there is an incident that could close,
   the provider asks HyperDX whether every piece of the judged window and the recovery time has data.
-  The window begins one evaluation span (interval times `consecutiveWindows`) before the recovery
-  time, which begins at `stateSince` (an Alert OK for longer than `recoveredAfter` counts only
-  `recoveredAfter` of it, so it is not asked about everything since); it is at least one hour, and ends at the newest complete piece that is more than two minutes old (data can
+  The window begins at the LATER of one evaluation span (interval times `consecutiveWindows`)
+  before `stateSince`, and two spans before the recovery time (`recoveredAfter` at most) ending now:
+  an alert OK for three days is judged at its last evaluation over the span before it, which can
+  lie 36 to 12 hours back for a 1d alert, so the window reaches back far enough to cover it and
+  stays bounded however long the alert has been OK. It is at least one hour and ends at the newest complete piece that is more than two minutes old (data can
   still be on its way there). Pieces are the interval, but at least 5 minutes and at most 15, so a
-  1-minute alert has 5-minute pieces and a 1d alert has about a hundred 15-minute pieces, asked in
+  1-minute alert has 5-minute pieces and a 1d alert has 100 to 200 15-minute pieces, asked in
   one question: an alert judged over a day is not vouched for by its last hour. For a log or span alert a piece has data when it holds any row of
+  the rows that `spec.evidenceWhere` names as proof of collection (every row of the source when it is
   empty), NEVER those the alert's own `where` matches (0 matching rows is the healthy case there).
   A log table holds several streams that arrive by different ways (container logs through the node
   collectors, Kubernetes events through the deployment collector, OTLP logs from programs): without

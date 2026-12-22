@@ -139,36 +139,62 @@ func TestEvidencePieceFollowsTheInterval(t *testing.T) {
 	}
 }
 
-// Where the evidence begins: the start of the window that gave the OK, at least an hour.
-// MUTATION: looking back only the last hour fails the 1d row.
+// Where the evidence begins: the later of stateSince less one span and now less the recovery time
+// less two spans, at least an hour before now.
+// MUTATION: one span before the recovery time fails the three-day row (11 hours of the judged window).
 func TestEvidenceBeginsWithTheJudgedWindow(t *testing.T) {
-	at := time.Date(2026, 12, 23, 1, 0, 0, 0, time.UTC)
-	since := at.Add(-61 * time.Minute) // OK since just before midnight
+	at := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
 	for _, c := range []struct {
+		name     string
 		interval string
 		windows  int32
+		okFor    time.Duration
 		want     time.Duration // the evidence begins this long before at
 	}{
-		{"15m", 1, time.Hour},               // 61 minutes + 15 minutes is more than an hour
-		{"5m", 1, time.Hour},                // 5 minutes + 1 hour
-		{"1d", 1, 24*time.Hour + time.Hour}, // the whole judged day and the recovery time
-		{"6h", 2, 12*time.Hour + time.Hour}, // two windows of six hours
-		{"1m", 1, time.Hour},
+		{"15m, just recovered", "15m", 1, 61 * time.Minute, 61*time.Minute + 15*time.Minute},
+		{"1m, short span: an hour", "1m", 1, 61 * time.Minute, time.Hour + time.Minute + time.Minute},
+		{"1d, OK for 61 minutes", "1d", 1, 61 * time.Minute, 61*time.Minute + 24*time.Hour},
+		{"6h x2, OK for 61 minutes", "6h", 2, 61 * time.Minute, 61*time.Minute + 12*time.Hour},
+		{"1d, OK for three days", "1d", 1, 72 * time.Hour, time.Hour + 48*time.Hour},
+		{"15m, OK for a month", "15m", 1, 30 * 24 * time.Hour, time.Hour + 30*time.Minute},
 	} {
 		a := logAlert()
 		a.Spec.Interval = c.interval
 		a.Spec.ConsecutiveWindows = c.windows
-		got := at.Sub(evidenceFrom(a, since, at, time.Hour))
-		want := c.want
-		if c.interval == "15m" || c.interval == "5m" || c.interval == "1m" {
-			want = time.Hour + a.WarmupSpan() // recovery (the hour) plus one window
-		}
-		eq(t, c.interval, got, want)
+		eq(t, c.name, at.Sub(evidenceFrom(a, at.Add(-c.okFor), at, time.Hour)), c.want)
 	}
-	// an Alert OK for a month: the recovery time counts as the hour it must have been OK for, not the month
+}
+
+// An alert OK for three days, now 12:00, judged at 00:00 over the day before (36 to 12 hours ago):
+// a gap 30 hours ago keeps the incident open though the last 25 hours are full.
+// MUTATION: the window of one span before the recovery time fails this.
+func TestEvidenceOfALongOKDayAlertCoversTheLatestJudgedWindow(t *testing.T) {
 	a := logAlert()
 	a.Spec.Interval = "1d"
-	eq(t, "long recovered", at.Sub(evidenceFrom(a, at.Add(-30*24*time.Hour), at, time.Hour)), 25*time.Hour)
+	at := time.Date(2026, 12, 23, 12, 2, 0, 0, time.UTC)
+	since := at.Add(-72 * time.Hour)
+	end := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	from := evidenceFrom(a, since, at, time.Hour)
+	full := pieces(end.Add(-60*time.Hour), end, 15*time.Minute, 20)
+	var gap []hyperdx.Bucket
+	for _, b := range full {
+		if !b.Start.Before(end.Add(-30*time.Hour)) && b.Start.Before(end.Add(-29*time.Hour)) {
+			continue
+		}
+		gap = append(gap, b)
+	}
+	f := &fakeBuckets{buckets: gap}
+	q := newEvidenceQuery(f, a, map[string]any{"id": "s"}, hyperdx.CountSelect(""))
+	if err := q.check(context.Background(), from, at); err == nil || !strings.Contains(err.Error(), "2026-12-22T06:00:00Z") {
+		t.Errorf("a gap 30 hours ago was not seen: %v", err)
+	}
+	if n := int(f.end.Sub(f.start) / (15 * time.Minute)); n > 200 {
+		t.Errorf("the question is not bounded: %d pieces", n)
+	}
+	f.buckets = full
+	if err := q.check(context.Background(), from, at); err != nil {
+		t.Errorf("a full period: %v", err)
+	}
 }
 
 // A 1d alert is judged over the whole day: collection down for hours during it and back for the last hour
@@ -195,7 +221,7 @@ func TestEvidenceOfADayAlertCoversTheDay(t *testing.T) {
 	if err := q.check(context.Background(), from, at); err == nil || !strings.Contains(err.Error(), "2026-12-22T00:00:00Z") {
 		t.Errorf("a day with a gap of 22 hours was vouched for by its last hour: %v", err)
 	}
-	eq(t, "pieces in one question", int(f.end.Sub(f.start)/(15*time.Minute)), 99)
+	eq(t, "pieces in one question", int(f.end.Sub(f.start)/(15*time.Minute)), 100)
 	f.buckets = full
 	if err := q.check(context.Background(), from, at); err != nil {
 		t.Errorf("a full day: %v", err)

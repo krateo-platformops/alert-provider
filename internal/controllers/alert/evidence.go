@@ -42,23 +42,26 @@ const evidenceMin = time.Hour
 // evidenceLag is the newest time left out of the question: data can still be on its way there.
 const evidenceLag = 2 * time.Minute
 
-// evidenceFrom is where the evidence begins: the start of the window that gave the OK, since minus
-// one interval times consecutiveWindows (WarmupSpan), through the recovery time up to at; at least
-// an hour. An alert judged over a day is not vouched for by its last hour: collection down from
-// 00:00 to 22:00 reads OK at midnight, and the incident must not close at 01:00. The recovery time
-// counts at most recovered, the time the Alert must have been OK for (a long-recovered Alert is not
-// asked about everything since). At most two windows plus the recovery time, which this never
-// exceeds: it is one window plus the recovery time.
+// evidenceFrom is where the evidence begins: the LATER of stateSince less one evaluation span
+// (interval times consecutiveWindows, WarmupSpan) and now less the recovery time (at most recovered)
+// less TWO spans; at least an hour before now. An alert judged over a day is not vouched for by its
+// last hour: collection down from 00:00 to 22:00 reads OK at midnight, and the incident must not
+// close at 01:00. And an alert OK for three days, judged at 00:00 over the day before, has its latest
+// judged window from 36 to 12 hours ago when it is 12:00: two spans back always cover it, and the
+// question stays bounded however long the alert has been OK.
 func evidenceFrom(a *v1alpha1.Alert, since, at time.Time, recovered time.Duration) time.Time {
-	recovery := at.Sub(since)
-	if recovered > 0 && recovery > recovered {
-		recovery = recovered
+	span := a.WarmupSpan()
+	from := since.Add(-span)
+	if recovered <= 0 || at.Sub(since) < recovered {
+		recovered = at.Sub(since)
 	}
-	span := recovery + a.WarmupSpan()
-	if span < evidenceMin {
-		span = evidenceMin
+	if bound := at.Add(-recovered - 2*span); bound.After(from) {
+		from = bound
 	}
-	return at.Add(-span)
+	if hour := at.Add(-evidenceMin); hour.Before(from) {
+		return hour
+	}
+	return from
 }
 
 // bucketReader is the part of the HyperDX client the evidence reads.
