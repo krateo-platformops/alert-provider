@@ -106,3 +106,29 @@ func TestAnOldAlertIsNotWarming(t *testing.T) {
 }
 
 func (mg *Alert) warmingAtForTest(now time.Time) bool { return warmingAt(mg, now) }
+
+// The platform's real times: firstSyncedAt 07:29:18Z, interval 1h, below 1. The incident was created
+// at 08:29:19Z (the old end, one span and the requeue slack after the sync) from the ALERT HyperDX
+// held for the window 07:00-08:00, which began before the sync; the alert read OK from 09:00:19Z, the
+// next full window. The first window that began after the sync is 08:00-09:00, judged at 09:00 and
+// seen at 09:00:19: the warm-up must cover the false incident's time and end after that.
+// MUTATION: a warm-up of one span (end 08:29:18) fails this.
+func TestTheWarmupCoversTheRealFalseIncident(t *testing.T) {
+	sync := time.Date(2026, 12, 21, 7, 29, 18, 0, time.UTC)
+	a := absenceAt(sync, "1h", 1)
+	falseIncident := time.Date(2026, 12, 21, 8, 29, 19, 0, time.UTC)
+	cleanSeen := time.Date(2026, 12, 21, 9, 0, 19, 0, time.UTC)
+	if !warmingAt(a, falseIncident) {
+		t.Error("an incident at 08:29:19 is not held back: it would come from the window 07:00-08:00")
+	}
+	until, _ := a.WarmingUntil()
+	if until.Before(cleanSeen) {
+		t.Errorf("the warm-up ends %s, before the clean window was seen at %s", until, cleanSeen)
+	}
+	if want := time.Date(2026, 12, 21, 9, 31, 18, 0, time.UTC); !until.Equal(want) {
+		t.Errorf("the warm-up ends %s, want %s", until, want)
+	}
+	if warmingAt(a, until) {
+		t.Error("control: still warming at its own end")
+	}
+}
