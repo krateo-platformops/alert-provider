@@ -151,10 +151,10 @@ func TestEvidenceBeginsWithTheJudgedWindow(t *testing.T) {
 		okFor    time.Duration
 		want     time.Duration // the evidence begins this long before at
 	}{
-		{"15m, just recovered", "15m", 1, 61 * time.Minute, 61*time.Minute + 15*time.Minute},
+		{"15m, just recovered", "15m", 1, 61 * time.Minute, 90 * time.Minute}, // since 10:59 rounds down to 10:45, less 15 minutes
 		{"1m, short span: an hour", "1m", 1, 61 * time.Minute, time.Hour + time.Minute + time.Minute},
-		{"1d, OK for 61 minutes", "1d", 1, 61 * time.Minute, 61*time.Minute + 24*time.Hour},
-		{"6h x2, OK for 61 minutes", "6h", 2, 61 * time.Minute, 61*time.Minute + 12*time.Hour},
+		{"1d, OK for 61 minutes", "1d", 1, 61 * time.Minute, 36 * time.Hour},    // since rounds down to 00:00 of the day, less a day
+		{"6h x2, OK for 61 minutes", "6h", 2, 61 * time.Minute, 18 * time.Hour}, // since rounds down to 06:00, less twelve hours
 		{"1d, OK for three days", "1d", 1, 72 * time.Hour, time.Hour + 48*time.Hour},
 		{"15m, OK for a month", "15m", 1, 30 * 24 * time.Hour, time.Hour + 30*time.Minute},
 	} {
@@ -207,7 +207,7 @@ func TestEvidenceOfADayAlertCoversTheDay(t *testing.T) {
 	since := at.Add(-61 * time.Minute)
 	end := time.Date(2026, 12, 23, 0, 45, 0, 0, time.UTC) // 01:00 less the two minutes, in whole 15 minutes
 	from := evidenceFrom(a, since, at, time.Hour)
-	full := pieces(end.Add(-25*time.Hour), end, 15*time.Minute, 20)
+	full := pieces(end.Add(-49*time.Hour), end, 15*time.Minute, 20)
 	var gap []hyperdx.Bucket
 	for _, b := range full {
 		// down from 00:00 to 22:00 the day before
@@ -221,7 +221,7 @@ func TestEvidenceOfADayAlertCoversTheDay(t *testing.T) {
 	if err := q.check(context.Background(), from, at); err == nil || !strings.Contains(err.Error(), "2026-12-22T00:00:00Z") {
 		t.Errorf("a day with a gap of 22 hours was vouched for by its last hour: %v", err)
 	}
-	eq(t, "pieces in one question", int(f.end.Sub(f.start)/(15*time.Minute)), 100)
+	eq(t, "pieces in one question", int(f.end.Sub(f.start)/(15*time.Minute)), 195) // from the day before the judged day
 	f.buckets = full
 	if err := q.check(context.Background(), from, at); err != nil {
 		t.Errorf("a full day: %v", err)

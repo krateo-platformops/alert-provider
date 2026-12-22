@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/krateo-platformops/alert-provider/internal/compare"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 )
 
 // An incident with no analysis closes by itself once its alert has been back to normal for
@@ -216,7 +217,7 @@ func TestRecoveredNeverClosesOnAFailedRead(t *testing.T) {
 func TestRecoveredCarriesOnPastARefusedClose(t *testing.T) {
 	c, _ := recoveredCase(t)
 	c.seedOpen("i-1", nil)
-	c.kube.failPatch = errors.New("refused")
+	c.kube.failPatch = apierrors.NewBadRequest("refused") // a refusal that is neither final nor unclear
 	eq(t, "closed", c.w.CloseRecovered(context.Background(), recoveredOf()), 0)
 	eq(t, "still open", statusOf(c.kube.get(ns, "i-1"))["state"], "Open")
 	if !strings.Contains(strings.Join(c.log.lines, "\n"), "not closed as recovered") {

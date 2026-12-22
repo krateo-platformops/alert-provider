@@ -152,7 +152,7 @@ func TestAFailedAnalysisOfAnIncidentAPersonMovedOnIsNotClosedAgain(t *testing.T)
 		inc := c.kube.only(ns)
 		eq(t, "state", st(inc)["state"], moved["state"])
 		eq(t, "closed reason", annotation(inc, AnnotationClosedReason), "")
-		if !strings.Contains(pyfmtStr(st(inc)["error"]), "503") {
+		if !strings.Contains(pyfmtStr(st(inc)["error"]), "the call to the agent failed.") {
 			t.Errorf("error %v", st(inc)["error"])
 		}
 	}
@@ -173,7 +173,7 @@ func TestARefusedCloseFallsBackToOpenWithTheError(t *testing.T) {
 	c.fire(fireOpt{})
 	s := st(c.kube.only(ns))
 	eq(t, "state", s["state"], "Open")
-	if !strings.Contains(pyfmtStr(s["error"]), "503") {
+	if !strings.Contains(pyfmtStr(s["error"]), "the call to the agent failed.") {
 		t.Errorf("error %v", s["error"])
 	}
 }
