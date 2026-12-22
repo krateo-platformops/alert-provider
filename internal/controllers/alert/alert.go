@@ -623,7 +623,8 @@ func fields(home string, a *v1alpha1.Alert, shortfall bool) hyperdx.AlertFields 
 	return f
 }
 
-func now() string { return pyfmt.Isoformat(time.Now()) }
+// now is the status clock: the same clock the maintenance, warm-up and recovery rules read.
+func now() string { return pyfmt.Isoformat(clock()) }
 
 // throttle is the observation of a pass HyperDX refused for its rate limit (a 429), and false for
 // any other error. The refusal is already reported to provider-runtime's governor (hyperdx.Client

@@ -116,7 +116,9 @@ func TestFlappingStartsTheHourAgain(t *testing.T) {
 		h.pass(1)
 	}
 	at(0, "OK")
-	eq(t, "stateSince", h.status("rec").StateSince, clockAt(12, 0, 0).Format(time.RFC3339))
+	if got, err := time.Parse(time.RFC3339, h.status("rec").StateSince); err != nil || !got.Equal(clockAt(12, 0, 0)) {
+		t.Errorf("stateSince %q (%v), want %v", h.status("rec").StateSince, err, clockAt(12, 0, 0))
+	}
 	at(59*time.Minute, "OK")
 	eq(t, "59 minutes", len(got), 0)
 	at(59*time.Minute+30*time.Second, "ALERT")
