@@ -35,5 +35,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
+      - name: Self-test the checker (no network)
+        run: python3 hack/preflight-refs-selftest.py
       - name: Resolve every chart and image reference
         run: python3 hack/preflight-refs.py .
