@@ -57,7 +57,7 @@ func TestEnvtestRecoveredClosesOnlyWhereTheCRDAdmitsTheResolution(t *testing.T) 
 		u.SetGroupVersionKind(IncidentGVK)
 		u.SetNamespace(ns)
 		u.SetName(name)
-		u.SetLabels(map[string]string{LabelAlert: alertName})
+		u.SetLabels(map[string]string{LabelAlert: alertName, LabelSeverity: "Low"})
 		if err := direct.Create(ctx, u); err != nil {
 			t.Fatal(err)
 		}
