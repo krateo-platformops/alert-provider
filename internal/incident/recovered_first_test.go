@@ -50,6 +50,7 @@ func TestRecoveredTwoAlertsAtOnceCloseOnlyOneFirst(t *testing.T) {
 
 	// Many at once, nothing held back: still one.
 	c2, _ := recoveredCase(t)
+	c2.kube.noController = true // no resolution is written yet: nothing may follow the first
 	var rs []Recovered
 	for _, n := range []string{"x1", "x2", "x3", "x4"} {
 		c2.seedOpenFor(n, n+"-i")
@@ -94,6 +95,12 @@ func TestRecoveredFirstIncidentDeleted(t *testing.T) {
 	eq(t, "first", c.w.CloseRecovered(context.Background(), recoveredOf()), 1)
 	c.kube.mu.Lock()
 	delete(c.kube.incidents, ns+"/i-1")
+	for i, k := range c.kube.order {
+		if k == ns+"/i-1" {
+			c.kube.order = append(c.kube.order[:i], c.kube.order[i+1:]...)
+			break
+		}
+	}
 	c.kube.mu.Unlock()
 	c.seedOpen("i-2", nil)
 	c.seedOpen("i-3", nil)
