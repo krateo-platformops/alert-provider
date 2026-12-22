@@ -469,8 +469,9 @@ func (mg *Alert) AlertType() string {
 // first because it is declared by an operator and leaves a trace of what it suppressed
 // (status.lastSuppressed, an Event), which the implicit warm-up does not.
 //
-// WarmingUp: an absence alert (Absence) opens no incident until one full evaluation span
-// (WarmupSpan) has passed since it was first synced (WarmupAnchor), because its first windows reach
+// WarmingUp: an absence alert (Absence) opens no incident until WarmupLength (one full evaluation
+// span, WarmupSpan, one more interval and a slack) has passed since it was first synced
+// (WarmupAnchor), because its first windows reach
 // back to a time when the rows it counts could not exist, so it is true by construction. The
 // firing is not hidden (status.state still mirrors HyperDX); only its incident waits. A component
 // that never comes up still opens its incident once the span has passed.
@@ -495,7 +496,8 @@ func (mg *Alert) OpensIncidents(home string, now time.Time, windows []Maintenanc
 		until, _ := mg.WarmingUntil()
 		c.Reason = ReasonWarmingUp
 		c.Message = "warming up until " + until.UTC().Format(time.RFC3339) + ": an absence alert opens no incident " +
-			"until one full evaluation span (interval x consecutiveWindows) has passed since it was first synced; " +
+			"until one full evaluation span (interval x consecutiveWindows) plus one more interval has passed since it was first synced, " +
+			"so that HyperDX has judged a window that began after the sync; " +
 			"a firing meanwhile is still shown in status.state"
 	default:
 		c.Status, c.Reason = metav1.ConditionTrue, ReasonCountsRecords
@@ -580,8 +582,29 @@ func (mg *Alert) WarmupAnchor() (time.Time, bool) {
 	return time.Time{}, false
 }
 
-// WarmingUntil is when the warm-up of an absence alert ends, rounded up to the second, and false
-// when the Alert is not an absence alert or is not synced yet.
+// WarmupSlack is added to the end of the warm-up: one pass of the controller (config.reconcileInterval)
+// to see the state HyperDX holds, and HyperDX's own run (about a minute) after a window closes. main
+// sets it from RECONCILE_INTERVAL.
+var WarmupSlack = 2 * time.Minute
+
+// WarmupLength is how long after the anchor an absence alert opens no incident: the span, one more
+// interval, and the slack.
+//
+// The span alone is too short. HyperDX judges ALIGNED windows (full clock hours for 1h, midnight to
+// midnight for 1d) and keeps the state it reached until the next window closes. An alert first
+// synced at 07:29 with a 1h interval is judged at 08:00 over 07:00-08:00, a window that began before
+// the sync, when the thing watched could not yet exist: ALERT, and it stays ALERT until 09:00. A
+// warm-up of one span would end at 08:29 and open an incident from that stale state, though the
+// check ran cleanly at 08:00 and 09:00. The first window that began after the sync begins less than
+// one interval after it, and consecutiveWindows of them must be judged before a state is not
+// stale: so the end is the anchor, plus the span, plus ONE more interval, plus the slack. It is a
+// safe upper bound; the alignment is not computed.
+func (mg *Alert) WarmupLength() time.Duration {
+	return mg.WarmupSpan() + mg.IntervalDuration() + WarmupSlack
+}
+
+// WarmingUntil is when the warm-up of an absence alert ends (the anchor plus WarmupLength), rounded
+// up to the second, and false when the Alert is not an absence alert or is not synced yet.
 func (mg *Alert) WarmingUntil() (time.Time, bool) {
 	if !mg.Absence() {
 		return time.Time{}, false
@@ -590,7 +613,7 @@ func (mg *Alert) WarmingUntil() (time.Time, bool) {
 	if !ok {
 		return time.Time{}, false
 	}
-	t := anchor.Add(mg.WarmupSpan())
+	t := anchor.Add(mg.WarmupLength())
 	if r := t.Truncate(time.Second); r.Before(t) {
 		t = r.Add(time.Second)
 	}

@@ -17,8 +17,8 @@ import (
 )
 
 // The Alerts of these tests are absence alerts: below 100 over 15m, the shape of the default
-// sre-telemetry-pipeline-stalled. The first sync is at 10:00:00 on the test clock, so a span of one
-// 15m window ends at 10:15:00.
+// sre-telemetry-pipeline-stalled. The first sync is at 10:00:00 on the test clock, so the warm-up of
+// one 15m window ends at 10:32:00: the span (10:15), one more interval (10:30), and the 2m slack.
 const absent = "warmup-absent"
 
 func clockOn(h, m, s int) time.Time { return time.Date(2026, 12, 19, h, m, s, 0, time.UTC) }
@@ -93,8 +93,8 @@ func TestWhichThresholdTypesAreAbsenceAlerts(t *testing.T) {
 	eq(t, "below with no threshold (1)", d.Absence(), true)
 }
 
-// The warm-up ends at first sync + interval, to the second: a second before it nothing opens, at it
-// the next pass opens the incident. The controls: an `above` alert opens at once, and so does the
+// The warm-up ends at first sync + span + one interval + the slack, to the second: a second before
+// it nothing opens, at it the next pass opens the incident. The controls: an `above` alert opens at once, and so does the
 // absence alert once the span has passed, so a component that never comes up still pages.
 func TestAnAbsenceAlertOpensNoIncidentUntilOneSpanHasPassed(t *testing.T) {
 	now := clockOn(10, 0, 0)
@@ -104,7 +104,7 @@ func TestAnAbsenceAlertOpensNoIncidentUntilOneSpanHasPassed(t *testing.T) {
 		when   time.Time
 		opened bool
 	}{
-		{clockOn(10, 0, 1), false}, {clockOn(10, 14, 59), false}, {clockOn(10, 15, 0), true},
+		{clockOn(10, 0, 1), false}, {clockOn(10, 15, 0), false}, {clockOn(10, 31, 59), false}, {clockOn(10, 32, 0), true},
 	} {
 		now = c.when
 		*got = nil
@@ -119,7 +119,7 @@ func TestAnAbsenceAlertOpensNoIncidentUntilOneSpanHasPassed(t *testing.T) {
 			eq(t, "reason", reason, "CountsRecords")
 		} else {
 			eq(t, "reason", reason, "WarmingUp")
-			if !strings.Contains(msg, "until 2026-12-19T10:15:00Z") {
+			if !strings.Contains(msg, "until 2026-12-19T10:32:00Z") {
 				t.Errorf("message does not name until when: %q", msg)
 			}
 		}
@@ -131,7 +131,8 @@ func TestAnAbsenceAlertOpensNoIncidentUntilOneSpanHasPassed(t *testing.T) {
 	eq(t, "above", r, "CountsRecords")
 }
 
-// The warm-up is interval x consecutiveWindows: 3 windows of 5m end 15m after the first sync, not 5m.
+// The span is interval x consecutiveWindows: 3 windows of 5m are 15m, not 5m, and the warm-up ends
+// 22m after the first sync (15m, one more 5m interval, 2m slack).
 func TestTheWarmupSpanIncludesConsecutiveWindows(t *testing.T) {
 	now := clockOn(10, 0, 0)
 	h := warm(t, &now, absenceCR(absent, func(a *v1alpha1.Alert) { a.Spec.Interval, a.Spec.ConsecutiveWindows = "5m", 3 }))
@@ -140,7 +141,7 @@ func TestTheWarmupSpanIncludesConsecutiveWindows(t *testing.T) {
 		when   time.Time
 		reason string
 	}{
-		{clockOn(10, 5, 0), "WarmingUp"}, {clockOn(10, 14, 59), "WarmingUp"}, {clockOn(10, 15, 0), "CountsRecords"},
+		{clockOn(10, 5, 0), "WarmingUp"}, {clockOn(10, 15, 0), "WarmingUp"}, {clockOn(10, 21, 59), "WarmingUp"}, {clockOn(10, 22, 0), "CountsRecords"},
 	} {
 		now = c.when
 		h.pass(1)
@@ -181,7 +182,7 @@ func TestTheAnchorIsSetOnceAndNeverMoves(t *testing.T) {
 	eq(t, "unmoved by a recreate", after.FirstSyncedAt.UTC(), clockOn(10, 0, 0))
 	r, _ := opens(t, h.get(absent))
 	eq(t, "still inside the original span", r, "WarmingUp")
-	now = clockOn(10, 15, 0)
+	now = clockOn(10, 32, 0)
 	h.pass(1)
 	r, _ = opens(t, h.get(absent))
 	eq(t, "the original span ends it, the recreate did not restart it", r, "CountsRecords")
@@ -249,7 +250,11 @@ func TestWarmupPrecedence(t *testing.T) {
 	h2now = clockOn(10, 31, 0)
 	h2.pass(1)
 	r, _ = opens(t, h2.get(absent))
-	eq(t, "window over at 10:31, span (30m from 10:00) over at 10:30", r, "CountsRecords")
+	eq(t, "window over at 10:31, the warm-up (30m span, 30m interval, 2m slack) ends at 11:02", r, "WarmingUp")
+	h2now = clockOn(11, 2, 0)
+	h2.pass(1)
+	r, _ = opens(t, h2.get(absent))
+	eq(t, "warm-up over", r, "CountsRecords")
 
 	h3now := clockOn(10, 0, 0)
 	h3 := warm(t, &h3now, absenceCR(absent, func(a *v1alpha1.Alert) { a.Spec.Interval, a.Spec.ConsecutiveWindows = "5m", 6 }))
@@ -261,18 +266,22 @@ func TestWarmupPrecedence(t *testing.T) {
 	h3now = clockOn(10, 7, 0)
 	h3.pass(1)
 	r, msg := opens(t, h3.get(absent))
-	eq(t, "the window is over, 30m span is not", r, "WarmingUp")
-	if !strings.Contains(msg, "10:30:00") {
+	eq(t, "the window is over, the warm-up (30m span, 5m interval, 2m slack) is not", r, "WarmingUp")
+	if !strings.Contains(msg, "10:37:00") {
 		t.Errorf("message %q", msg)
 	}
 	h3now = clockOn(10, 30, 0)
 	h3.pass(1)
 	r, _ = opens(t, h3.get(absent))
-	eq(t, "span over", r, "CountsRecords")
+	eq(t, "span over, warm-up not", r, "WarmingUp")
+	h3now = clockOn(10, 37, 0)
+	h3.pass(1)
+	r, _ = opens(t, h3.get(absent))
+	eq(t, "warm-up over", r, "CountsRecords")
 }
 
 // The warm-up changes the status at its edges only: quiet passes inside it write nothing, and the
-// condition keeps its transition time until the span ends. The control is the span ending.
+// condition keeps its transition time until the warm-up ends. The control is the warm-up ending.
 func TestAQuietPassWhileWarmingWritesNothing(t *testing.T) {
 	now := clockOn(10, 0, 0)
 	h := warm(t, &now, absenceCR(absent))
@@ -286,7 +295,7 @@ func TestAQuietPassWhileWarmingWritesNothing(t *testing.T) {
 			t.Fatalf("a quiet pass changed the status:\n before %+v\n after  %+v", before, got)
 		}
 	}
-	now = clockOn(10, 15, 0)
+	now = clockOn(10, 32, 0)
 	h.pass(1)
 	if reflect.DeepEqual(h.status(absent).Conditions, before.Conditions) {
 		t.Fatal("control: the end of the span changed nothing")
@@ -311,10 +320,10 @@ func TestTheWarmupEndRequeuesTheAlert(t *testing.T) {
 		when time.Time
 		want time.Duration
 	}{
-		{absent, clockOn(10, 14, 30), 30*time.Second + warmupSlack},
+		{absent, clockOn(10, 31, 30), 30*time.Second + warmupSlack},
 		{absent, clockOn(10, 5, 0), time.Minute},           // the poll comes first
-		{absent, clockOn(10, 15, 0), time.Minute},          // over: nothing to wait for
-		{"warmup-above", clockOn(10, 14, 30), time.Minute}, // not an absence alert
+		{absent, clockOn(10, 32, 0), time.Minute},          // over: nothing to wait for
+		{"warmup-above", clockOn(10, 31, 30), time.Minute}, // not an absence alert
 	} {
 		now = c.when
 		res, err := w.Reconcile(context.Background(), req(c.name))

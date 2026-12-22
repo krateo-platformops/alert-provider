@@ -156,6 +156,8 @@ func serviceAuth(jwt *incident.ServiceJWT, analysis, compare time.Duration) (for
 func run(log logging.Logger) error {
 	namespace := getenv("NAMESPACE", "krateo-system")
 	interval := time.Duration(envInt("RECONCILE_INTERVAL", 60, 0)) * time.Second
+	// The warm-up of an absence alert also waits one pass and HyperDX's run (see WarmupLength).
+	v1alpha1.WarmupSlack = interval + time.Minute
 	a2a := &incident.A2A{
 		URL: agentURL(),
 		// Above the agentgateway LLM route's 600s timeout: a slow model call is silence on the stream.

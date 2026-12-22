@@ -264,15 +264,21 @@ no window, and its firing opens its incident. `Suppress` is what an Alert that s
 An alert whose firing means too few rows is true by construction on a fresh install: its first
 windows reach back to a time when the rows it counts could not exist, and HyperDX reads a window
 with no rows as 0. So an **absence alert** opens no incident until one full evaluation span,
-`spec.interval` times `spec.consecutiveWindows` (1 when unset), has passed since the Alert was first
-synced to HyperDX (`status.firstSyncedAt`). It is the comparison that decides, evaluated at 0:
+`spec.interval` times `spec.consecutiveWindows` (1 when unset), plus one more `spec.interval` and a
+slack of one pass and HyperDX's run (`config.reconcileInterval` plus a minute), has passed since
+the Alert was first synced to HyperDX (`status.firstSyncedAt`). The extra interval is needed
+because HyperDX judges aligned windows (full clock hours for `1h`) and keeps the state it reached
+until the next window closes: an alert synced at 07:29 with a 1h interval is judged at 08:00 over
+07:00 to 08:00, a window that began before the sync, reads ALERT, and holds it until 09:00; a
+warm-up of one span would end at 08:29 on that stale state. The end is a safe upper bound, not the
+alignment computed exactly. It is the comparison that decides, evaluated at 0:
 `below` a positive threshold, `below_or_equal` a non-negative one, `equal 0`, `not_equal` a
 non-zero one, `not_between` whose lower bound is above 0, and `between` only when its range
 contains 0. `above` and `above_exclusive` alerts, and a `between` over a positive range (it fires
 on rows that are there), are not absence alerts and are unchanged.
 
 While it warms up, the `OpensIncidents` condition is `False`, reason `WarmingUp`, and its message
-names until when (rounded up to the second). The firing is not hidden: `status.state` mirrors
+names until when (rounded up to the second); a firing that reads ALERT from a window that began before the sync opens nothing. The firing is not hidden: `status.state` mirrors
 HyperDX, and a firing is logged, but no incident opens. `MaintenanceWindow` comes before it in
 precedence, `AggregatedValue` and `Paused` before both. Nothing is armed by a healthy sample: a
 component that never comes up fires, and opens its incident, once the span has passed. The anchor
