@@ -36,10 +36,17 @@ chart() { # chart <dir> [emptydata|emptykey]
     emptykey)  sed -i 's/^type: Opaque$/type: Opaque\ndata:\n  accessKey: ""/' "$1/templates/hyperdx-token-secret.yaml" ;;
   esac
 }
-install() { helm upgrade --install "$1" "$2" -n "$NS" --create-namespace --set image.repository=registry.invalid/alert-provider "${@:3}" >/dev/null; }
+# The pod runs the pause image: it pulls, so the kubelet gets to the Secret reference (it resolves the
+# environment only after the image is there); with no Secret key it waits in CreateContainerConfigError,
+# and with the key it runs.
+install() { helm upgrade --install "$1" "$2" -n "$NS" --create-namespace --set image.repository=registry.k8s.io/pause --set image.tag=3.10 "${@:3}" >/dev/null; }
 data() { k get secret "$SECRET" -o jsonpath='{.data}' 2>/dev/null; }
-fill() { # fill as the Job's ServiceAccount does: a merge patch of stringData
-  k "$BOOT" patch secret "$SECRET" --type merge -p "{\"stringData\":{\"token\":\"T-$(rand)\",\"accessKey\":\"A-$(rand)\"}}" >/dev/null
+APISERVER=$(kubectl config view --raw --minify -o jsonpath='{.clusters[0].cluster.server}')
+kubectl config view --raw --minify -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' | base64 -d > "$W/ca.crt"
+fill() { # as the Job does: a merge patch of stringData, with the bootstrap ServiceAccount's own token (kubectl patch would GET first)
+  local tok; tok=$(k create token krateo-alert-provider-bootstrap)
+  curl -sS --fail-with-body --cacert "$W/ca.crt" -X PATCH -H "Authorization: Bearer $tok" -H 'Content-Type: application/merge-patch+json' \
+    -d "{\"stringData\":{\"token\":\"T-$(rand)\",\"accessKey\":\"A-$(rand)\"}}" "$APISERVER/api/v1/namespaces/$NS/secrets/$SECRET" >/dev/null
 }
 manifest_secret() { # the Secret document of a release revision, "" when there is none
   helm get manifest "$1" -n "$NS" --revision "$2" | python3 -I -c '
@@ -71,7 +78,7 @@ own=$(k get secret "$SECRET" -o jsonpath='{.metadata.annotations.meta\.helm\.sh/
 reason=""
 for _ in $(seq 1 40); do
   reason=$(k get pods -l app=krateo-alert-provider -o jsonpath='{.items[0].status.containerStatuses[0].state.waiting.reason}' 2>/dev/null)
-  [ -n "$reason" ] && break; sleep 3
+  case "$reason" in ""|ContainerCreating|PodInitializing) ;; *) break;; esac; sleep 3
 done
 [ "$reason" = "CreateContainerConfigError" ] && pass "A: with the Secret empty the pod waits in CreateContainerConfigError" || fail "A: the pod's waiting reason with the Secret empty is '$reason'"
 # the Job's ServiceAccount fills it; and can do nothing else
@@ -82,18 +89,20 @@ for v in get list update delete; do
 done
 [ "$(k auth can-i patch secret/other "$BOOT")" = no ] && pass "A: ... nor patch another Secret" || fail "A: the bootstrap ServiceAccount can patch another Secret"
 [ "$(k auth can-i create secret "$BOOT")" = no ] && pass "A: ... nor create one" || fail "A: the bootstrap ServiceAccount can create a Secret"
-pull=""
+run=""
 for _ in $(seq 1 40); do
-  pull=$(k get pods -l app=krateo-alert-provider -o jsonpath='{.items[0].status.containerStatuses[0].state.waiting.reason}' 2>/dev/null)
-  case "$pull" in ErrImagePull|ImagePullBackOff) break;; esac; sleep 3
+  run=$(k get pods -l app=krateo-alert-provider -o jsonpath='{.items[0].status.containerStatuses[0].state.running.startedAt}' 2>/dev/null)
+  [ -n "$run" ] && break; sleep 3
 done
-case "$pull" in ErrImagePull|ImagePullBackOff) pass "A: once the Secret is filled the pod gets past its configuration to the image pull ($pull)";; *) fail "A: after the fill the pod is '$pull'";; esac
+[ -n "$run" ] && pass "A: once the Secret is filled the pod's container starts" || fail "A: after the fill the container did not start"
 for i in 61 62; do install a "$W/a" --set config.reconcileInterval=$i; done
 [ "$(data)" = "$t0" ] && pass "A: after two upgrades the token is byte for byte the same" || fail "A: the token changed across two upgrades"
 m1=$(manifest_secret a 1); m2=$(manifest_secret a 2); m3=$(manifest_secret a 3)
 [ -n "$m1" ] && [ "$m1" = "$m2" ] && [ "$m2" = "$m3" ] && pass "A: the Secret document is the same in revisions 1, 2 and 3 (the manifest does not flip)" || fail "A: the Secret document differs between revisions"
 printf '%s\n' "$m1" | grep -Eq '^(data|stringData|binaryData):' && fail "A: the manifest carries data" || pass "A: the manifest holds no data and no stringData"
-helm get all a -n "$NS" | grep -q "$(k get secret "$SECRET" -o jsonpath='{.data.accessKey}' | base64 -d)" && fail "A: a copy of the token is in the Helm release" || pass "A: no copy of the token is in the Helm release"
+tokval=$(k get secret "$SECRET" -o jsonpath='{.data.accessKey}' | base64 -d)
+[ -n "$tokval" ] || fail "A: control: the accessKey is empty, the release check proves nothing"
+if helm get all a -n "$NS" | grep -qF "$tokval"; then fail "A: a copy of the token is in the Helm release"; else pass "A: no copy of the token is in the Helm release"; fi
 helm uninstall a -n "$NS" >/dev/null
 [ "$(data)" = "$t0" ] && pass "A: after the uninstall the Secret is still there, byte for byte" || fail "A: the uninstall removed or changed the Secret"
 install a "$W/a"
