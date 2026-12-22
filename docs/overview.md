@@ -493,9 +493,13 @@ An incident closes only when ALL of these hold; any other is left as it is:
   its incidents for two days after it.
 - Data arrived. An alert that reads OK may be one nobody is measuring: when collection stops, an
   `above` rule reads the empty window as 0. So, only once there is an incident that could close,
-  the provider asks HyperDX whether every 15-minute piece (the interval's length for 1m and 5m
-  alerts) of the recovery time, at most the last hour, has data: for a log or span alert any row of
-  the rows that `spec.evidenceWhere` names as proof of collection (every row of the source when it is
+  the provider asks HyperDX whether every piece of the judged window and the recovery time has data.
+  The window begins one evaluation span (interval times `consecutiveWindows`) before the recovery
+  time, which begins at `stateSince` (an Alert OK for longer than `recoveredAfter` counts only
+  `recoveredAfter` of it, so it is not asked about everything since); it is at least one hour, and ends at the newest complete piece that is more than two minutes old (data can
+  still be on its way there). Pieces are the interval, but at least 5 minutes and at most 15, so a
+  1-minute alert has 5-minute pieces and a 1d alert has about a hundred 15-minute pieces, asked in
+  one question: an alert judged over a day is not vouched for by its last hour. For a log or span alert a piece has data when it holds any row of
   empty), NEVER those the alert's own `where` matches (0 matching rows is the healthy case there).
   A log table holds several streams that arrive by different ways (container logs through the node
   collectors, Kubernetes events through the deployment collector, OTLP logs from programs): without
@@ -512,11 +516,11 @@ An incident closes only when ALL of these hold; any other is left as it is:
   `closedReason.writers`, so it recorded `user`), or it has none two minutes later (incident-provider writes it a moment after the close, so the check waits for it over the normal passes and closes nothing more meanwhile), the provider
   logs an error, `[incident] ERROR incidents are no longer closed as recovered: the first one closed carries a
   resolution.by other than alert-recovered, so incident-provider does not record the reason (set closedReason.writers there, then restart alert-provider); incidents
-  closed so far: 1`, and closes no more until it is restarted: after correcting the setting, restart alert-provider. The check starts anew after every restart, but costs nothing when an earlier close is still in the alert's list WITH a right history: the latest incident the provider closed as recovered, if its `resolution.by` is `alert-recovered`, stands for the first check. A wrong or missing old history decides nothing, so a corrected setting and a restart are enough: the first close of the process is read back as usual (at most one wrong history per restart). Until that read-back the first close is the only one, so at most ONE incident gets a wrong history.
+  closed so far: 1`, and closes no more until it is restarted: after correcting the setting, restart alert-provider. The check starts anew after every restart, but costs nothing when an earlier close is still in the alert's list WITH a right history: the latest incident the provider closed as recovered, if its `resolution.by` is `alert-recovered`, stands for the first check. A wrong or missing old history decides nothing, so a corrected setting and a restart are enough: the first close of the process is read back as usual (at most one wrong history per restart). Until that read-back the first close is the only one, so at most ONE incident gets a wrong history. The first place is taken under a lock before the patch, so alerts that recover at the same moment cannot each close a first one: whoever finds it taken closes nothing in that pass, and the place goes back when the pass closes nothing after all (no evidence, a firing meanwhile, a refused patch). If the first incident was deleted before it was read back, that decides nothing: the log says so once, and the next close is the first again and is read back. Any other read error waits, and is logged once, not at every pass. Before the patch the provider compares the firing count again: a firing that came in during the evidence question closes nothing in that pass.
 
 When does an incident close by itself, and when on purpose not? It closes by itself when its alert
 has read OK, in an evaluation that happened after the last push, with data in every piece of the
-last hour, for the whole of `config.recoveredAfter`, and it has no analysis, no person's hand on it
+judged window and the recovery time, for the whole of `config.recoveredAfter`, and it has no analysis, no person's hand on it
 and no severity of `Critical` or unknown. It stays open on purpose in every other case: a read
 that failed, a HyperDX alert nobody has evaluated yet, a window with no data (the alert could be
 OK because collection stopped), a Critical incident (a person decides), one with an analysis (its

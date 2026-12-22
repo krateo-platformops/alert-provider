@@ -24,21 +24,42 @@ import (
 // stream that still arrives vouches for one that has stopped; and when only ONE node's collector
 // fails, the other nodes' rows still match even with it.
 
-// evidencePiece is the length of one piece of the recovery time: the Alert's interval, at most 15
-// minutes, at least a minute.
+// evidencePiece is the length of one piece of the judged window and the recovery time: the Alert's
+// interval, at least 5 minutes (a 1-minute alert gets 5-minute pieces, or its incidents would
+// practically never close) and at most 15, so a 1d alert's window is about a hundred pieces in one question.
 func evidencePiece(a *v1alpha1.Alert) (time.Duration, string) {
 	switch d := a.IntervalDuration(); {
 	case d >= 15*time.Minute:
 		return 15 * time.Minute, "15m"
-	case d >= 5*time.Minute:
-		return 5 * time.Minute, "5m"
 	default:
-		return time.Minute, "1m"
+		return 5 * time.Minute, "5m"
 	}
 }
 
-// evidenceSpan is the most of the recovery time that is looked at: the last hour.
-const evidenceSpan = time.Hour
+// evidenceMin is the least that is looked at, however short the window and the recovery are.
+const evidenceMin = time.Hour
+
+// evidenceLag is the newest time left out of the question: data can still be on its way there.
+const evidenceLag = 2 * time.Minute
+
+// evidenceFrom is where the evidence begins: the start of the window that gave the OK, since minus
+// one interval times consecutiveWindows (WarmupSpan), through the recovery time up to at; at least
+// an hour. An alert judged over a day is not vouched for by its last hour: collection down from
+// 00:00 to 22:00 reads OK at midnight, and the incident must not close at 01:00. The recovery time
+// counts at most recovered, the time the Alert must have been OK for (a long-recovered Alert is not
+// asked about everything since). At most two windows plus the recovery time, which this never
+// exceeds: it is one window plus the recovery time.
+func evidenceFrom(a *v1alpha1.Alert, since, at time.Time, recovered time.Duration) time.Time {
+	recovery := at.Sub(since)
+	if recovered > 0 && recovery > recovered {
+		recovery = recovered
+	}
+	span := recovery + a.WarmupSpan()
+	if span < evidenceMin {
+		span = evidenceMin
+	}
+	return at.Add(-span)
+}
 
 // bucketReader is the part of the HyperDX client the evidence reads.
 type bucketReader interface {
@@ -82,19 +103,18 @@ func newEvidenceQuery(read bucketReader, a *v1alpha1.Alert, source map[string]an
 	return q
 }
 
-// check is nil when every piece of the recovery time before at has data: the last min(at-since, 1h)
-// in whole pieces, ending at the last piece that is complete. A piece with none, a read that fails
-// and a timeout are an error that says which: the incident stays open.
-func (q *evidenceQuery) check(ctx context.Context, since, at time.Time) error {
+// check is nil when every piece from `from` (the start of the judged window, see evidenceFrom) to
+// the newest complete piece before at less evidenceLag has data. A piece with none, a read that
+// fails and a timeout are an error that says which: the incident stays open.
+func (q *evidenceQuery) check(ctx context.Context, from, at time.Time) error {
 	if q == nil || q.read == nil || q.source == nil {
 		return fmt.Errorf("no source to read the evidence from")
 	}
-	span := min(at.Sub(since), evidenceSpan)
-	n := int((span + q.piece - 1) / q.piece)
+	end := at.Add(-evidenceLag).UTC().Truncate(q.piece)
+	n := int((end.Sub(from) + q.piece - 1) / q.piece)
 	if n < 1 {
 		n = 1
 	}
-	end := at.UTC().Truncate(q.piece)
 	start := end.Add(-time.Duration(n) * q.piece)
 	buckets, err := q.read.GroupBuckets(ctx, q.source, q.sel, q.granularity, start, end)
 	if err != nil {

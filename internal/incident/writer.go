@@ -233,6 +233,10 @@ type Writer struct {
 	firstClose    *firstClose
 	closeVerified bool
 	closeOff      bool
+	// firstPending says a pass holds the first place (it is evidence-checking or patching its first
+	// close); readBackNote is the last read-back error the log said, so it is said once.
+	firstPending bool
+	readBackNote string
 	// noEvidenceSaid holds the incidents whose missing evidence the log has said once.
 	noEvidenceSaid map[string]bool
 }

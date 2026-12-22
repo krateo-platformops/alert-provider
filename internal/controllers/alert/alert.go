@@ -1181,8 +1181,11 @@ func (f *firings) recover(ctx context.Context, a *v1alpha1.Alert, live string, m
 	if after, ok := a.EvaluatedAfter(); !ok || m.at.Before(after) {
 		return
 	}
+	// The window is worked out here, from the Alert as this pass read it: the question runs later, off
+	// the reconcile, and must not read an Alert a later pass is changing.
+	from, at := evidenceFrom(a, since, m.at, f.recoveredAfter), m.at
 	r := incident.Recovered{Namespace: a.Namespace, Name: a.Name, Since: since, At: m.at, Severity: a.Spec.Severity,
-		Evidence: func(ctx context.Context) error { return ev.check(ctx, since, m.at) }}
+		Evidence: func(ctx context.Context) error { return ev.check(ctx, from, at) }}
 	runCtx := tracing.Detach(f.ctx, ctx)
 	f.run(func() { f.recovered(runCtx, r) })
 }

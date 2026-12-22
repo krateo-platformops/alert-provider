@@ -77,7 +77,7 @@ func TestLogEvidenceIsTheWholeSourceInEveryPiece(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			f := &fakeBuckets{buckets: c.buckets, err: c.err}
 			q := newEvidenceQuery(f, logAlert(), source, hyperdx.CountSelect("ResourceAttributes['x'] = 'y'"))
-			err := q.check(context.Background(), evidenceAt.Add(-3*time.Hour), evidenceAt)
+			err := q.check(context.Background(), evidenceAt.Add(-time.Hour), evidenceAt)
 			switch {
 			case c.wantErr == "" && err != nil:
 				t.Fatalf("evidence refused: %v", err)
@@ -96,30 +96,109 @@ func TestLogEvidenceIsTheWholeSourceInEveryPiece(t *testing.T) {
 	}
 }
 
-// The recovery time shorter than an hour is looked at as it is, in whole pieces (at least one).
-func TestEvidenceCoversTheRecoveryTimeUpToAnHour(t *testing.T) {
+// The window is looked at from `from` to the newest complete piece, in whole pieces (at least one),
+// and the newest two minutes are left out: data can still be on its way there.
+func TestEvidenceCoversTheWindowInWholePieces(t *testing.T) {
 	end := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
 	for _, c := range []struct {
-		recovered time.Duration
-		pieces    int
-	}{{10 * time.Minute, 1}, {16 * time.Minute, 2}, {45 * time.Minute, 3}, {61 * time.Minute, 4}, {30 * time.Hour, 4}} {
+		before time.Duration // `from` before the end of the last complete piece
+		pieces int
+	}{{time.Minute, 1}, {15 * time.Minute, 1}, {16 * time.Minute, 2}, {45 * time.Minute, 3}, {61 * time.Minute, 5}, {25 * time.Hour, 100}} {
 		f := &fakeBuckets{}
 		f.buckets = pieces(end.Add(-time.Duration(c.pieces)*15*time.Minute), end, 15*time.Minute, 3)
 		q := newEvidenceQuery(f, logAlert(), map[string]any{"id": "s"}, hyperdx.CountSelect(""))
-		if err := q.check(context.Background(), evidenceAt.Add(-c.recovered), evidenceAt); err != nil {
-			t.Errorf("recovered %v: %v", c.recovered, err)
+		if err := q.check(context.Background(), end.Add(-c.before), evidenceAt); err != nil {
+			t.Errorf("from %v before the end: %v", c.before, err)
 		}
 		eq(t, "pieces", int(f.end.Sub(f.start)/(15*time.Minute)), c.pieces)
+		if !f.end.Equal(end) {
+			t.Errorf("the question ends %v, want the last complete piece %v", f.end, end)
+		}
+	}
+	// the newest two minutes are left out: 12:05:30 is not 12:00..12:15's complete piece, and 12:15:30
+	// ends at 12:00 too, since 12:13:30 is inside the piece 12:00..12:15
+	f := &fakeBuckets{buckets: pieces(end.Add(-time.Hour), end.Add(15*time.Minute), 15*time.Minute, 3)}
+	q := newEvidenceQuery(f, logAlert(), map[string]any{"id": "s"}, hyperdx.CountSelect(""))
+	_ = q.check(context.Background(), end.Add(-time.Hour), end.Add(16*time.Minute))
+	if !f.end.Equal(end) {
+		t.Errorf("at 12:16 the newest two minutes and the open piece are left out: ends %v, want %v", f.end, end)
+	}
+	_ = q.check(context.Background(), end.Add(-time.Hour), end.Add(17*time.Minute+30*time.Second))
+	if !f.end.Equal(end.Add(15 * time.Minute)) {
+		t.Errorf("at 12:17:30 the piece 12:00 to 12:15 is complete and older than two minutes: ends %v", f.end)
 	}
 }
 
-// A shorter interval gets a piece of its own length.
+// A piece is the interval, at least 5 minutes and at most 15.
 func TestEvidencePieceFollowsTheInterval(t *testing.T) {
-	for interval, want := range map[string]string{"1m": "1m", "5m": "5m", "15m": "15m", "1h": "15m", "1d": "15m"} {
+	for interval, want := range map[string]string{"1m": "5m", "5m": "5m", "15m": "15m", "30m": "15m", "1h": "15m", "1d": "15m"} {
 		a := logAlert()
 		a.Spec.Interval = interval
 		_, name := evidencePiece(a)
 		eq(t, interval, name, want)
+	}
+}
+
+// Where the evidence begins: the start of the window that gave the OK, at least an hour.
+// MUTATION: looking back only the last hour fails the 1d row.
+func TestEvidenceBeginsWithTheJudgedWindow(t *testing.T) {
+	at := time.Date(2026, 12, 23, 1, 0, 0, 0, time.UTC)
+	since := at.Add(-61 * time.Minute) // OK since just before midnight
+	for _, c := range []struct {
+		interval string
+		windows  int32
+		want     time.Duration // the evidence begins this long before at
+	}{
+		{"15m", 1, time.Hour},               // 61 minutes + 15 minutes is more than an hour
+		{"5m", 1, time.Hour},                // 5 minutes + 1 hour
+		{"1d", 1, 24*time.Hour + time.Hour}, // the whole judged day and the recovery time
+		{"6h", 2, 12*time.Hour + time.Hour}, // two windows of six hours
+		{"1m", 1, time.Hour},
+	} {
+		a := logAlert()
+		a.Spec.Interval = c.interval
+		a.Spec.ConsecutiveWindows = c.windows
+		got := at.Sub(evidenceFrom(a, since, at, time.Hour))
+		want := c.want
+		if c.interval == "15m" || c.interval == "5m" || c.interval == "1m" {
+			want = time.Hour + a.WarmupSpan() // recovery (the hour) plus one window
+		}
+		eq(t, c.interval, got, want)
+	}
+	// an Alert OK for a month: the recovery time counts as the hour it must have been OK for, not the month
+	a := logAlert()
+	a.Spec.Interval = "1d"
+	eq(t, "long recovered", at.Sub(evidenceFrom(a, at.Add(-30*24*time.Hour), at, time.Hour)), 25*time.Hour)
+}
+
+// A 1d alert is judged over the whole day: collection down for hours during it and back for the last hour
+// is not evidence, though the last hour is full.
+// MUTATION: asking only about the last hour fails this.
+func TestEvidenceOfADayAlertCoversTheDay(t *testing.T) {
+	a := logAlert()
+	a.Spec.Interval = "1d"
+	at := time.Date(2026, 12, 23, 1, 0, 0, 0, time.UTC)
+	since := at.Add(-61 * time.Minute)
+	end := time.Date(2026, 12, 23, 0, 45, 0, 0, time.UTC) // 01:00 less the two minutes, in whole 15 minutes
+	from := evidenceFrom(a, since, at, time.Hour)
+	full := pieces(end.Add(-25*time.Hour), end, 15*time.Minute, 20)
+	var gap []hyperdx.Bucket
+	for _, b := range full {
+		// down from 00:00 to 22:00 the day before
+		if b.Start.Before(time.Date(2026, 12, 22, 22, 0, 0, 0, time.UTC)) && !b.Start.Before(time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC)) {
+			continue
+		}
+		gap = append(gap, b)
+	}
+	f := &fakeBuckets{buckets: gap}
+	q := newEvidenceQuery(f, a, map[string]any{"id": "s"}, hyperdx.CountSelect(""))
+	if err := q.check(context.Background(), from, at); err == nil || !strings.Contains(err.Error(), "2026-12-22T00:00:00Z") {
+		t.Errorf("a day with a gap of 22 hours was vouched for by its last hour: %v", err)
+	}
+	eq(t, "pieces in one question", int(f.end.Sub(f.start)/(15*time.Minute)), 99)
+	f.buckets = full
+	if err := q.check(context.Background(), from, at); err != nil {
+		t.Errorf("a full day: %v", err)
 	}
 }
 
@@ -135,14 +214,14 @@ func TestMetricEvidenceIsThePointsOfTheSameName(t *testing.T) {
 	end := time.Date(2026, 12, 22, 12, 5, 0, 0, time.UTC)
 	f := &fakeBuckets{buckets: pieces(end.Add(-time.Hour), end, 5*time.Minute, 0)} // a gauge that reads 0 is a point
 	q := newEvidenceQuery(f, a, map[string]any{"id": "metrics"}, tile)
-	if err := q.check(context.Background(), evidenceAt.Add(-2*time.Hour), evidenceAt); err != nil {
+	if err := q.check(context.Background(), evidenceAt.Add(-time.Hour), evidenceAt); err != nil {
 		t.Fatalf("points of 0 refused: %v", err)
 	}
 	eq(t, "question", []any{f.sel.AggFn, f.sel.Where, f.sel.MetricName, f.sel.MetricType, len(f.sel.GroupBy), f.sel.Formula, f.granularity},
 		[]any{"sum", "", "k8s.volume.used", "sum", 0, "", "5m"})
 	// the metric is gone
 	f.buckets = nil
-	err := q.check(context.Background(), evidenceAt.Add(-2*time.Hour), evidenceAt)
+	err := q.check(context.Background(), evidenceAt.Add(-time.Hour), evidenceAt)
 	if err == nil || !strings.Contains(err.Error(), "no points of k8s.volume.used") {
 		t.Errorf("a metric that is not there: %v", err)
 	}
@@ -172,7 +251,7 @@ func TestEvidenceWhereNamesTheStreamThatProvesCollection(t *testing.T) {
 	f := &fakeBuckets{byWhere: map[string][]hyperdx.Bucket{"": pieces(start, end, 15*time.Minute, 40)}}
 	source := map[string]any{"id": "src-logs"}
 	check := func(a *v1alpha1.Alert) error {
-		return newEvidenceQuery(f, a, source, hyperdx.CountSelect(a.Spec.Where)).check(context.Background(), evidenceAt.Add(-3*time.Hour), evidenceAt)
+		return newEvidenceQuery(f, a, source, hyperdx.CountSelect(a.Spec.Where)).check(context.Background(), evidenceAt.Add(-time.Hour), evidenceAt)
 	}
 	a := logAlert()
 	a.Spec.EvidenceWhere = containerLogs

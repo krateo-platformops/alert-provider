@@ -178,27 +178,60 @@ const ResolutionWrongText = "[incident] ERROR incidents are no longer closed as 
 // over the normal passes and without blocking one, and closes nothing more meanwhile.
 const resolutionWait = 2 * time.Minute
 
-// mayCloseMore reads back the first incident this process closed as recovered, and says whether
-// more may be closed: yes once its status.resolution.by is alert-recovered (and then always), no
-// while it has no resolution yet (within resolutionWait), and no for good, with an error in the log,
-// when it has another one (user, when incident-provider does not know the reason) or none after
-// resolutionWait. Nothing is read before the first close. The check is per process: a restart asks
-// again, unless an incident of the alert closed earlier already shows the history (see useHistory).
-func (w *Writer) mayCloseMore(ctx context.Context) bool {
+// mayCloseMore says whether this pass may close, and whether it is the FIRST close of the process,
+// which is closed alone and read back before any other. The first place is RESERVED here, under the
+// lock and before the patch, so that several alerts that recover at once cannot each be told "yes":
+// whoever finds it taken, or its incident not read back yet, closes nothing in this pass. A
+// reservation is given back with releaseFirst when the pass does not close after all (no evidence, a
+// firing meanwhile, a refused patch).
+//
+// Once an incident has been closed first, its status.resolution.by is read: alert-recovered
+// verifies the process for good (and then every pass may close); no resolution yet, within
+// resolutionWait, waits (incident-provider writes it a moment after the close); another value, or
+// none after resolutionWait, switches closing off with an error in the log; an incident that no
+// longer exists (a person deleted it, or a clean-up did) decides nothing: the next close is the first
+// again and is checked. Any other read error waits, and is logged once, not at every pass. The check
+// is per process: a restart asks again, unless an incident closed earlier already shows the history
+// (see useHistory).
+func (w *Writer) mayCloseMore(ctx context.Context) (ok, first bool) {
 	w.mu.Lock()
-	off, verified, first := w.closeOff, w.closeVerified, w.firstClose
+	off, verified, pending, prior := w.closeOff, w.closeVerified, w.firstPending, w.firstClose
 	w.mu.Unlock()
-	if off {
-		return false
+	switch {
+	case off || pending:
+		return false, false
+	case verified:
+		return true, false
+	case prior == nil:
+		return w.reserveFirst(), true
 	}
-	if verified || first == nil {
-		return true
+	obj, err := w.kube.Get(ctx, prior.ns, prior.name)
+	switch {
+	case err != nil && code(err) == 404:
+		w.mu.Lock()
+		if w.firstClose == prior {
+			w.firstClose = nil
+			w.readBackNote = ""
+			w.mu.Unlock()
+			w.log.Info(fmt.Sprintf("[incident] %s/%s: the first incident closed as recovered is gone before it was read back; the next close is the first one again and is checked", prior.ns, prior.name))
+		} else {
+			w.mu.Unlock()
+		}
+		return w.reserveFirst(), true
+	case err != nil:
+		note := pyfmt.Cut(err.Error(), 200)
+		w.mu.Lock()
+		said := w.readBackNote == note
+		w.readBackNote = note
+		w.mu.Unlock()
+		if !said {
+			w.log.Info(fmt.Sprintf("[incident] %s/%s: the first incident closed as recovered could not be read back (%s); no more are closed until it is", prior.ns, prior.name, note))
+		}
+		return false, false
 	}
-	obj, err := w.kube.Get(ctx, first.ns, first.name)
-	if err != nil {
-		w.log.Info(fmt.Sprintf("[incident] %s/%s: the first incident closed as recovered could not be read back (%s); no more are closed until it is", first.ns, first.name, pyfmt.Cut(err.Error(), 200)))
-		return false
-	}
+	w.mu.Lock()
+	w.readBackNote = ""
+	w.mu.Unlock()
 	res, _ := status(obj)["resolution"].(map[string]any)
 	by := str(res, "by")
 	switch {
@@ -207,15 +240,34 @@ func (w *Writer) mayCloseMore(ctx context.Context) bool {
 		w.closeVerified, w.firstClose = true, nil
 		w.mu.Unlock()
 		w.log.Info("[incident] the first incident closed as recovered carries resolution.by " + ClosedAlertRecovered + ": incidents without an analysis close when their alert recovers")
-		return true
-	case by == "" && w.now().Sub(first.at) < resolutionWait:
-		return false
+		return true, false
+	case by == "" && w.now().Sub(prior.at) < resolutionWait:
+		return false, false
 	}
 	w.mu.Lock()
 	w.closeOff = true
 	w.mu.Unlock()
 	w.log.Info(ResolutionWrongText)
-	return false
+	return false, false
+}
+
+// reserveFirst takes the first place of the process under the lock: true for one caller at a time,
+// and only while nothing else holds it, has been closed first, or switched closing off.
+func (w *Writer) reserveFirst() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closeOff || w.closeVerified || w.firstPending || w.firstClose != nil {
+		return false
+	}
+	w.firstPending = true
+	return true
+}
+
+// releaseFirst gives the first place back: this pass did not close after all.
+func (w *Writer) releaseFirst() {
+	w.mu.Lock()
+	w.firstPending = false
+	w.mu.Unlock()
 }
 
 // useHistory lets the history of the latest incident of this alert that the provider closed as
@@ -227,7 +279,7 @@ func (w *Writer) mayCloseMore(ctx context.Context) bool {
 // then checked as usual, which costs at most one wrong history per restart.
 func (w *Writer) useHistory(items []map[string]any) {
 	w.mu.Lock()
-	decided := w.closeOff || w.closeVerified || w.firstClose != nil
+	decided := w.closeOff || w.closeVerified || w.firstClose != nil || w.firstPending
 	w.mu.Unlock()
 	if decided {
 		return
@@ -321,12 +373,23 @@ func (w *Writer) CloseRecovered(ctx context.Context, r Recovered) int {
 	if !possible {
 		return 0
 	}
-	if len(candidates) == 0 || !w.knowsRecovered(ctx) || !w.mayCloseMore(ctx) {
+	if len(candidates) == 0 || !w.knowsRecovered(ctx) {
 		return 0
 	}
+	ok, first := w.mayCloseMore(ctx)
+	if !ok {
+		return 0
+	}
+	// The first place, if this pass holds it, goes back unless a close lands (see below).
+	holding := first
+	defer func() {
+		if holding {
+			w.releaseFirst()
+		}
+	}()
 	// Only now, with an incident that could close, is the evidence asked for: data in every piece of
-	// the recovery time. Without it (none arrived, the question failed or timed out, or there is no
-	// way to ask) every incident stays open, and the log says so once for each.
+	// the judged window and the recovery time. Without it (none arrived, the question failed or
+	// timed out, or there is no way to ask) every incident stays open, and the log says so once for each.
 	var evErr error
 	if r.Evidence == nil {
 		evErr = errors.New("no way to ask whether data arrived")
@@ -344,6 +407,14 @@ func (w *Writer) CloseRecovered(ctx context.Context, r Recovered) int {
 				log.Info(fmt.Sprintf("[incident] %s: not closed, alert %s reads OK but there is no evidence that data arrived (%s); it stays open", name, r.Name, pyfmt.Cut(evErr.Error(), 200)))
 			}
 		}
+		return 0
+	}
+	// A firing that came in while the evidence was asked for may have written to the alert: close
+	// nothing now, the next pass looks again (the quiet mark carries the count this pass started at).
+	w.mu.Lock()
+	changed := w.fired[key] != gen || w.firing[key]
+	w.mu.Unlock()
+	if changed {
 		return 0
 	}
 	closed := 0
@@ -364,14 +435,14 @@ func (w *Writer) CloseRecovered(ctx context.Context, r Recovered) int {
 		closed++
 		log.Info(fmt.Sprintf("[incident] %s/%s: closed, alert %s has been OK since %s", ns, name, r.Name, pyfmt.Isoformat(r.Since)))
 		// The first one closed is read back before another is: if its history does not say
-		// alert-recovered, at most this one has a wrong history.
-		w.mu.Lock()
-		first := !w.closeVerified && w.firstClose == nil
+		// alert-recovered, at most this one has a wrong history. Its place was reserved above, so no
+		// other alert closed first meanwhile.
 		if first {
+			w.mu.Lock()
 			w.firstClose = &firstClose{ns: ns, name: name, at: w.now()}
-		}
-		w.mu.Unlock()
-		if first {
+			w.firstPending = false
+			w.mu.Unlock()
+			holding = false
 			break
 		}
 	}
