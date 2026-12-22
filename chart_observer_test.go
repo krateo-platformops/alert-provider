@@ -102,14 +102,15 @@ func TestTheRBACMatcher(t *testing.T) {
 // The groups the default list reads with resources "*", each audited for a kind that carries
 // credentials and for a subresource that opens a session or a proxy (the integration test asks a
 // real apiserver for the built-in ones). A group added to the default must be added here, after
-// the same audit.
+// the same audit. composition.krateo.io is NOT here and not in the default: a tenant's kinds there
+// (a SelfserviceKrateo, a Vcluster) can carry a password or a key in their spec.
 var auditedGroups = map[string]bool{
 	"apps": true, "batch": true, "autoscaling": true, "policy": true, "networking.k8s.io": true,
 	"rbac.authorization.k8s.io": true, "storage.k8s.io": true, "scheduling.k8s.io": true, "node.k8s.io": true,
 	"discovery.k8s.io": true, "events.k8s.io": true, "coordination.k8s.io": true, "apiextensions.k8s.io": true,
 	"apiregistration.k8s.io": true, "admissionregistration.k8s.io": true, "flowcontrol.apiserver.k8s.io": true,
 	"resource.k8s.io": true, "metrics.k8s.io": true, "snapshot.storage.k8s.io": true, "gateway.networking.k8s.io": true,
-	"observability.krateo.io": true, "core.krateo.io": true, "composition.krateo.io": true, "templates.krateo.io": true,
+	"observability.krateo.io": true, "core.krateo.io": true, "templates.krateo.io": true,
 	"widgets.templates.krateo.io": true, "resourcetrees.krateo.io": true, "eventrouter.krateo.io": true,
 	"events.agentiko.krateo.io": true, "cert-manager.io": true, "external-secrets.io": true,
 	"kyverno.io": true, "policies.kyverno.io": true,
@@ -171,7 +172,7 @@ func TestTheObserverReadsWhatTheToolsRead(t *testing.T) {
 		{"apiextensions.k8s.io", "customresourcedefinitions"}, {"metrics.k8s.io", "pods"},
 		{"admissionregistration.k8s.io", "validatingwebhookconfigurations"},
 		{"observability.krateo.io", "alerts"}, {"observability.krateo.io", "incidents"},
-		{"core.krateo.io", "compositiondefinitions"}, {"composition.krateo.io", "fireworksapps"},
+		{"core.krateo.io", "compositiondefinitions"},
 		{"templates.krateo.io", "restactions"}, {"widgets.templates.krateo.io", "datagrids"},
 		{"resourcetrees.krateo.io", "compositionreferences"},
 		{"cert-manager.io", "certificates"}, {"external-secrets.io", "externalsecrets"},
@@ -186,6 +187,7 @@ func TestTheObserverReadsWhatTheToolsRead(t *testing.T) {
 		{"generators.external-secrets.io", "passwords"}, {"generators.external-secrets.io", "clustergenerators"},
 		{"krateo.io", "krateoplatformops"}, {"api.kagent.dev", "modelconfigs"}, {"agentgateway.dev", "agentgatewaybackends"},
 		{"breakglass.krateo.io", "grants"}, {"certificates.k8s.io", "certificatesigningrequests"},
+		{"composition.krateo.io", "fireworksapps"}, {"composition.krateo.io", "vclusters"},
 		{"authentication.k8s.io", "tokenreviews"}, {"authorization.k8s.io", "subjectaccessreviews"},
 	} {
 		if allows(rules, c[0], c[1], "get") {
@@ -218,11 +220,11 @@ func TestTheObserverExtraRulesAreAppended(t *testing.T) {
 // MUTATION: merging the override into the default list fails this.
 func TestTheObserverGroupsOverrideReplacesTheList(t *testing.T) {
 	rules := observerRules(t, "--set-json", `observer.apiGroups=["apps","example.io"]`)
-	if len(rules) != 2 {
-		t.Fatalf("%d rules, want the core rule and one group rule", len(rules))
+	if len(rules) != 3 {
+		t.Fatalf("%d rules, want the core rule, the external-secrets kinds and one group rule", len(rules))
 	}
-	if !reflect.DeepEqual(rules[1].APIGroups, []string{"apps", "example.io"}) || !reflect.DeepEqual(rules[1].Resources, []string{"*"}) {
-		t.Errorf("group rule = %+v", rules[1])
+	if !reflect.DeepEqual(rules[2].APIGroups, []string{"apps", "example.io"}) || !reflect.DeepEqual(rules[2].Resources, []string{"*"}) {
+		t.Errorf("group rule = %+v", rules[2])
 	}
 	for _, c := range [][2]string{{"metrics.k8s.io", "pods"}, {"observability.krateo.io", "alerts"}, {"batch", "jobs"}} {
 		if allows(rules, c[0], c[1], "get") {
@@ -233,8 +235,8 @@ func TestTheObserverGroupsOverrideReplacesTheList(t *testing.T) {
 		t.Error("the core rule or the override's group is missing")
 	}
 	none := observerRules(t, "--set-json", `observer.apiGroups=[]`)
-	if len(none) != 1 || none[0].APIGroups[0] != "" {
-		t.Errorf("an empty list left %+v, want the core rule alone", none)
+	if len(none) != 2 || none[0].APIGroups[0] != "" || none[1].APIGroups[0] != "external-secrets.io" {
+		t.Errorf("an empty list left %+v, want the core rule and the external-secrets kinds", none)
 	}
 }
 
@@ -361,5 +363,68 @@ func TestTheObserverExtraRulesGuardAdmitsReadsAndTheSwitchLiftsIt(t *testing.T) 
 	}
 	if _, _, err := renderRBAC(t, "--set-json", `observer.allowSensitiveRules="yes"`); err == nil {
 		t.Error("a non-boolean switch was accepted")
+	}
+}
+
+// A composition kind is read only when an installation names it, and a named kind is admitted by
+// the extraRules guard without the sensitive switch. A wildcard over the group is NOT refused (the
+// guard judges the core group, wildcard groups, sessions, writes and resourceNames, not one named
+// group), so docs/configuration.md carries the warning instead.
+// MUTATION: composition.krateo.io back in the default observer.apiGroups fails the first check.
+func TestACompositionKindIsReadOnlyWhenNamed(t *testing.T) {
+	if allows(observerRules(t), "composition.krateo.io", "selfservicekrateos", "get") {
+		t.Error("the default role reads composition.krateo.io")
+	}
+	named := observerRules(t, "--set-json", `observer.extraRules=[{"apiGroups":["composition.krateo.io"],"resources":["fireworksapps"],"verbs":["get","list","watch"]}]`)
+	if !allows(named, "composition.krateo.io", "fireworksapps", "list") {
+		t.Error("a composition kind named in extraRules is not readable")
+	}
+	if allows(named, "composition.krateo.io", "vclusters", "get") {
+		t.Error("naming one composition kind opened another")
+	}
+	all := observerRules(t, "--set-json", `observer.extraRules=[{"apiGroups":["composition.krateo.io"],"resources":["*"],"verbs":["get","list","watch"]}]`)
+	if !allows(all, "composition.krateo.io", "vclusters", "get") {
+		t.Error("an extraRules wildcard over composition.krateo.io was not rendered as written")
+	}
+}
+
+// What the default role must never read, kind by kind. Whoever adds a group to observer.apiGroups, or
+// a rule to the template, runs into this list: a group that holds one of these kinds fails it. The
+// reasons: Secrets; the external-secrets stores (a provider block can carry a literal credential);
+// every kind of composition.krateo.io (an older tenant's spec can hold a password or a key); and the
+// groups left out of the list on purpose.
+var neverReadableByDefault = []struct{ group, resource string }{
+	{"", "secrets"},
+	{"external-secrets.io", "secretstores"}, {"external-secrets.io", "clustersecretstores"},
+	{"generators.external-secrets.io", "passwords"}, {"generators.external-secrets.io", "clustergenerators"},
+	{"composition.krateo.io", "selfservicekrateos"}, {"composition.krateo.io", "vclusters"}, {"composition.krateo.io", "fireworksapps"},
+	{"krateo.io", "krateoplatformops"},
+	{"api.kagent.dev", "modelconfigs"}, {"api.kagent.dev", "agents"}, {"api.kagent.dev", "remotemcpservers"},
+	{"agentgateway.dev", "agentgatewaybackends"},
+	{"breakglass.krateo.io", "grants"},
+	{"certificates.k8s.io", "certificatesigningrequests"},
+}
+
+func TestTheDefaultNeverReadsTheKindsLeftOut(t *testing.T) {
+	rules := observerRules(t)
+	for _, k := range neverReadableByDefault {
+		for _, verb := range []string{"get", "list", "watch"} {
+			if allows(rules, k.group, k.resource, verb) {
+				t.Errorf("the default observer role grants %s on %q in group %q", verb, k.resource, k.group)
+			}
+		}
+	}
+	for _, c := range [][2]string{{"external-secrets.io", "externalsecrets"}, {"external-secrets.io", "clusterexternalsecrets"},
+		{"external-secrets.io", "pushsecrets"}, {"external-secrets.io", "externalsecrets/status"}} {
+		if !allows(rules, c[0], c[1], "get") {
+			t.Errorf("the observer role no longer reads %q in group %q", c[1], c[0])
+		}
+	}
+	// the setting that replaces the list cannot reach the stores either
+	for _, args := range [][]string{{"--set-json", `observer.apiGroups=[]`}, {"--set-json", `observer.apiGroups=["apps"]`}} {
+		r := observerRules(t, args...)
+		if allows(r, "external-secrets.io", "secretstores", "get") || allows(r, "external-secrets.io", "clustersecretstores", "get") {
+			t.Errorf("with %v the observer role reads a store", args)
+		}
 	}
 }

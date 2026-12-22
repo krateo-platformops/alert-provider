@@ -11,6 +11,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -74,6 +75,10 @@ func (c *Comparer) endpoint(ctx context.Context) (string, any, string, error) {
 	} else if name, _ := spec["apiKeySecret"].(string); name != "" {
 		secret := &corev1.Secret{}
 		if err := c.Reader.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: name}, secret); err != nil {
+			if apierrors.IsForbidden(err) {
+				// The Role reads no Secret but the one config.compareModelSecretName names.
+				return "", nil, "", fmt.Errorf("no access to the key Secret %q of ModelConfig %s: set config.compareModelSecretName to %q", name, c.ModelConfig, name)
+			}
 			return "", nil, "", err
 		}
 		k := pyfmt.Str(spec["apiKeySecretKey"])

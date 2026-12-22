@@ -14,6 +14,7 @@ timestamp: 2026-08-20T00:00:00Z
 | `image.tag` | chart appVersion | image tag; pin to override |
 | `config.autopilotA2aUrl` | `http://incident-agent.krateo-system.svc:8080/` | the RCA agent's A2A endpoint; empty: there is no agent, so each alert has at most one open incident, for a person, and nothing is analysed |
 | `config.compareModelConfig` | `gemini-flash` | the kagent ModelConfig whose model names the open incident that covers a firing; provider OpenAI or Gemini |
+| `config.compareModelSecretName` | `""` | the Secret (release namespace) that holds the comparison ModelConfig's key, its `apiKeySecret`: the one Secret the pod may read, by name, `get` only. Empty grants no Secret, which is right for a ModelConfig with `apiKeyPassthrough`; a ModelConfig that names an `apiKeySecret` while this is empty gives the comparison no verdict, with the reason "no access to the key Secret <name>: set config.compareModelSecretName" |
 | `config.maxCompareCandidates` | `50` | how many of an alert's newest open, analyzed incidents one comparison weighs |
 | `config.incidentCoverWindow` | `24h` | Go duration an open, analyzed incident stays a comparison candidate after it opened or last covered a firing; past it, a firing it would have covered opens a new incident with a fresh RCA. `"0"` disables it |
 | `config.tenantAnalysisTools` | `""` | comma-separated tools the agent may call when it analyses a tenant namespace's incident (`TENANT_ANALYSIS_TOOLS`), sent as `tools` in the namespace-scope extension; empty sends no list |
@@ -32,6 +33,8 @@ timestamp: 2026-08-20T00:00:00Z
 | `otel.enabled` | `false` | export OpenTelemetry traces (see Tracing) |
 | `otel.tracesSampler` | `parentbased_always_on` | `OTEL_TRACES_SAMPLER` |
 | `otel.serviceName` | `krateo-alert-provider` | `OTEL_SERVICE_NAME`, the spans' `service.name` |
+
+The key-bootstrap Job runs as its own ServiceAccount, which may only `patch` the Secret `hyperdx-api-token` by name. It cannot read it. An operator who tries `kubectl patch secret hyperdx-api-token` with that ServiceAccount will be refused, because `kubectl patch` reads the object first; send the PATCH request directly, as the Job does.
 
 The release namespace is the home namespace (`NAMESPACE`): its Alerts keep their bare names in
 HyperDX, and it holds the `hyperdx-api-token` Secret and the ModelConfig. An Alert in any other
@@ -59,9 +62,11 @@ ServiceAccount to). The ClusterRole `krateo-alert-provider-observer`, bound to t
   `componentstatuses`, and the `status` of those that have one;
 - every resource of each group in `observer.apiGroups`: the Kubernetes groups (apps, batch,
   networking, rbac, storage, apiextensions, metrics, and the rest of the list in `values.yaml`),
-  Krateo's own kinds (`observability`, `core`, `composition`, `templates`, `widgets.templates`,
+  Krateo's own kinds (`observability`, `core`, `templates`, `widgets.templates`,
   `resourcetrees`, `eventrouter`, `events.agentiko`), and what the platform's workloads run on
-  (cert-manager, external-secrets, Kyverno);
+  (cert-manager, Kyverno);
+- the external-secrets kinds that say whether a sync works, by name and not by group:
+  `externalsecrets`, `clusterexternalsecrets` and `pushsecrets`, with their `status`;
 - whatever `observer.extraRules` adds.
 
 It grants no `nonResourceURLs`: discovery and the version belong to `system:discovery`, which
@@ -74,8 +79,13 @@ list because a kind in them carries credentials or opens a session: `generators.
 (generator kinds and their state), `krateo.io` (the installer's own kind, whose spec holds the
 platform's values), `api.kagent.dev` (model providers and tool servers, whose headers can be
 inline), `agentgateway.dev` (backends, whose provider keys can be inline), `breakglass.krateo.io`
-(grants) and `certificates.k8s.io`. A ConfigMap, a pod's environment and a composition's values can still
-hold a credential somebody put there in clear; that is not something a role can tell apart.
+(grants), `certificates.k8s.io`, the external-secrets stores (`secretstores` and `clustersecretstores`,
+whose provider blocks can carry a literal credential; no setting of `observer.apiGroups` reads them) and `composition.krateo.io` (the compositions' own kinds: an older
+tenant's SelfserviceKrateo or Vcluster can carry a password or a key in its spec, and what the
+analysis reads goes to a language model; to read one on purpose, name it, see "Widening it"). A ConfigMap, a pod's environment and a composition's values can still
+hold a credential somebody put there in clear, and so can a pod's log; the list cannot solve that, it
+only keeps out the kinds that are made to hold one. In `templates.krateo.io` a RESTAction's request
+headers belong in a Secret behind its `endpointRef`, never literally in the spec.
 
 **What the analysis loses:** it cannot read Helm releases (Helm keeps each one in a Secret), so it
 cannot compare a release's rendered manifest with its chart, and it cannot check a key or a value
@@ -87,7 +97,9 @@ depended on was denied, and the report carries a degraded-analysis banner. An an
 not read something must say so; it never fills the gap.
 
 A chart upgrade narrows an existing install: the earlier role granted `get`, `list` and `watch` on
-every resource of every group, Secrets included.
+every resource of every group, Secrets included. 0.2.105 also takes `composition.krateo.io` out of
+`observer.apiGroups`: an analysis of a composition's own kind now records a refused read in
+`missingContext` unless the kind is named in `observer.extraRules`.
 
 **Widening it, on purpose.** `observer.apiGroups` replaces the list (copy the default and edit it;
 a wildcard is refused). `observer.extraRules` takes ClusterRole rules, so it is cluster-wide. To
@@ -100,6 +112,24 @@ observer:
       resources: [applications, appprojects]
       verbs: [get, list, watch]
 ```
+
+To read a composition kind on purpose, name the kind (placeholder names here), never the group:
+
+```yaml
+observer:
+  extraRules:
+    - apiGroups: [composition.krateo.io]
+      resources: [exampleapps, examplesites]   # the plural names of the kinds you want read
+      verbs: [get, list, watch]
+```
+
+**Do not name a kind whose spec can carry credentials** (a composition that creates a cluster, a
+database or an installation takes passwords, tokens or kubeconfigs as values, and an older tenant's
+kind may hold them in clear). Everything the analysis reads goes into a prompt to a language model
+and into the analysis it writes, which is stored on the Incident. The guard does not stop
+`resources: ["*"]` on `composition.krateo.io`, since it judges the core group, wildcard groups,
+sessions, writes and `resourceNames`, not a named group: that is allowed and it opens every kind of
+the group, the ones with credentials included.
 
 `extraRules` is guarded. While `observer.allowSensitiveRules` is false (the default), the render
 refuses an entry that covers Secrets (`secrets`, `secrets/*`, or a wildcard resource, in the core

@@ -3,8 +3,8 @@
 image:
   repository: ghcr.io/krateo-platformops/alert-provider
   tag: ""
-# Pull credentials for the image, on the krateo-alert-provider ServiceAccount (so the Deployment
-# and the hyperdx-key-bootstrap Job both use them). The image is private: the Krateo installer wires
+# Pull credentials for the image, on the krateo-alert-provider ServiceAccount (the Deployment) and on
+# krateo-alert-provider-bootstrap (the hyperdx-key-bootstrap Job). The image is private: the Krateo installer wires
 # this from registryAuth. e.g. [{name: krateo-registry-image-pull}]
 imagePullSecrets: []
 
@@ -22,6 +22,14 @@ config:
   # firing, no agent. Provider OpenAI (its baseUrl; with apiKeyPassthrough the key is the service
   # JWT) or Gemini. A firing no open incident covers opens a new incident.
   compareModelConfig: gemini-flash
+  # The Secret, in the release namespace, that holds the comparison ModelConfig's key (its
+  # apiKeySecret): the one Secret the pod may read, by name (a Role rule with resourceNames, `get`
+  # only). Empty (default) grants no Secret at all, which is right for a ModelConfig with
+  # apiKeyPassthrough (the key is the service JWT) and for none that names a key Secret. A ModelConfig
+  # that names an apiKeySecret while this is empty cannot be read: the comparison then gives no
+  # verdict, with the reason "no access to the key Secret <name>: set config.compareModelSecretName",
+  # and a firing that no open incident covers opens a new incident.
+  compareModelSecretName: ""
   # How many of an alert's newest open, analyzed incidents one comparison weighs. An older one
   # can still take a firing as unanalyzed, never through the comparison. Each adds up to ~5.5k
   # characters (its root cause and three scripts) to the prompt.
@@ -123,8 +131,16 @@ alertPatcherGroups: []
 # ones its workloads commonly run on. A group is left out when it holds a kind that carries
 # credentials or opens a session: external-secrets generators (generators.external-secrets.io),
 # the installer's own kind (krateo.io), kagent's agents and model providers (api.kagent.dev),
-# agentgateway's backends (agentgateway.dev), break-glass grants (breakglass.krateo.io), and
-# certificate signing (certificates.k8s.io).
+# agentgateway's backends (agentgateway.dev), break-glass grants (breakglass.krateo.io),
+# certificate signing (certificates.k8s.io), and the compositions' own group
+# (composition.krateo.io): an older tenant's kinds (a SelfserviceKrateo, a Vcluster) can carry a
+# password or a key in their spec, and what the analysis reads goes to a language model. To read a
+# composition kind on purpose, name it in observer.extraRules (docs/configuration.md).
+# external-secrets.io is not a group of this list: the template reads its ExternalSecrets,
+# ClusterExternalSecrets and PushSecrets by kind and never its stores (a provider block in a
+# SecretStore or ClusterSecretStore can carry a literal credential). templates.krateo.io stays; a
+# RESTAction's request headers belong in a Secret behind its endpointRef, never literally in the spec,
+# because everything read here goes to a language model.
 observer:
   # API groups read in full (resources "*"; get, list, watch). Setting it REPLACES the whole list,
   # so copy the default and edit it. The core group ("") is not here, and a wildcard is refused.
@@ -153,7 +169,6 @@ observer:
     # Krateo
     - observability.krateo.io
     - core.krateo.io
-    - composition.krateo.io
     - templates.krateo.io
     - widgets.templates.krateo.io
     - resourcetrees.krateo.io
@@ -161,7 +176,6 @@ observer:
     - events.agentiko.krateo.io
     # What the platform's workloads run on
     - cert-manager.io
-    - external-secrets.io
     - kyverno.io
     - policies.kyverno.io
   # Raw PolicyRules appended to the ClusterRole as written, for what a given installation needs

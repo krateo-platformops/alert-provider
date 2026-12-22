@@ -3,6 +3,7 @@ package incident
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -10,9 +11,12 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"github.com/krateo-platformops/alert-provider/internal/compare"
@@ -108,5 +112,48 @@ func TestAnAnswerWithoutAVerdictIsNoVerdict(t *testing.T) {
 	c, _ := llmCase(t, gateway, 0, "I think they are the same.")
 	if _, _, err := c.Compare(context.Background(), "p", names); !compare.IsNoVerdict(err) {
 		t.Fatalf("err %v", err)
+	}
+}
+
+// secretDenied is a Reader whose Role does not cover Secrets: a get of one is Forbidden, as the
+// apiserver answers when config.compareModelSecretName is empty or names another Secret.
+type secretDenied struct{ client.Reader }
+
+func (r secretDenied) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*corev1.Secret); ok {
+		return apierrors.NewForbidden(schema.GroupResource{Resource: "secrets"}, key.Name, errors.New("no rule covers it"))
+	}
+	return r.Reader.Get(ctx, key, obj, opts...)
+}
+
+// A ModelConfig that names a key Secret the Role does not cover is no verdict with a reason that
+// names the Secret and the value to set, never a bare 403.
+// MUTATION: returning the Forbidden error as it came fails the reason check.
+func TestAKeySecretTheRoleDoesNotCoverSaysSoAndNamesTheValue(t *testing.T) {
+	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "k", Namespace: ns}, Data: map[string][]byte{"apiKey": []byte("AIza-key")}}
+	c, _ := llmCase(t, func(string) map[string]any {
+		return map[string]any{"provider": "Gemini", "model": "m", "apiKeySecret": "k", "apiKeySecretKey": "apiKey"}
+	}, 0, "", secret)
+	c.Reader = secretDenied{c.Reader}
+	_, _, err := c.Compare(context.Background(), "p", names)
+	if !compare.IsNoVerdict(err) {
+		t.Fatalf("err = %v, want no verdict", err)
+	}
+	for _, want := range []string{"no access to the key Secret", `"k"`, "config.compareModelSecretName"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("reason %q lacks %q", err.Error(), want)
+		}
+	}
+}
+
+// A passthrough ModelConfig needs no Secret: the same denying Reader changes nothing.
+func TestAPassthroughModelConfigReadsNoSecret(t *testing.T) {
+	c, got := llmCase(t, gateway, 0, `{"match": 1, "reason": "r"}`)
+	c.Reader = secretDenied{c.Reader}
+	if _, _, err := c.Compare(context.Background(), "p", names); err != nil {
+		t.Fatalf("err = %v", err)
+	}
+	if len(*got) != 1 {
+		t.Fatalf("completions = %d, want 1", len(*got))
 	}
 }
