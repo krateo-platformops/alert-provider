@@ -495,8 +495,14 @@ An incident closes only when ALL of these hold; any other is left as it is:
   `above` rule reads the empty window as 0. So, only once there is an incident that could close,
   the provider asks HyperDX whether every 15-minute piece (the interval's length for 1m and 5m
   alerts) of the recovery time, at most the last hour, has data: for a log or span alert any row of
-  the same source as a whole, NOT those the alert's own `where` matches (0 matching rows is the
-  healthy case there); for a metric alert the points of the same metric name without the alert's
+  the rows that `spec.evidenceWhere` names as proof of collection (every row of the source when it is
+  empty), NEVER those the alert's own `where` matches (0 matching rows is the healthy case there).
+  A log table holds several streams that arrive by different ways (container logs through the node
+  collectors, Kubernetes events through the deployment collector, OTLP logs from programs): without
+  `evidenceWhere` a stream that still arrives vouches for one that has stopped, so an alert on
+  container logs should set it to the filter of its own stream. The limit that remains: when only ONE
+  node's collector fails, the other nodes' rows still match, and the incident may close. The field
+  is refused with `metricRef`; for a metric alert the points of the same metric name without the alert's
   labels (a metric that is not there at all is no evidence). No data in a piece, a question that
   failed and one that timed out leave the incident open, and the log says so once for each
   incident ("no evidence that data arrived"). It uses the HyperDX API the provider already uses

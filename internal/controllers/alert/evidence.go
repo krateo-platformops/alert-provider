@@ -16,9 +16,13 @@ import (
 // has a candidate (incident.Recovered.Evidence).
 //
 // The evidence is NOT the Alert's own query: for a log or span alert 0 matching rows is the healthy
-// case. It is the same source as a whole (any row of the logs, or of the traces) and, for a metric,
-// the points of the same metric name without the Alert's labels. A metric that is not there at all
-// is no evidence.
+// case. It is the rows of the same source that spec.evidenceWhere names as proof of collection, or,
+// when that is empty, every row of the source; for a metric, the points of the same metric name
+// without the Alert's labels. A metric that is not there at all is no evidence. The limit: a source
+// holds several streams that reach it by different ways (container logs through the node collectors,
+// events through the deployment collector, OTLP logs from programs), so without evidenceWhere a
+// stream that still arrives vouches for one that has stopped; and when only ONE node's collector
+// fails, the other nodes' rows still match even with it.
 
 // evidencePiece is the length of one piece of the recovery time: the Alert's interval, at most 15
 // minutes, at least a minute.
@@ -72,7 +76,9 @@ func newEvidenceQuery(read bucketReader, a *v1alpha1.Alert, source map[string]an
 		q.metric = true
 		return q
 	}
-	q.sel = hyperdx.CountSelect("")
+	// A row alert's evidence is the rows its author names as proof of collection (evidenceWhere),
+	// every row of the source when none; never the alert's own where.
+	q.sel = hyperdx.CountSelect(a.Spec.EvidenceWhere)
 	return q
 }
 

@@ -577,6 +577,9 @@ func (e *external) tile(ctx context.Context, a *v1alpha1.Alert) (string, error) 
 		e.rows, e.sel, e.tileSource = rows, sel, rows
 		return "", nil
 	}
+	if a.Spec.EvidenceWhere != "" {
+		return "evidenceWhere filters log or span rows; a metric alert's evidence is the points of its own metric.", nil
+	}
 	ref, ns := a.Spec.MetricRef, a.Namespace
 	var m v1alpha1.Metric
 	if err := e.kube.Get(ctx, types.NamespacedName{Namespace: ns, Name: ref.Name}, &m); err != nil {

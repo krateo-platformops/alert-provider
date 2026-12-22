@@ -168,6 +168,15 @@ type AlertSpec struct {
 	// Where is the ClickHouse SQL boolean expression over the rows of Source the alert counts.
 	Where string `json:"where,omitempty"`
 
+	// EvidenceWhere is a ClickHouse SQL filter, over the same Source, for the rows that prove the
+	// thing the alert watches is being collected at all: an incident of this alert closes as
+	// recovered only when rows matching it arrived in every piece of the recovery time. Empty counts
+	// every row of Source. It is NOT derived from Where (0 matching rows is the healthy case), and it
+	// is read only for that decision; it never changes what the alert counts. A metric alert's
+	// evidence is the points of its own metric, so the field is refused with metricRef.
+	// +optional
+	EvidenceWhere string `json:"evidenceWhere,omitempty"`
+
 	// MetricRef is the Metric the alert aggregates, instead of counting log rows.
 	MetricRef *MetricRef `json:"metricRef,omitempty"`
 

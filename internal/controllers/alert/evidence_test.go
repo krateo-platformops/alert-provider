@@ -13,7 +13,10 @@ import (
 
 // fakeBuckets answers GroupBuckets with the buckets it holds, and remembers the question.
 type fakeBuckets struct {
-	buckets     []hyperdx.Bucket
+	buckets []hyperdx.Bucket
+	// byWhere, when set, answers by the question's where: a source holds several streams, and a
+	// where picks the ones that are still arriving.
+	byWhere     map[string][]hyperdx.Bucket
 	err         error
 	source      map[string]any
 	sel         hyperdx.Select
@@ -25,6 +28,9 @@ type fakeBuckets struct {
 func (f *fakeBuckets) GroupBuckets(_ context.Context, source map[string]any, sel hyperdx.Select, granularity string, start, end time.Time) ([]hyperdx.Bucket, error) {
 	f.calls++
 	f.source, f.sel, f.granularity, f.start, f.end = source, sel, granularity, start, end
+	if f.byWhere != nil {
+		return f.byWhere[sel.Where], f.err
+	}
 	return f.buckets, f.err
 }
 
@@ -151,4 +157,57 @@ func TestNoSourceIsNoEvidence(t *testing.T) {
 	if newEvidenceQuery(&fakeBuckets{}, logAlert(), nil, hyperdx.CountSelect("")).check(context.Background(), evidenceAt.Add(-time.Hour), evidenceAt) == nil {
 		t.Error("an Alert with no source gave evidence")
 	}
+}
+
+// A source holds several streams that reach it by different ways: container logs through the node
+// collectors, events through the deployment collector. When the node collectors stop and events
+// still arrive, "any row" says data is there. evidenceWhere names the rows that prove collection of
+// the alert's own stream; without it every row counts (the documented limit).
+// MUTATION: ignoring evidenceWhere, or deriving the filter from the alert's own where, fails this.
+func TestEvidenceWhereNamesTheStreamThatProvesCollection(t *testing.T) {
+	end := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	start := end.Add(-time.Hour)
+	const containerLogs = "ResourceAttributes['telemetry.source'] = ''"
+	// the node collectors stopped at 11:00; events from the deployment collector keep arriving
+	f := &fakeBuckets{byWhere: map[string][]hyperdx.Bucket{"": pieces(start, end, 15*time.Minute, 40)}}
+	source := map[string]any{"id": "src-logs"}
+	check := func(a *v1alpha1.Alert) error {
+		return newEvidenceQuery(f, a, source, hyperdx.CountSelect(a.Spec.Where)).check(context.Background(), evidenceAt.Add(-3*time.Hour), evidenceAt)
+	}
+	a := logAlert()
+	a.Spec.EvidenceWhere = containerLogs
+	if err := check(a); err == nil {
+		t.Error("with evidenceWhere, events arriving were taken for the container logs")
+	}
+	eq(t, "the question", f.sel.Where, containerLogs)
+	// without the field: any row counts, the events vouch (the documented limit)
+	a.Spec.EvidenceWhere = ""
+	if err := check(a); err != nil {
+		t.Errorf("without evidenceWhere every row counts: %v", err)
+	}
+	eq(t, "the question without it", f.sel.Where, "")
+	// the container logs are back: the evidence holds, and it is never the alert's own where
+	f.byWhere[containerLogs] = pieces(start, end, 15*time.Minute, 12)
+	a.Spec.EvidenceWhere = containerLogs
+	if err := check(a); err != nil {
+		t.Errorf("container log rows in every piece: %v", err)
+	}
+	if f.sel.Where == a.Spec.Where {
+		t.Error("the evidence read the alert's own where")
+	}
+}
+
+// A metric alert has no rows to filter: evidenceWhere is refused, and the CRD refuses it too.
+func TestAMetricAlertWithEvidenceWhereIsRefused(t *testing.T) {
+	a := metricAlertCR(budget, "llm-cost-usd", "increase", nil)
+	a.Spec.EvidenceWhere = "ResourceAttributes['telemetry.source'] = ''"
+	h := newHarness(t, a)
+	h.addMetric(metricCR("llm-cost-usd", costMetric))
+	h.pass(2)
+	st := h.status(budget)
+	eq(t, "phase", st.Phase, "Invalid")
+	if !strings.Contains(st.Error, "evidenceWhere") {
+		t.Errorf("error %q", st.Error)
+	}
+	eq(t, "nothing pushed", len(h.api.All("alerts")), 0)
 }

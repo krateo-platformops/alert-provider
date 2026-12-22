@@ -64,6 +64,8 @@ spec:
               x-kubernetes-validations:
                 - rule: "!has(self.metricRef) || self.where == ''"
                   message: "metricRef and where are mutually exclusive: an Alert counts log rows (where) or aggregates a metric (metricRef), never both"
+                - rule: "!has(self.metricRef) || !has(self.evidenceWhere) || self.evidenceWhere == ''"
+                  message: "evidenceWhere filters log or span rows; a metric alert's evidence is the points of its own metric"
                 - rule: "has(self.aggregation) == (has(self.metricRef) || has(self.value))"
                   message: "aggregation is required with metricRef or value, and only valid with one of them"
                 - rule: "!(has(self.metricRef) && has(self.value))"
@@ -132,6 +134,18 @@ spec:
                     JSONExtractString(Body, 'object', 'reason') = 'BackOff'. In the traces source,
                     predicates read the span — e.g. ServiceName = 'snowplow' AND StatusCode =
                     'Error'.
+                evidenceWhere:
+                  type: string
+                  description: >
+                    ClickHouse SQL boolean expression over the same source: the rows that prove the
+                    thing the alert watches is being collected at all (for container logs,
+                    ResourceAttributes['telemetry.source'] = ''). An incident of this alert closes as
+                    recovered only when rows matching it arrived in every 15-minute piece of the
+                    recovery time, at most the last hour; empty counts every row of the source. It is
+                    never taken from `where` (no matching rows is the healthy case there), and it does
+                    not change what the alert counts. Refused with metricRef: a metric's evidence is
+                    the points of its own metric. Limit: when only ONE node's collector fails, the
+                    other nodes' rows still match.
                 metricRef:
                   type: object
                   required: [name]
