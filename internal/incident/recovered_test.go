@@ -585,8 +585,8 @@ func TestRecoveredNeverSeeingTheResolutionStopsWithTheError(t *testing.T) {
 }
 
 // The check starts anew after every restart: a process closes ONE incident and reads it back before
-// the second, unless the alert already holds an incident the provider closed as recovered, whose
-// history then stands for the first check.
+// the second, unless the alert already holds an incident the provider closed as recovered with a
+// RIGHT history, which then stands for the first check; a wrong or missing one decides nothing.
 func TestRecoveredChecksAgainAfterARestart(t *testing.T) {
 	closedBefore := func(by string) func(map[string]any) {
 		return func(o map[string]any) {
@@ -608,11 +608,40 @@ func TestRecoveredChecksAgainAfterARestart(t *testing.T) {
 		c.seedOpen("i-2", nil)
 		eq(t, "first pass", c.w.CloseRecovered(context.Background(), recoveredOf()), 2)
 	})
-	t.Run("an earlier close shows a wrong history: nothing closes", func(t *testing.T) {
-		c, _ := recoveredCase(t)
+	// A wrong old history decides nothing: whoever corrects closedReason.writers restarts the
+	// provider, and the incident closed under the old setting must not lock closing off for good.
+	// MUTATION: reading a wrong earlier history as "stop" fails the first row.
+	t.Run("an earlier wrong history, setting corrected: the first closes, is read back right, the second follows", func(t *testing.T) {
+		c, _ := recoveredCase(t) // recordsReason: incident-provider lists this writer now
 		c.seedOpen("old", closedBefore("user"))
 		c.seedOpen("i-1", nil)
-		eq(t, "first pass", c.w.CloseRecovered(context.Background(), recoveredOf()), 0)
+		c.seedOpen("i-2", nil)
+		eq(t, "first pass: one, checked as usual", c.w.CloseRecovered(context.Background(), recoveredOf()), 1)
+		c.w.quiet = map[string]quietMark{}
+		eq(t, "second pass: read back right, the second closes", c.w.CloseRecovered(context.Background(), recoveredOf()), 1)
+		if c.w.closeOff {
+			t.Error("closing was switched off by the old history")
+		}
+	})
+	t.Run("an earlier wrong history, setting not corrected: exactly one more wrong one, then stop", func(t *testing.T) {
+		c, _ := recoveredCase(t)
+		c.kube.recordsReason = false
+		c.seedOpen("old", closedBefore("user"))
+		c.seedOpen("i-1", nil)
+		c.seedOpen("i-2", nil)
+		c.seedOpen("i-3", nil)
+		eq(t, "first pass", c.w.CloseRecovered(context.Background(), recoveredOf()), 1)
+		for i := 0; i < 3; i++ {
+			c.w.quiet = map[string]quietMark{}
+			eq(t, "after the read-back", c.w.CloseRecovered(context.Background(), recoveredOf()), 0)
+		}
+		closed := 0
+		for _, n := range []string{"i-1", "i-2", "i-3"} {
+			if statusOf(c.kube.get(ns, n))["state"] == "Closed" {
+				closed++
+			}
+		}
+		eq(t, "one more wrong history", closed, 1)
 		if !strings.Contains(strings.Join(c.log.lines, "\n"), ResolutionWrongText) {
 			t.Errorf("the error is not logged: %v", c.log.lines)
 		}

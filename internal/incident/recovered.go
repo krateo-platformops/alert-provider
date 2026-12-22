@@ -171,7 +171,7 @@ type firstClose struct {
 // ResolutionWrongText is the log line, fixed and the same in docs/overview.md, that says the
 // first incident closed as recovered did not come back with resolution.by alert-recovered, after
 // which this process closes no more: at most one incident has a wrong history.
-const ResolutionWrongText = "[incident] ERROR incidents are no longer closed as recovered: the first one closed carries a resolution.by other than " + ClosedAlertRecovered + ", so incident-provider does not record the reason (set closedReason.writers there); incidents closed so far: 1"
+const ResolutionWrongText = "[incident] ERROR incidents are no longer closed as recovered: the first one closed carries a resolution.by other than " + ClosedAlertRecovered + ", so incident-provider does not record the reason (set closedReason.writers there, then restart alert-provider); incidents closed so far: 1"
 
 // resolutionWait is how long the first close has to show its resolution before it counts as not
 // recorded: incident-provider writes it a moment AFTER the close, so the read-back waits for it,
@@ -219,10 +219,12 @@ func (w *Writer) mayCloseMore(ctx context.Context) bool {
 }
 
 // useHistory lets the history of the latest incident of this alert that the provider closed as
-// recovered, already in the list, stand for the first check: with resolution.by alert-recovered
-// the process is verified at once (after a restart, nothing waits for a new first close); with
-// another value closing is switched off, as after a wrong first close. An incident closed as
-// recovered that shows no resolution yet decides nothing.
+// recovered, already in the list, stand for the first check, but only a RIGHT one: with
+// resolution.by alert-recovered the process is verified at once, so after a restart nothing waits
+// for a new first close. A wrong history (user, from before closedReason.writers was set) or none
+// decides nothing: whoever corrects the setting restarts the provider, and the incident closed
+// under the old one would otherwise lock closing off for good. The first close of the process is
+// then checked as usual, which costs at most one wrong history per restart.
 func (w *Writer) useHistory(items []map[string]any) {
 	w.mu.Lock()
 	decided := w.closeOff || w.closeVerified || w.firstClose != nil
@@ -246,17 +248,13 @@ func (w *Writer) useHistory(items []map[string]any) {
 	if latest == nil {
 		return
 	}
-	res, _ := status(latest)["resolution"].(map[string]any)
-	w.mu.Lock()
-	if str(res, "by") == ClosedAlertRecovered {
-		w.closeVerified = true
-		w.mu.Unlock()
-		w.log.Info("[incident] an incident this provider closed as recovered earlier carries resolution.by " + ClosedAlertRecovered + ": no first check is needed")
+	if res, _ := status(latest)["resolution"].(map[string]any); str(res, "by") != ClosedAlertRecovered {
 		return
 	}
-	w.closeOff = true
+	w.mu.Lock()
+	w.closeVerified = true
 	w.mu.Unlock()
-	w.log.Info(ResolutionWrongText)
+	w.log.Info("[incident] an incident this provider closed as recovered earlier carries resolution.by " + ClosedAlertRecovered + ": no first check is needed")
 }
 
 // RecoveredAfter is Config.RecoveredAfter: the pass over an Alert asks it before it hands anything
