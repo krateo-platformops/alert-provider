@@ -62,7 +62,9 @@ ServiceAccount to). The ClusterRole `krateo-alert-provider-observer`, bound to t
   networking, rbac, storage, apiextensions, metrics, and the rest of the list in `values.yaml`),
   Krateo's own kinds (`observability`, `core`, `templates`, `widgets.templates`,
   `resourcetrees`, `eventrouter`, `events.agentiko`), and what the platform's workloads run on
-  (cert-manager, external-secrets, Kyverno);
+  (cert-manager, Kyverno);
+- the external-secrets kinds that say whether a sync works, by name and not by group:
+  `externalsecrets`, `clusterexternalsecrets` and `pushsecrets`, with their `status`;
 - whatever `observer.extraRules` adds.
 
 It grants no `nonResourceURLs`: discovery and the version belong to `system:discovery`, which
@@ -75,10 +77,13 @@ list because a kind in them carries credentials or opens a session: `generators.
 (generator kinds and their state), `krateo.io` (the installer's own kind, whose spec holds the
 platform's values), `api.kagent.dev` (model providers and tool servers, whose headers can be
 inline), `agentgateway.dev` (backends, whose provider keys can be inline), `breakglass.krateo.io`
-(grants), `certificates.k8s.io` and `composition.krateo.io` (the compositions' own kinds: an older
+(grants), `certificates.k8s.io`, the external-secrets stores (`secretstores` and `clustersecretstores`,
+whose provider blocks can carry a literal credential; no setting of `observer.apiGroups` reads them) and `composition.krateo.io` (the compositions' own kinds: an older
 tenant's SelfserviceKrateo or Vcluster can carry a password or a key in its spec, and what the
 analysis reads goes to a language model; to read one on purpose, name it, see "Widening it"). A ConfigMap, a pod's environment and a composition's values can still
-hold a credential somebody put there in clear; that is not something a role can tell apart.
+hold a credential somebody put there in clear, and so can a pod's log; the list cannot solve that, it
+only keeps out the kinds that are made to hold one. In `templates.krateo.io` a RESTAction's request
+headers belong in a Secret behind its `endpointRef`, never literally in the spec.
 
 **What the analysis loses:** it cannot read Helm releases (Helm keeps each one in a Secret), so it
 cannot compare a release's rendered manifest with its chart, and it cannot check a key or a value

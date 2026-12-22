@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	authzv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -166,5 +167,61 @@ func TestEnvtestTheSecretRolesAgainstARealAPIServer(t *testing.T) {
 	// the mutation: the same Role without resourceNames reads a foreign Secret
 	if _, err := as("mutant").CoreV1().Secrets("krateo-system").Get(ctx, "foreign-key", metav1.GetOptions{}); err != nil {
 		t.Errorf("control: the Role without resourceNames did not read a foreign Secret (%v), so the refusals above prove nothing", err)
+	}
+}
+
+// TestEnvtestTheKindsLeftOutAreRefusedByDefault asks a real apiserver's RBAC authorizer, as a member
+// of krateo:alert-provider, about every kind in neverReadableByDefault: none is readable, while the
+// kinds the analysis needs still are (a control, so that a role that grants nothing does not pass).
+func TestEnvtestTheKindsLeftOutAreRefusedByDefault(t *testing.T) {
+	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
+		t.Fatal("KUBEBUILDER_ASSETS is not set: this test needs envtest's apiserver (make test-integration sets it)")
+	}
+	roles, bindings, err := renderRBAC(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	role, binding := roles[observer], bindings[observer]
+	role.ResourceVersion, binding.ResourceVersion = "", ""
+	env := &envtest.Environment{}
+	cfg, err := env.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = env.Stop() })
+	admin, err := kubernetes.NewForConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if _, err := admin.RbacV1().ClusterRoles().Create(ctx, &role, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("the apiserver refused the role: %v", err)
+	}
+	if _, err := admin.RbacV1().ClusterRoleBindings().Create(ctx, &binding, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("the apiserver refused the binding: %v", err)
+	}
+	allowed := func(verb, group, resource string) bool {
+		t.Helper()
+		sar, err := admin.AuthorizationV1().SubjectAccessReviews().Create(ctx, &authzv1.SubjectAccessReview{Spec: authzv1.SubjectAccessReviewSpec{
+			User: "krateo-alert-provider", Groups: []string{"krateo:alert-provider", "system:authenticated"},
+			ResourceAttributes: &authzv1.ResourceAttributes{Verb: verb, Group: group, Resource: resource, Namespace: "krateo-system"},
+		}}, metav1.CreateOptions{})
+		if err != nil {
+			t.Fatalf("SubjectAccessReview: %v", err)
+		}
+		return sar.Status.Allowed
+	}
+	for _, k := range neverReadableByDefault {
+		for _, verb := range []string{"get", "list", "watch"} {
+			if allowed(verb, k.group, k.resource) {
+				t.Errorf("the default observer role may %s %q in group %q", verb, k.resource, k.group)
+			}
+		}
+	}
+	for _, c := range [][2]string{{"", "pods"}, {"apps", "deployments"}, {"external-secrets.io", "externalsecrets"},
+		{"external-secrets.io", "pushsecrets"}, {"templates.krateo.io", "restactions"}} {
+		if !allowed("list", c[0], c[1]) {
+			t.Errorf("control: the observer role cannot list %q in group %q", c[1], c[0])
+		}
 	}
 }

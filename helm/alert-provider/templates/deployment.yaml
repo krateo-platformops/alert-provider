@@ -179,6 +179,19 @@ rules:
       - podtemplates
       - componentstatuses
     verbs: ["get", "list", "watch"]
+  # external-secrets.io by kind, not by group: the ExternalSecrets, the ClusterExternalSecrets and the
+  # PushSecrets (with their status), which say whether a sync works. The stores (SecretStore,
+  # ClusterSecretStore) stay out: a provider block in one can carry a literal credential. Fixed here,
+  # and not in observer.apiGroups, so that no setting of that list reads the stores.
+  - apiGroups: ["external-secrets.io"]
+    resources:
+      - externalsecrets
+      - externalsecrets/status
+      - clusterexternalsecrets
+      - clusterexternalsecrets/status
+      - pushsecrets
+      - pushsecrets/status
+    verbs: ["get", "list", "watch"]
 {{- with .Values.observer.apiGroups }}
   - apiGroups:
       {{- toYaml . | nindent 6 }}
