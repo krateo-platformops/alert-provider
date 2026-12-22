@@ -50,7 +50,20 @@ func (w *Writer) WithResolutionReader(r ResolutionReader) *Writer {
 
 // recoveredCRDTTL is how long a reading of the Incident CRD holds: a CRD upgrade is picked up
 // within it, and a CRD that could not be read is asked again after it.
-const recoveredCRDTTL = 5 * time.Minute
+const recoveredCRDTTL = 10 * time.Minute
+
+// recoveredRecheck is how soon an alert whose last list left only incidents that may not be closed
+// (a Critical one, one a person touched, one still analysing) is listed again, unless a firing
+// writes to it first. Without it such an incident would cost a live list every pass for good.
+const recoveredRecheck = 10 * time.Minute
+
+// quietMark says an alert need not be listed: the firing count it was found at, and until when
+// (forever: until a firing writes to it).
+type quietMark struct {
+	gen     uint64
+	until   time.Time
+	forever bool
+}
 
 // knowsRecovered says the Incident CRD admits resolution.by alert-recovered. It is judged once per
 // recoveredCRDTTL and logged when the answer changes, so a CRD that does not know the value is said
@@ -168,7 +181,7 @@ func (w *Writer) CloseRecovered(ctx context.Context, r Recovered) int {
 
 	w.mu.Lock()
 	gen, quiet := w.fired[key], false
-	if q, ok := w.quiet[key]; ok && q == gen {
+	if q, ok := w.quiet[key]; ok && q.gen == gen && (q.forever || w.now().Before(q.until)) {
 		quiet = true
 	}
 	busy := w.closing[key] || w.firing[key]
@@ -200,10 +213,10 @@ func (w *Writer) CloseRecovered(ctx context.Context, r Recovered) int {
 			candidates = append(candidates, i)
 		}
 	}
+	w.mu.Lock()
+	w.quiet[key] = quietMark{gen: gen, until: w.now().Add(recoveredRecheck), forever: !possible}
+	w.mu.Unlock()
 	if !possible {
-		w.mu.Lock()
-		w.quiet[key] = gen
-		w.mu.Unlock()
 		return 0
 	}
 	if len(candidates) == 0 || !w.knowsRecovered(ctx) {

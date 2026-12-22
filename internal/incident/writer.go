@@ -221,11 +221,11 @@ type Writer struct {
 	firing   map[string]bool    // namespace/alert pairs with an evaluation in progress
 	verdicts map[string]verdict // namespace/alert: its last comparison the model answered
 	// fired counts the firings of each namespace/alert this process handled; quiet holds, for an
-	// alert whose last list found no incident that could ever close as recovered, the count it was
-	// found at, so nothing is listed again until a firing writes to the alert. closing marks the
-	// pairs CloseRecovered is working on.
+	// alert whose last list closed nothing, the count it was found at and until when it rests: for
+	// good (until a firing writes to the alert) when no incident could ever close as recovered,
+	// else for recoveredRecheck. closing marks the pairs CloseRecovered is working on.
 	fired   map[string]uint64
-	quiet   map[string]uint64
+	quiet   map[string]quietMark
 	closing map[string]bool
 }
 
@@ -265,7 +265,7 @@ func newWriter(cfg Config, kube Kube,
 		slots:    make(chan struct{}, cfg.MaxConcurrentAnalyses),
 		firing:   map[string]bool{},
 		fired:    map[string]uint64{},
-		quiet:    map[string]uint64{},
+		quiet:    map[string]quietMark{},
 		closing:  map[string]bool{},
 		verdicts: map[string]verdict{}}
 }

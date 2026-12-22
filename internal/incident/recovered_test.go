@@ -324,19 +324,45 @@ func TestRecoveredListsAnAlertWithNothingToCloseOnce(t *testing.T) {
 	}
 }
 
-// An incident that may still become closable keeps the alert listed on each pass.
-func TestRecoveredKeepsLookingWhileAnIncidentMayQualify(t *testing.T) {
-	c, _ := recoveredCase(t)
-	c.seedOpen("i-1", func(o map[string]any) { statusOf(o)["state"] = "Analyzing" })
-	c.w.CloseRecovered(context.Background(), recoveredOf())
-	c.w.CloseRecovered(context.Background(), recoveredOf())
-	n := 0
-	for _, k := range c.kube.calls {
-		if k.method == "LIST" {
-			n++
+// An alert left with an incident that may not be closed now (Critical, touched, analysing) is listed
+// again after recoveredRecheck, not on every pass, and at once after a firing.
+func TestRecoveredLooksAgainOnlyAfterTheRecheck(t *testing.T) {
+	for _, keep := range []func(map[string]any){
+		func(o map[string]any) { statusOf(o)["severity"] = "Critical" },
+		func(o map[string]any) { specOf(o)["applied"] = true },
+		func(o map[string]any) { statusOf(o)["state"] = "Analyzing" },
+	} {
+		c, _ := recoveredCase(t)
+		cur := t0
+		c.w.now = func() time.Time { return cur }
+		c.seedOpen("i-1", keep)
+		lists := func() int {
+			n := 0
+			c.kube.mu.Lock()
+			defer c.kube.mu.Unlock()
+			for _, k := range c.kube.calls {
+				if k.method == "LIST" {
+					n++
+				}
+			}
+			return n
+		}
+		for i := 0; i < 5; i++ {
+			c.w.CloseRecovered(context.Background(), recoveredOf())
+			cur = cur.Add(time.Minute)
+		}
+		eq(t, "lists within the recheck", lists(), 1)
+		cur = t0.Add(recoveredRecheck + time.Second)
+		c.w.CloseRecovered(context.Background(), recoveredOf())
+		eq(t, "lists after the recheck", lists(), 2)
+		c.w.Fire(context.Background(), Alert{Namespace: ns, Severity: "Low", Alert: compare.Alert{
+			Name: alertName, Where: "match(Body, 'x')", Interval: "15m", Threshold: "1"}}, c.recordsOf)
+		before := lists()
+		c.w.CloseRecovered(context.Background(), recoveredOf())
+		if lists() <= before {
+			t.Error("a firing did not make the writer look again")
 		}
 	}
-	eq(t, "lists", n, 2)
 }
 
 // The incident an alert opens on a firing is closed in the same way once the alert has recovered, and

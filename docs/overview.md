@@ -479,13 +479,16 @@ An incident closes only when ALL of these hold; any other is left as it is:
   else its label) and the Alert's now. A severity nobody recognises, or none at all, counts as
   `Critical`, so an Alert without a severity never closes its incidents this way.
 - The Incident CRD admits `alert-recovered` in its `status.resolution.by` enum (read, by name, once
-  in five minutes). Without it incident-provider would record the close as the user's; nothing is
+  at the first close, and again after ten minutes while the value is missing, so a later upgrade of incident-provider takes effect without a restart). Without it incident-provider would record the close as the user's; nothing is
   closed, and the log says so once.
 
 It runs in the pass over the Alert, which already knows state and `stateSince`, and asks HyperDX for
 nothing more. It lists the alert's incidents (the live read, not a cache, which would hold the whole
-object of every incident) only while one could still qualify: an alert whose last list found none
-that could, and that has not fired since, is not listed again. The close is conditioned on the
+object of every incident) only while one could still qualify. An alert whose last list found none
+that could, and that has not fired since, is not listed again. One left with only incidents that
+may not be closed (a `Critical` one, one a person touched, one still analysing) is listed again
+after ten minutes at the earliest, or at once after a firing, not on every pass. The annotation
+`recovered-since` is information only: nothing decides on it, and the provider never reads it back. The close is conditioned on the
 `resourceVersion` listed, so a person who touches the incident meanwhile wins. On an upgrade it also
 applies to incidents that are already open.
 
