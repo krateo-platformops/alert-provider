@@ -22,7 +22,7 @@ func TestAFailedAnalysisIsClosedNeverLeftOpen(t *testing.T) {
 		err          error
 		why          string
 	}{
-		{"failed call", "", errors.New("a2a: read timed out (read timeout=15m0s)"), "The analysis failed: a2a: read timed out"},
+		{"failed call", "", errors.New("a2a: read timed out (read timeout=15m0s)"), "The analysis failed: the agent gave no answer in time."},
 		{"empty answer", "", nil, "The analysis returned no output."},
 		{"model error", "LLM error: 503 Service Unavailable", nil, "no structured block"},
 		{"no structured block", "## Root cause\nprose only", nil, "no structured block"},

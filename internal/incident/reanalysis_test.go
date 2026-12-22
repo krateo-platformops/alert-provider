@@ -38,7 +38,7 @@ func TestAFailedCallIsRetriedThenClosed(t *testing.T) {
 	})
 	eq(t, "state", st(inc)["state"], "Closed")
 	eq(t, "closed reason", annotation(inc, AnnotationClosedReason), ClosedAnalysisFailed)
-	eq(t, "error", st(inc)["error"], "The analysis failed: 503 Server Error: Service Unavailable")
+	eq(t, "error", st(inc)["error"], "The analysis failed: the call to the agent failed.")
 	for _, w := range c.kube.statusWrites() {
 		if w["state"] == "Open" {
 			t.Errorf("a status write opened it: %v", w)

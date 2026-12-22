@@ -36,6 +36,9 @@ type fakeKube struct {
 	// fail, when set, fails every call; failPatch every object patch.
 	fail      error
 	failPatch error
+	// lostAnswer, when set, is returned by the next object patch AFTER it was applied (the call
+	// reached the apiserver and the answer was lost); it is cleared by use.
+	lostAnswer error
 	// noController leaves spec.closed unhandled, as while the incident controller is down.
 	noController bool
 	// recordsReason makes the incident controller record resolution.by from the writer's
@@ -307,6 +310,11 @@ func (f *fakeKube) Patch(_ context.Context, ns, name string, patch map[string]an
 		}
 	}
 	f.bump(obj)
+	if f.lostAnswer != nil {
+		err := f.lostAnswer
+		f.lostAnswer = nil
+		return err
+	}
 	return nil
 }
 

@@ -55,6 +55,7 @@ func (c *writerCase) seedOpen(name string, mod func(obj map[string]any)) {
 	obj := c.kube.incidents[ns+"/"+name]
 	st := obj["status"].(map[string]any)
 	st["severity"] = "Low"
+	obj["metadata"].(map[string]any)["labels"].(map[string]any)[LabelSeverity] = "Low"
 	st["conditions"] = []any{map[string]any{"type": ConditionAnalysisUnavailable, "status": "True", "reason": ReasonNoAgent}}
 	if mod != nil {
 		mod(obj)
@@ -124,45 +125,48 @@ func TestRecoveredLeavesWhatIsNotAnIncidentWithoutAnAnalysis(t *testing.T) {
 	}
 }
 
-// Rule 3: never Critical, and an unknown severity counts as Critical. The higher of the incident's
-// and the Alert's decides.
-// MUTATION: taking Critical out of severityRank, reading an unknown or absent severity as Low, or
-// judging only the incident's severity, fails this.
+// Rule 3: BOTH the status severity and the severity label must be there and be High, Medium or
+// Low; one missing, Critical or a value nobody knows is not closable. The Alert's own severity
+// counts for the highest only.
+// MUTATION: reading a missing status severity or a missing label as "no information" fails the
+// "missing" rows; taking Critical out of severityRank, or ignoring the Alert's, fails the others.
 func TestRecoveredNeverClosesCriticalOrUnknownSeverity(t *testing.T) {
 	for _, row := range []struct {
 		name            string
 		incident, alert string // "" = absent
-		label           string // the incident's label when its status has none
+		label           string // the incident's label
 		want            int
 	}{
-		{"low and low", "Low", "Low", "", 1},
-		{"medium", "Medium", "Medium", "", 1},
-		{"high", "High", "High", "", 1},
-		{"low, the alert has none yet", "Low", "", "", 1},
-		{"no status severity, the label says Low", "", "Low", "Low", 1},
-		{"the Alert is Medium, the incident has none", "", "Medium", "", 1},
-		{"critical incident", "Critical", "Low", "", 0},
-		{"critical alert", "Low", "Critical", "", 0},
-		{"the higher of two: incident Low, alert Critical", "Low", "Critical", "", 0},
-		{"the higher of two: incident Critical, alert Low", "Critical", "Low", "", 0},
-		{"critical by the label", "", "Low", "Critical", 0},
-		{"the status says Low, the label says Critical", "Low", "Low", "Critical", 0},
+		{"low and low", "Low", "Low", "Low", 1},
+		{"medium", "Medium", "Medium", "Medium", 1},
+		{"high", "High", "High", "High", 1},
+		{"low, the alert has none yet", "Low", "", "Low", 1},
+		{"status and label differ, both known", "Low", "Low", "High", 1},
+		{"no status severity, the label says Low", "", "Low", "Low", 0},
+		{"no label, the status says Low", "Low", "Low", "", 0},
+		{"neither", "", "Low", "", 0},
+		{"critical incident", "Critical", "Low", "Low", 0},
+		{"critical alert", "Low", "Critical", "Low", 0},
+		{"critical by the label", "Low", "Low", "Critical", 0},
 		{"the status says Critical, the label says Low", "Critical", "Low", "Low", 0},
 		{"no severity anywhere", "", "", "", 0},
-		{"a severity nobody knows, on the incident", "Urgent", "Low", "", 0},
-		{"a severity nobody knows, on the Alert", "Low", "Urgent", "", 0},
-		{"lower case critical is unknown", "critical", "Low", "", 0},
+		{"a severity nobody knows, on the incident", "Urgent", "Low", "Low", 0},
+		{"a severity nobody knows, on the label", "Low", "Low", "Urgent", 0},
+		{"a severity nobody knows, on the Alert", "Low", "Urgent", "Low", 0},
+		{"lower case critical is unknown", "critical", "Low", "Low", 0},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			c, _ := recoveredCase(t)
 			c.seedOpen("i-1", func(o map[string]any) {
+				labels := o["metadata"].(map[string]any)["labels"].(map[string]any)
+				delete(labels, LabelSeverity)
 				if row.incident == "" {
 					delete(statusOf(o), "severity")
 				} else {
 					statusOf(o)["severity"] = row.incident
 				}
 				if row.label != "" {
-					o["metadata"].(map[string]any)["labels"].(map[string]any)[LabelSeverity] = row.label
+					labels[LabelSeverity] = row.label
 				}
 			})
 			r := recoveredOf()

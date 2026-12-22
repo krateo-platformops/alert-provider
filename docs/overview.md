@@ -475,10 +475,10 @@ An incident closes only when ALL of these hold; any other is left as it is:
   OK starts the hour again. An alert that reports no state, an empty or unreadable `stateSince`, a
   PENDING alert, a paused one, one in a maintenance window or whose windows could not be read, and
   any pass that failed to read, close nothing: a read error is never "recovered".
-- The severity is known and is not `Critical`: the highest of the incident's `status.severity`, its
-  label and the Alert's now (all three are read; a label of `Critical` keeps an incident open
-  whatever its status says). A severity nobody recognises, or none at all, counts as
-  `Critical`, so an Alert without a severity never closes its incidents this way.
+- The severity is known and is not `Critical`: BOTH `status.severity` and the severity label of the
+  incident are there and are `High`, `Medium` or `Low` (one missing, `Critical` or any other value
+  keeps it open: incident-provider closes on what the two say). The Alert's own severity, when it has
+  one, is known too and counts for the highest, so an Alert of `Critical` keeps its incidents open.
 - The Incident CRD admits `alert-recovered` in its `status.resolution.by` enum (read, by name, once
   at the first close, and again after ten minutes while the value is missing, so a later upgrade of incident-provider takes effect without a restart). Without it incident-provider would record the close as the user's; nothing is
   closed, and the log says so once.
@@ -495,7 +495,7 @@ An incident closes only when ALL of these hold; any other is left as it is:
   `above` rule reads the empty window as 0. So, only once there is an incident that could close,
   the provider asks HyperDX whether every piece of the judged window and the recovery time has data.
   The window begins at the LATER of one evaluation span (interval times `consecutiveWindows`)
-  before `stateSince`, and two spans before the recovery time (`recoveredAfter` at most) ending now:
+  before `stateSince` rounded down to the interval (HyperDX judges aligned windows), and two spans before the recovery time (`recoveredAfter` at most) ending now:
   an alert OK for three days is judged at its last evaluation over the span before it, which can
   lie 36 to 12 hours back for a 1d alert, so the window reaches back far enough to cover it and
   stays bounded however long the alert has been OK. It is at least one hour and ends at the newest complete piece that is more than two minutes old (data can
@@ -514,6 +514,19 @@ An incident closes only when ALL of these hold; any other is left as it is:
   failed and one that timed out leave the incident open, and the log says so once for each
   incident ("no evidence that data arrived"). It uses the HyperDX API the provider already uses
   (`/api/v2/charts/series`), with no new right.
+- A leftover reason is removed first. An `Open` incident that carries `closed-reason` `alert-recovered`
+  or `analysis-failed` (an incident cannot be reopened, so it was closed once, or the annotation was
+  written by hand) makes incident-provider refuse EVERY close, a person's too. Where it would be a
+  candidate, the provider removes the annotation in a patch of its own (with `recovered-since`),
+  tied to the version listed, closes nothing in that pass and says so in one log line; from the next
+  pass it is an ordinary incident. Any other value is left alone, and with `config.recoveredAfter`
+  `"0"` nothing is touched.
+- A refusal by the API is final for that version. A 403 or 422 (an admission policy) on the close is
+  remembered with the incident's `resourceVersion`: one log line, and no attempt at every pass until
+  the incident changes. A conflict (409) and a network error are tried again as before.
+- An unclear end of the FIRST close (a time-out, a lost connection) keeps the first place, and the
+  incident is read back: if the close landed it is checked like any first close; if it did not, nothing
+  is decided and the next close is the first again.
 - The history can be written. After the FIRST incident this process closes, it is read back: if its
   `status.resolution.by` is not `alert-recovered` (incident-provider does not list this writer in
   `closedReason.writers`, so it recorded `user`), or it has none two minutes later (incident-provider writes it a moment after the close, so the check waits for it over the normal passes and closes nothing more meanwhile), the provider

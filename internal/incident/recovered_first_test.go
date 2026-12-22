@@ -17,6 +17,7 @@ func (c *writerCase) seedOpenFor(alert, name string) {
 	defer c.kube.mu.Unlock()
 	st := c.kube.incidents[ns+"/"+name]["status"].(map[string]any)
 	st["severity"] = "Low"
+	c.kube.incidents[ns+"/"+name]["metadata"].(map[string]any)["labels"].(map[string]any)[LabelSeverity] = "Low"
 	st["conditions"] = []any{map[string]any{"type": ConditionAnalysisUnavailable, "status": "True", "reason": ReasonNoAgent}}
 }
 

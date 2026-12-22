@@ -58,7 +58,7 @@ func TestACallPastTheTimeoutIsRetriedThenClosedAsFailed(t *testing.T) {
 	inc := c.kube.only(ns)
 	eq(t, "state", st(inc)["state"], "Closed")
 	eq(t, "closed reason", annotation(inc, AnnotationClosedReason), ClosedAnalysisFailed)
-	if e := pyfmtStr(st(inc)["error"]); !strings.Contains(e, "timed out after 20ms") {
+	if e := pyfmtStr(st(inc)["error"]); !strings.Contains(e, "the agent gave no answer in time") {
 		t.Errorf("error %q", e)
 	}
 	if !c.logged("timed out after 20ms; retry 1 of 2 in 2m0s") {
