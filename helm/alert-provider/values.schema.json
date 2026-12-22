@@ -69,7 +69,7 @@
     "imagePullSecrets": {
       "type": "array",
       "title": "Image pull secrets",
-      "description": "Pull credentials for the private image, set on the krateo-alert-provider ServiceAccount (the Deployment and the hyperdx-key-bootstrap Job). The Krateo installer wires it from registryAuth.",
+      "description": "Pull credentials for the private image, set on the krateo-alert-provider ServiceAccount (the Deployment) and on krateo-alert-provider-bootstrap (the hyperdx-key-bootstrap Job). The Krateo installer wires it from registryAuth.",
       "items": {
         "type": "object",
         "additionalProperties": false,
@@ -95,6 +95,14 @@
           "title": "Comparison ModelConfig",
           "description": "kagent ModelConfig, in the release namespace, whose model judges which open incident of a firing alert covers the alert's current records: one chat-completions call per firing, with no agent. Provider OpenAI (its baseUrl; with apiKeyPassthrough the key is the service JWT) or Gemini. A firing that no open incident covers opens a new incident.",
           "default": "gemini-flash"
+        },
+        "compareModelSecretName": {
+          "type": "string",
+          "title": "Comparison ModelConfig key Secret",
+          "description": "The Secret, in the release namespace, named by the comparison ModelConfig's apiKeySecret: the only Secret the pod may read, by name (get). Empty grants no Secret, which is right for a ModelConfig with apiKeyPassthrough. A ModelConfig that names an apiKeySecret while this is empty gives the comparison no verdict, with the reason 'no access to the key Secret'.",
+          "default": "",
+          "maxLength": 253,
+          "pattern": "^$|^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"
         },
         "maxCompareCandidates": {
           "type": "integer",

@@ -1,0 +1,38 @@
+# The identity of the key-bootstrap Job (bootstrap-job.yaml), apart from the pod's. It may patch the
+# one Secret it writes, hyperdx-api-token, and nothing else: no get, list, watch, create, update or
+# delete, and no other Secret. The chart creates that Secret empty (hyperdx-token-secret.yaml), because
+# `create` cannot be limited by name in Kubernetes, so the Job only fills it.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: krateo-alert-provider-bootstrap
+  namespace: {{ .Release.Namespace }}
+{{- with .Values.imagePullSecrets }}
+imagePullSecrets:
+  {{- toYaml . | nindent 2 }}
+{{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: krateo-alert-provider-bootstrap
+  namespace: {{ .Release.Namespace }}
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["hyperdx-api-token"]
+    verbs: ["patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: krateo-alert-provider-bootstrap
+  namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: krateo-alert-provider-bootstrap
+subjects:
+  - kind: ServiceAccount
+    name: krateo-alert-provider-bootstrap
+    namespace: {{ .Release.Namespace }}

@@ -123,7 +123,9 @@ rows=$(curl -s "http://127.0.0.1:18123/?query=SELECT%20count()%20FROM%20otel_met
 [ "${rows:-0}" -gt 0 ] && pass "the exporter wrote $rows DELTA rows (AggregationTemporality=1)" || fail "no rows written"
 
 echo "== bootstrap HyperDX keys with alert-provider's own bootstrap ($(ts))"
-k -n $NS get secret hyperdx-api-token >/dev/null 2>&1 || {
+# The chart makes the Secret empty and the Job only patches it (no `create`): the same here.
+k -n $NS get secret hyperdx-api-token >/dev/null 2>&1 || k -n $NS create secret generic hyperdx-api-token >/dev/null
+[ -n "$(k -n $NS get secret hyperdx-api-token -o jsonpath='{.data.accessKey}')" ] || {
   PW=$(python3 -I -c 'import secrets; print("Kp9!" + secrets.token_urlsafe(18))')
   ( cd $AP && env KUBECONFIG=$KC HYPERDX_URL=http://127.0.0.1:13000 HYPERDX_ADMIN_EMAIL=admin@hdx-proof.test \
       HYPERDX_ADMIN_PASSWORD="$PW" NAMESPACE=$NS SECRET_NAME=hyperdx-api-token go run . bootstrap >/dev/null 2>&1 )

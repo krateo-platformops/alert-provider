@@ -34,11 +34,17 @@ rules:
   - apiGroups: ["observability.krateo.io"]
     resources: ["alerts"]
     verbs: ["create"]
-  # the key-bootstrap Job (same SA) writes the hyperdx-api-token Secret; the comparison reads a
-  # ModelConfig's apiKeySecret
+  # The pod reads no Secret but one, and only when config.compareModelSecretName names it: the key
+  # Secret of the comparison's ModelConfig (its apiKeySecret), by name. No other Secret and no
+  # create, patch, update, list or watch. The hyperdx-api-token Secret reaches the pod as an
+  # environment variable, which the kubelet reads, and the key-bootstrap Job writes it as its own
+  # ServiceAccount (bootstrap-rbac.yaml), never this one.
+{{- with .Values.config.compareModelSecretName }}
   - apiGroups: [""]
     resources: ["secrets"]
-    verbs: ["create", "get", "patch", "update"]
+    resourceNames: [{{ . | quote }}]
+    verbs: ["get"]
+{{- end }}
   # the comparison resolves its model from config.compareModelConfig
   - apiGroups: ["kagent.dev"]
     resources: ["modelconfigs"]
@@ -134,7 +140,7 @@ subjects:
 ---
 # The read of the analyzer identity, group krateo:alert-provider: the RCA's k8s tool calls, on an
 # explicit list (see the rules). The namespaced Role above covers the pod's own writes (incidents, the seeded alerts,
-# the hyperdx-token Secret), krateo-alert-provider-alerts the Alerts of every namespace.
+# the key Secret named by config.compareModelSecretName, if any), krateo-alert-provider-alerts the Alerts of every namespace.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:

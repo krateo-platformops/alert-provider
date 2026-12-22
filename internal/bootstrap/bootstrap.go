@@ -33,7 +33,6 @@ import (
 	"strings"
 	"time"
 
-	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -225,26 +224,24 @@ func (s *session) apiKeys(ctx context.Context, sid string) (string, string, erro
 	return teamKey, userKey, nil
 }
 
-// writeSecret creates or updates the Secret: token is team.apiKey (the legacy internal API),
-// accessKey is user.accessKey (the v2 external API's Bearer auth).
-func writeSecret(ctx context.Context, kube kubernetes.Interface, cfg Config, teamKey, userKey string) error {
+// WriteSecret fills the Secret: token is team.apiKey (the legacy internal API), accessKey is
+// user.accessKey (the v2 external API's Bearer auth). It only patches. The chart creates the Secret
+// empty (hyperdx-token-secret.yaml), so this identity needs `patch` on that one name and no
+// `create`, which Kubernetes cannot limit by name. A Secret that is not there is an error that
+// says so, not a Secret made here.
+func WriteSecret(ctx context.Context, kube kubernetes.Interface, cfg Config, teamKey, userKey string) error {
 	data := map[string]string{"token": teamKey}
 	if userKey != "" {
 		data["accessKey"] = userKey
-	}
-	secrets := kube.CoreV1().Secrets(cfg.Namespace)
-	_, err := secrets.Create(ctx, &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Name: cfg.SecretName, Namespace: cfg.Namespace},
-		StringData: data,
-	}, metav1.CreateOptions{})
-	if !apierrors.IsAlreadyExists(err) {
-		return err
 	}
 	patch, err := json.Marshal(map[string]any{"stringData": data})
 	if err != nil {
 		return err
 	}
-	_, err = secrets.Patch(ctx, cfg.SecretName, types.MergePatchType, patch, metav1.PatchOptions{})
+	_, err = kube.CoreV1().Secrets(cfg.Namespace).Patch(ctx, cfg.SecretName, types.MergePatchType, patch, metav1.PatchOptions{})
+	if apierrors.IsNotFound(err) {
+		return fmt.Errorf("the Secret %s/%s does not exist: the chart creates it empty and this Job only fills it; run the release again (helm upgrade) and then this Job", cfg.Namespace, cfg.SecretName)
+	}
 	return err
 }
 
@@ -290,7 +287,7 @@ func Run(ctx context.Context, cfg Config, kube kubernetes.Interface) error {
 	if err != nil {
 		return err
 	}
-	if err := writeSecret(ctx, kube, cfg, teamKey, userKey); err != nil {
+	if err := WriteSecret(ctx, kube, cfg, teamKey, userKey); err != nil {
 		return err
 	}
 	keys := []string{"token"}
