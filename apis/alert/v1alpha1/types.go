@@ -168,6 +168,15 @@ type AlertSpec struct {
 	// Where is the ClickHouse SQL boolean expression over the rows of Source the alert counts.
 	Where string `json:"where,omitempty"`
 
+	// EvidenceWhere is a ClickHouse SQL filter, over the same Source, for the rows that prove the
+	// thing the alert watches is being collected at all: an incident of this alert closes as
+	// recovered only when rows matching it arrived in every piece of the recovery time. Empty counts
+	// every row of Source. It is NOT derived from Where (0 matching rows is the healthy case), and it
+	// is read only for that decision; it never changes what the alert counts. A metric alert's
+	// evidence is the points of its own metric, so the field is refused with metricRef.
+	// +optional
+	EvidenceWhere string `json:"evidenceWhere,omitempty"`
+
 	// MetricRef is the Metric the alert aggregates, instead of counting log rows.
 	MetricRef *MetricRef `json:"metricRef,omitempty"`
 
@@ -282,7 +291,9 @@ type AlertStatus struct {
 
 	// StateSince is when State last changed to its current value (RFC 3339): a lastTransitionTime
 	// for State. It moves only when a read finds a different state, never on a re-read of the same
-	// one, so "ALERT since 09:12" is the start of this firing, not the latest observation. Empty
+	// one, so "ALERT since 09:12" is the start of this firing, not the latest observation. It is
+	// read for one decision: an incident with no analysis closes only when the Alert has been OK
+	// since this time for config.recoveredAfter (see LastPushedAt for the other condition). Empty
 	// for an Alert already in its state before the provider wrote this field and not OK (an OK one
 	// takes okSince): the provider never saw that transition and does not invent its time.
 	StateSince string `json:"stateSince,omitempty"`
@@ -328,7 +339,8 @@ type AlertStatus struct {
 
 	// FirstSyncedAt is when the Alert was first synced to HyperDX (RFC 3339, to the second): the
 	// anchor of the warm-up of an absence alert (OpensIncidents reason WarmingUp), which lasts one
-	// evaluation span (interval x consecutiveWindows) from it. Set once, in the status write in
+	// evaluation span (interval x consecutiveWindows) plus one more interval from it, because the
+	// first windows are aligned to the clock and can begin before the alert existed (and a short slack). Set once, in the status write in
 	// which hyperdxAlertId is first obtained, and never moved again, not when the HyperDX alert is
 	// recreated and not when hyperdxAlertId is cleared. An Alert that already had a
 	// hyperdxAlertId when the field was introduced gets its metadata.creationTimestamp here, in
@@ -336,6 +348,16 @@ type AlertStatus struct {
 	// long been past its span).
 	// +optional
 	FirstSyncedAt *metav1.Time `json:"firstSyncedAt,omitempty"`
+
+	// LastPushedAt is when the provider last made the HyperDX alert what the spec says (RFC 3339, to
+	// the second): the time it created the alert, or the later one at which it pushed a changed spec,
+	// webhook or tile to it. A HyperDX alert made anew starts OK without having been evaluated, so
+	// an OK read before it has been evaluated (this time plus one evaluation span, one more interval
+	// and a slack: WarmupLength) is not a recovery, and no incident is closed on it. Unlike
+	// firstSyncedAt it moves with every create and push. An Alert that had a hyperdxAlertId before the
+	// field existed gets the time of its first pass.
+	// +optional
+	LastPushedAt *metav1.Time `json:"lastPushedAt,omitempty"`
 
 	// SuppressedBy is the suppression in force now: present only while the OpensIncidents condition
 	// is False with reason MaintenanceWindow, and removed in the status write in which the
@@ -469,8 +491,9 @@ func (mg *Alert) AlertType() string {
 // first because it is declared by an operator and leaves a trace of what it suppressed
 // (status.lastSuppressed, an Event), which the implicit warm-up does not.
 //
-// WarmingUp: an absence alert (Absence) opens no incident until one full evaluation span
-// (WarmupSpan) has passed since it was first synced (WarmupAnchor), because its first windows reach
+// WarmingUp: an absence alert (Absence) opens no incident until WarmupLength (one full evaluation
+// span, WarmupSpan, one more interval and a slack) has passed since it was first synced
+// (WarmupAnchor), because its first windows reach
 // back to a time when the rows it counts could not exist, so it is true by construction. The
 // firing is not hidden (status.state still mirrors HyperDX); only its incident waits. A component
 // that never comes up still opens its incident once the span has passed.
@@ -495,7 +518,8 @@ func (mg *Alert) OpensIncidents(home string, now time.Time, windows []Maintenanc
 		until, _ := mg.WarmingUntil()
 		c.Reason = ReasonWarmingUp
 		c.Message = "warming up until " + until.UTC().Format(time.RFC3339) + ": an absence alert opens no incident " +
-			"until one full evaluation span (interval x consecutiveWindows) has passed since it was first synced; " +
+			"until one full evaluation span (interval x consecutiveWindows) plus one more interval has passed since it was first synced, " +
+			"so that HyperDX has judged a window that began after the sync; " +
 			"a firing meanwhile is still shown in status.state"
 	default:
 		c.Status, c.Reason = metav1.ConditionTrue, ReasonCountsRecords
@@ -580,8 +604,40 @@ func (mg *Alert) WarmupAnchor() (time.Time, bool) {
 	return time.Time{}, false
 }
 
-// WarmingUntil is when the warm-up of an absence alert ends, rounded up to the second, and false
-// when the Alert is not an absence alert or is not synced yet.
+// EvaluatedAfter is the earliest instant at which an OK read of the Alert is a result of an
+// evaluation that began after the HyperDX alert was last made or pushed to: status.lastPushedAt plus
+// WarmupLength (the span, one more interval and the slack, since HyperDX judges aligned windows).
+// False when the provider has not recorded a push yet: such an Alert is not recovered.
+func (mg *Alert) EvaluatedAfter() (time.Time, bool) {
+	if mg.Status.LastPushedAt == nil {
+		return time.Time{}, false
+	}
+	return mg.Status.LastPushedAt.Add(mg.WarmupLength()), true
+}
+
+// WarmupSlack is added to the end of the warm-up: one pass of the controller (config.reconcileInterval)
+// to see the state HyperDX holds, and HyperDX's own run (about a minute) after a window closes. main
+// sets it from RECONCILE_INTERVAL.
+var WarmupSlack = 2 * time.Minute
+
+// WarmupLength is how long after the anchor an absence alert opens no incident: the span, one more
+// interval, and the slack.
+//
+// The span alone is too short. HyperDX judges ALIGNED windows (full clock hours for 1h, midnight to
+// midnight for 1d) and keeps the state it reached until the next window closes. An alert first
+// synced at 07:29 with a 1h interval is judged at 08:00 over 07:00-08:00, a window that began before
+// the sync, when the thing watched could not yet exist: ALERT, and it stays ALERT until 09:00. A
+// warm-up of one span would end at 08:29 and open an incident from that stale state, though the
+// check ran cleanly at 08:00 and 09:00. The first window that began after the sync begins less than
+// one interval after it, and consecutiveWindows of them must be judged before a state is not
+// stale: so the end is the anchor, plus the span, plus ONE more interval, plus the slack. It is a
+// safe upper bound; the alignment is not computed.
+func (mg *Alert) WarmupLength() time.Duration {
+	return mg.WarmupSpan() + mg.IntervalDuration() + WarmupSlack
+}
+
+// WarmingUntil is when the warm-up of an absence alert ends (the anchor plus WarmupLength), rounded
+// up to the second, and false when the Alert is not an absence alert or is not synced yet.
 func (mg *Alert) WarmingUntil() (time.Time, bool) {
 	if !mg.Absence() {
 		return time.Time{}, false
@@ -590,7 +646,7 @@ func (mg *Alert) WarmingUntil() (time.Time, bool) {
 	if !ok {
 		return time.Time{}, false
 	}
-	t := anchor.Add(mg.WarmupSpan())
+	t := anchor.Add(mg.WarmupLength())
 	if r := t.Truncate(time.Second); r.Before(t) {
 		t = r.Add(time.Second)
 	}

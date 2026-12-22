@@ -111,6 +111,7 @@ func Setup(mgr ctrl.Manager, o Options) error {
 
 	events := prevent.NewAPIRecorder(recorder)
 	f := &firings{home: o.Namespace, interval: o.Controller.PollInterval, fire: o.Writer.Fire, ctx: o.FiringContext,
+		recoveredAfter: o.Writer.RecoveredAfter(), recovered: func(ctx context.Context, r incident.Recovered) { o.Writer.CloseRecovered(ctx, r) },
 		hdx: o.HyperDX, log: log, last: map[types.UID]time.Time{}, run: func(f func()) { go f() }, events: events}
 	c := &connector{
 		home:     o.Namespace,
@@ -468,6 +469,12 @@ func describe(home string, a *v1alpha1.Alert, m maintenance) {
 		t := a.CreationTimestamp
 		a.Status.FirstSyncedAt = &t
 	}
+	// An Alert whose HyperDX alert existed before status.lastPushedAt did gets the time of this pass,
+	// once: when it was last pushed to is not known, and an OK read is trusted only one warm-up later.
+	if a.Status.LastPushedAt == nil && a.Status.HyperdxAlertID != "" && !m.at.IsZero() {
+		t := metav1.NewTime(m.at.Truncate(time.Second))
+		a.Status.LastPushedAt = &t
+	}
 	a.Status.Type = a.AlertType()
 	a.Status.Severity = a.Spec.Severity
 	a.SetConditions(a.OpensIncidents(home, m.at, m.windows))
@@ -570,6 +577,9 @@ func (e *external) tile(ctx context.Context, a *v1alpha1.Alert) (string, error) 
 		e.rows, e.sel, e.tileSource = rows, sel, rows
 		return "", nil
 	}
+	if a.Spec.EvidenceWhere != "" {
+		return "evidenceWhere filters log or span rows; a metric alert's evidence is the points of its own metric.", nil
+	}
 	ref, ns := a.Spec.MetricRef, a.Namespace
 	var m v1alpha1.Metric
 	if err := e.kube.Get(ctx, types.NamespacedName{Namespace: ns, Name: ref.Name}, &m); err != nil {
@@ -622,7 +632,8 @@ func fields(home string, a *v1alpha1.Alert, shortfall bool) hyperdx.AlertFields 
 	return f
 }
 
-func now() string { return pyfmt.Isoformat(time.Now()) }
+// now is the status clock: the same clock the maintenance, warm-up and recovery rules read.
+func now() string { return pyfmt.Isoformat(clock()) }
 
 // throttle is the observation of a pass HyperDX refused for its rate limit (a 429), and false for
 // any other error. The refusal is already reported to provider-runtime's governor (hyperdx.Client
@@ -832,6 +843,10 @@ func (e *external) observe(ctx context.Context, mg resource.Managed) (reconciler
 	e.plan.drift = hyperdx.AlertDrift(alert, hyperdxName(e.home, a), e.fields(a))
 
 	e.firings.start(ctx, a, e.rows, st, e.maint)
+	// An Alert that this pass will push to is not judged: its OK is the one from before the push.
+	if e.plan.deleteShared == "" && !e.plan.where && len(e.plan.drift) == 0 {
+		e.firings.recover(ctx, a, liveState(alert), e.maint, e.evidence(a))
+	}
 	if e.plan.deleteShared != "" || e.plan.where || len(e.plan.drift) > 0 {
 		return reconciler.ExternalObservation{ResourceExists: true, ResourceUpToDate: false, Diff: e.plan.String()}, nil
 	}
@@ -961,6 +976,10 @@ func (e *external) create(ctx context.Context, a *v1alpha1.Alert) error {
 		t := metav1.NewTime(e.maint.at.Truncate(time.Second))
 		a.Status.FirstSyncedAt = &t
 	}
+	// A HyperDX alert made anew starts OK without having been evaluated: the time of its making is
+	// where "evaluated since" starts (status.lastPushedAt), a recreate included.
+	made := metav1.NewTime(e.maint.at.Truncate(time.Second))
+	a.Status.LastPushedAt = &made
 	at := now()
 	a.Status.StateSince = StateSince(a.Status, st, at)
 	a.Status.OkSince = OkSince(a.Status, st, at)
@@ -1000,6 +1019,10 @@ func (e *external) push(ctx context.Context, a *v1alpha1.Alert) error {
 	}
 	a.Status.Phase, a.Status.Error = v1alpha1.PhaseSynced, ""
 	if len(changed) > 0 {
+		// The state HyperDX holds may be the one from before the push: it is trusted again once an
+		// evaluation that began after the push has passed (status.lastPushedAt, Alert.EvaluatedAfter).
+		pushed := metav1.NewTime(e.maint.at.Truncate(time.Second))
+		a.Status.LastPushedAt = &pushed
 		logging.WithContext(e.log, ctx).Info(fmt.Sprintf("[reconciler] Alert %s: pushed %s to hyperdx %s", hyperdxName(e.home, a), strings.Join(changed, ", "), e.plan.alertID))
 	}
 	return nil
@@ -1034,9 +1057,13 @@ type firings struct {
 	home     string // the home namespace: the one whose incidents are analysed unconfined
 	interval time.Duration
 	fire     func(context.Context, incident.Alert, incident.Records)
-	ctx      context.Context
-	hdx      func() *hyperdx.Client
-	log      logging.Logger
+	// recovered closes the incidents of an Alert that has been OK for recoveredAfter (see recover);
+	// nil, or a zero recoveredAfter, closes nothing.
+	recovered      func(context.Context, incident.Recovered)
+	recoveredAfter time.Duration
+	ctx            context.Context
+	hdx            func() *hyperdx.Client
+	log            logging.Logger
 	// run runs a firing; off the reconcile, in its own goroutine.
 	run func(func())
 	// events records on an Alert the firing a MaintenanceWindow suppressed; nil records nothing.
@@ -1112,6 +1139,55 @@ func (f *firings) start(ctx context.Context, a *v1alpha1.Alert, source map[strin
 	}
 	fireCtx := tracing.Detach(f.ctx, ctx)
 	f.run(func() { f.fire(fireCtx, alert, records) })
+}
+
+// liveState is the state the HyperDX alert reports, "" when it reports none: an absent state key
+// reads as OK everywhere else in a pass, but a close is never judged on a state nobody read.
+func liveState(alert map[string]any) string {
+	v, ok := alert["state"]
+	if !ok || v == nil {
+		return ""
+	}
+	return pyfmt.Str(v)
+}
+
+// recover hands an Alert that is back to normal to the incident writer, off the reconcile: the
+// writer closes the incidents of it that have no analysis (incident.Writer.CloseRecovered). The
+// Alert is judged here, from what the pass already read, so nothing else is asked of HyperDX:
+//   - the live state was read and is OK, and has been since status.stateSince, at least
+//     recoveredAfter ago; an empty or unparseable stateSince is not recovered, and neither is a
+//     PENDING or ALERT state (stateSince moves on every transition, so OK, ALERT, OK starts again);
+//   - the Alert is not paused, in a maintenance window or warming up, and the windows could be read;
+//   - the OK is the result of an evaluation: a HyperDX alert made anew, or pushed to, starts OK
+//     without having been evaluated, so nothing closes before status.lastPushedAt plus
+//     WarmupLength (Alert.EvaluatedAfter), and none at all for an Alert with no such time;
+//   - data arrived: ev asks HyperDX, only once there is an incident that could close, whether every
+//     piece of the recovery time has rows or points (see evidence.go). An OK that nobody measured
+//     is not a recovery.
+//
+// A read that failed never gets here: Observe returns before.
+func (f *firings) recover(ctx context.Context, a *v1alpha1.Alert, live string, m maintenance, ev *evidenceQuery) {
+	if f.recovered == nil || f.recoveredAfter <= 0 || live != "OK" || a.Status.State != "OK" || m.unread != "" {
+		return
+	}
+	since, err := time.Parse(time.RFC3339, a.Status.StateSince)
+	if err != nil || m.at.Sub(since) < f.recoveredAfter {
+		return
+	}
+	switch a.OpensIncidents(f.home, m.at, m.windows).Reason {
+	case v1alpha1.ReasonPaused, v1alpha1.ReasonMaintenanceWindow, v1alpha1.ReasonWarmingUp:
+		return
+	}
+	if after, ok := a.EvaluatedAfter(); !ok || m.at.Before(after) {
+		return
+	}
+	// The window is worked out here, from the Alert as this pass read it: the question runs later, off
+	// the reconcile, and must not read an Alert a later pass is changing.
+	from, at := evidenceFrom(a, since, m.at, f.recoveredAfter), m.at
+	r := incident.Recovered{Namespace: a.Namespace, Name: a.Name, Since: since, At: m.at, Severity: a.Spec.Severity,
+		Evidence: func(ctx context.Context) error { return ev.check(ctx, from, at) }}
+	runCtx := tracing.Detach(f.ctx, ctx)
+	f.run(func() { f.recovered(runCtx, r) })
 }
 
 // suppressed records a firing a MaintenanceWindow explained. message is the OpensIncidents

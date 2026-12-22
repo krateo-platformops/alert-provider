@@ -124,6 +124,12 @@ rules:
   - apiGroups: ["observability.krateo.io"]
     resources: ["incidents", "incidents/status"]
     verbs: ["create", "get", "list", "watch", "patch", "update"]
+  # An incident with no analysis closes when its alert recovers (config.recoveredAfter) only if the
+  # Incident CRD admits resolution.by alert-recovered: the provider reads that one CRD, by name, to know.
+  - apiGroups: ["apiextensions.k8s.io"]
+    resources: ["customresourcedefinitions"]
+    resourceNames: ["incidents.observability.krateo.io"]
+    verbs: ["get"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -276,6 +282,9 @@ spec:
             # A Go duration: how long an open incident covers firings after it opened or last covered one.
             - name: INCIDENT_COVER_WINDOW
               value: {{ .Values.config.incidentCoverWindow | quote }}
+            # A Go duration: an incident with no analysis closes once its alert has been OK this long; "0" switches it off.
+            - name: RECOVERED_AFTER
+              value: {{ .Values.config.recoveredAfter | quote }}
             # The tools a tenant's analysis may call; empty sends no list.
             - name: TENANT_ANALYSIS_TOOLS
               value: {{ .Values.config.tenantAnalysisTools | quote }}

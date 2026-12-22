@@ -367,3 +367,14 @@ func TestRunBindsTheAnalysisClientToTheAnalysisTimeout(t *testing.T) {
 		t.Error("run does not call serviceAuth(jwt, <config>.AnalysisTimeout, compareTimeout)")
 	}
 }
+
+// RECOVERED_AFTER is a Go duration, 1h when unset and "0" for off.
+func TestRecoveredAfterIsAGoDuration(t *testing.T) {
+	if d := envDuration("RECOVERED_AFTER_UNSET_IN_TEST", "1h"); d != time.Hour {
+		t.Errorf("default = %s, want 1h", d)
+	}
+	t.Setenv("RECOVERED_AFTER", "0")
+	if d := envDuration("RECOVERED_AFTER", "1h"); d != 0 {
+		t.Errorf("0 = %s", d)
+	}
+}

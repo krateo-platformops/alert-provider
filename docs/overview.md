@@ -443,6 +443,103 @@ starts `Open`, with `status.error` saying why it has no scripts. The newest open
 every later firing without a write, until a person closes it. The next firing after that opens a
 new one, past the `Resolved` grace window. A person is the only reader of the matched row.
 
+## An alert that recovers
+
+Where no analysis agent runs, nothing but a person closes an incident, and every one of them would
+stay `Open` for good. So an incident with no analysis closes by itself once its alert has been back
+to normal for `config.recoveredAfter` (default `"0"`, off; the platform sets `1h` in the same release in which incident-provider lists this writer in `closedReason.writers`). It is the close a failed analysis
+gets, one patch: `spec.closed: true`, the annotation
+`observability.krateo.io/closed-reason: alert-recovered` and
+`observability.krateo.io/recovered-since` (when the alert turned OK). incident-provider turns that
+into `Closed` and records `resolution.by: alert-recovered`; the incident stays in the history.
+
+```
+                     alert OK for config.recoveredAfter,
+                     no analysis, not Critical, untouched
+   Open (no analysis) ------------------------------------> Closed ("alert recovered")
+     |                                                          ^
+     | alert fires again before the hour: stateSince restarts   |
+     v                                                          |
+   Open (no analysis) ... (a new incident opens, as after any Closed one)
+```
+
+An incident closes only when ALL of these hold; any other is left as it is:
+
+- It is `Open`, closed in neither spec nor state, with no analysis and nothing to run:
+  `AnalysisUnavailable` True, no `howToFix`, no `confinedHowToFix`, no root cause. One with
+  scripts is closed by its checks, as before. Not `Analyzing`, not `Verifying`, and not one a
+  person touched: a person's incident (`observability.krateo.io/analysis: human`), `spec.applied`,
+  a reanalysis requested or answered.
+- The alert is `OK` in the state HyperDX reported in this pass, and `status.stateSince` is at least
+  `config.recoveredAfter` old. `stateSince` moves on every transition, so OK for 59 minutes, ALERT,
+  OK starts the hour again. An alert that reports no state, an empty or unreadable `stateSince`, a
+  PENDING alert, a paused one, one in a maintenance window or whose windows could not be read, and
+  any pass that failed to read, close nothing: a read error is never "recovered".
+- The severity is known and is not `Critical`: the highest of the incident's `status.severity`, its
+  label and the Alert's now (all three are read; a label of `Critical` keeps an incident open
+  whatever its status says). A severity nobody recognises, or none at all, counts as
+  `Critical`, so an Alert without a severity never closes its incidents this way.
+- The Incident CRD admits `alert-recovered` in its `status.resolution.by` enum (read, by name, once
+  at the first close, and again after ten minutes while the value is missing, so a later upgrade of incident-provider takes effect without a restart). Without it incident-provider would record the close as the user's; nothing is
+  closed, and the log says so once.
+
+- The OK is the result of an evaluation. A HyperDX alert made anew starts OK without having been
+  evaluated (HyperDX's alert model defaults its state to OK), so after the provider creates the alert,
+  or pushes a changed spec, webhook or tile to it, nothing closes until `status.lastPushedAt` plus
+  one evaluation span (interval times `consecutiveWindows`), one more interval and the slack have
+  passed: the same bound as the warm-up of an absence alert (`WarmupLength`), counted from the push
+  and not from `firstSyncedAt`, which never moves. An Alert with no `lastPushedAt` is given the
+  time of its first pass. A recreated webhook pushes every alert again, so a 1d alert does not close
+  its incidents for two days after it.
+- Data arrived. An alert that reads OK may be one nobody is measuring: when collection stops, an
+  `above` rule reads the empty window as 0. So, only once there is an incident that could close,
+  the provider asks HyperDX whether every piece of the judged window and the recovery time has data.
+  The window begins at the LATER of one evaluation span (interval times `consecutiveWindows`)
+  before `stateSince`, and two spans before the recovery time (`recoveredAfter` at most) ending now:
+  an alert OK for three days is judged at its last evaluation over the span before it, which can
+  lie 36 to 12 hours back for a 1d alert, so the window reaches back far enough to cover it and
+  stays bounded however long the alert has been OK. It is at least one hour and ends at the newest complete piece that is more than two minutes old (data can
+  still be on its way there). Pieces are the interval, but at least 5 minutes and at most 15, so a
+  1-minute alert has 5-minute pieces and a 1d alert has 100 to 200 15-minute pieces, asked in
+  one question: an alert judged over a day is not vouched for by its last hour. For a log or span alert a piece has data when it holds any row of
+  the rows that `spec.evidenceWhere` names as proof of collection (every row of the source when it is
+  empty), NEVER those the alert's own `where` matches (0 matching rows is the healthy case there).
+  A log table holds several streams that arrive by different ways (container logs through the node
+  collectors, Kubernetes events through the deployment collector, OTLP logs from programs): without
+  `evidenceWhere` a stream that still arrives vouches for one that has stopped, so an alert on
+  container logs should set it to the filter of its own stream. The limit that remains: when only ONE
+  node's collector fails, the other nodes' rows still match, and the incident may close. The field
+  is refused with `metricRef`; for a metric alert the points of the same metric name without the alert's
+  labels (a metric that is not there at all is no evidence). No data in a piece, a question that
+  failed and one that timed out leave the incident open, and the log says so once for each
+  incident ("no evidence that data arrived"). It uses the HyperDX API the provider already uses
+  (`/api/v2/charts/series`), with no new right.
+- The history can be written. After the FIRST incident this process closes, it is read back: if its
+  `status.resolution.by` is not `alert-recovered` (incident-provider does not list this writer in
+  `closedReason.writers`, so it recorded `user`), or it has none two minutes later (incident-provider writes it a moment after the close, so the check waits for it over the normal passes and closes nothing more meanwhile), the provider
+  logs an error, `[incident] ERROR incidents are no longer closed as recovered: the first one closed carries a
+  resolution.by other than alert-recovered, so incident-provider does not record the reason (set closedReason.writers there, then restart alert-provider); incidents
+  closed so far: 1`, and closes no more until it is restarted: after correcting the setting, restart alert-provider. The check starts anew after every restart, but costs nothing when an earlier close is still in the alert's list WITH a right history: the latest incident the provider closed as recovered, if its `resolution.by` is `alert-recovered`, stands for the first check. A wrong or missing old history decides nothing, so a corrected setting and a restart are enough: the first close of the process is read back as usual (at most one wrong history per restart). Until that read-back the first close is the only one, so at most ONE incident gets a wrong history. The first place is taken under a lock before the patch, so alerts that recover at the same moment cannot each close a first one: whoever finds it taken closes nothing in that pass, and the place goes back when the pass closes nothing after all (no evidence, a firing meanwhile, a refused patch). If the first incident was deleted before it was read back, that decides nothing: the log says so once, and the next close is the first again and is read back. Any other read error waits, and is logged once, not at every pass. Before the patch the provider compares the firing count again: a firing that came in during the evidence question closes nothing in that pass.
+
+When does an incident close by itself, and when on purpose not? It closes by itself when its alert
+has read OK, in an evaluation that happened after the last push, with data in every piece of the
+judged window and the recovery time, for the whole of `config.recoveredAfter`, and it has no analysis, no person's hand on it
+and no severity of `Critical` or unknown. It stays open on purpose in every other case: a read
+that failed, a HyperDX alert nobody has evaluated yet, a window with no data (the alert could be
+OK because collection stopped), a Critical incident (a person decides), one with an analysis (its
+checks close it), and everything after one wrong history. An incident left open this way is not
+lost: the next pass looks again, within ten minutes at the earliest.
+
+It runs in the pass over the Alert, which already knows state and `stateSince`; it asks HyperDX
+only for the evidence above, and only when an incident could close. It lists the alert's incidents (the live read, not a cache, which would hold the whole
+object of every incident) only while one could still qualify. An alert whose last list found none
+that could, and that has not fired since, is not listed again. One left with only incidents that
+may not be closed (a `Critical` one, one a person touched, one still analysing) is listed again
+after ten minutes at the earliest, or at once after a firing, not on every pass. The annotation
+`recovered-since` is information only: nothing decides on it, and the provider never reads it back. The close is conditioned on the
+`resourceVersion` listed, so a person who touches the incident meanwhile wins. On an upgrade it also
+applies to incidents that are already open.
+
 ## Reanalysis
 
 A new analysis of an `Open` or `Verifying` incident is requested by setting `spec.reanalysis`,

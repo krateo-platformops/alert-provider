@@ -118,6 +118,13 @@
           "description": "Go duration (e.g. 90m, 24h) an open, analyzed incident keeps covering its alert's firings after it opened or last covered one (observability.krateo.io/last-covered-at). Past it the incident is stale: no comparison weighs it, so a firing it would have covered opens a new incident with a fresh RCA, which names it in observability.krateo.io/supersedes-stale. \"0\" disables it.",
           "default": "24h"
         },
+        "recoveredAfter": {
+          "type": "string",
+          "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$",
+          "title": "Recovered after",
+          "description": "Go duration (e.g. 1h, 90m) an Alert must have been back to normal (OK) before an incident of it with no analysis closes by itself, marked observability.krateo.io/closed-reason: alert-recovered. Never one of Critical or unknown severity, one a person touched, or one with scripts. Needs an Incident CRD that admits resolution.by alert-recovered, and an incident-provider that records it (closedReason.writers). \"0\", the default, disables it.",
+          "default": "0"
+        },
         "tenantAnalysisTools": {
           "type": "string",
           "title": "Tenant analysis tools",

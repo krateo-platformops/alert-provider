@@ -38,6 +38,10 @@ type fakeKube struct {
 	failPatch error
 	// noController leaves spec.closed unhandled, as while the incident controller is down.
 	noController bool
+	// recordsReason makes the incident controller record resolution.by from the writer's
+	// closed-reason annotation, as incident-provider does once it lists the writer in
+	// closedReason.writers; without it every close reads "user".
+	recordsReason bool
 	// prune, when set, edits each status patch's body before it lands, as the apiserver prunes
 	// the fields an older CRD's schema does not declare. The recorded call keeps the body sent.
 	prune func(status map[string]any)
@@ -270,6 +274,12 @@ func (f *fakeKube) Patch(_ context.Context, ns, name string, patch map[string]an
 	}
 	body := clone(patch)
 	delete(body, "status")
+	// As the apiserver: a merge patch that carries metadata.resourceVersion is conditioned on it.
+	if pm, ok := body["metadata"].(map[string]any); ok {
+		if want, ok := pm["resourceVersion"]; ok && want != nil && want != obj["metadata"].(map[string]any)["resourceVersion"] {
+			return apierrors.NewConflict(incidentsGR, name, fmt.Errorf("the object has been modified"))
+		}
+	}
 	// Of metadata, only the annotations take a merge here; the rest is the apiserver's.
 	if pm, ok := body["metadata"].(map[string]any); ok {
 		if ann, ok := pm["annotations"].(map[string]any); ok {
@@ -289,7 +299,11 @@ func (f *fakeKube) Patch(_ context.Context, ns, name string, patch map[string]an
 		st := obj["status"].(map[string]any)
 		if st["state"] != "Closed" {
 			st["state"] = "Closed"
-			st["resolution"] = map[string]any{"by": "user", "at": pyfmt.Isoformat(time.Now())}
+			by := "user"
+			if ann, _ := obj["metadata"].(map[string]any)["annotations"].(map[string]any); f.recordsReason && ann[AnnotationClosedReason] != nil {
+				by = ann[AnnotationClosedReason].(string)
+			}
+			st["resolution"] = map[string]any{"by": by, "at": pyfmt.Isoformat(time.Now())}
 		}
 	}
 	f.bump(obj)

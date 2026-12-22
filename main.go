@@ -156,6 +156,8 @@ func serviceAuth(jwt *incident.ServiceJWT, analysis, compare time.Duration) (for
 func run(log logging.Logger) error {
 	namespace := getenv("NAMESPACE", "krateo-system")
 	interval := time.Duration(envInt("RECONCILE_INTERVAL", 60, 0)) * time.Second
+	// The warm-up of an absence alert also waits one pass and HyperDX's run (see WarmupLength).
+	v1alpha1.WarmupSlack = interval + time.Minute
 	a2a := &incident.A2A{
 		URL: agentURL(),
 		// Above the agentgateway LLM route's 600s timeout: a slow model call is silence on the stream.
@@ -168,6 +170,7 @@ func run(log logging.Logger) error {
 		FailedAnalysisHold:    time.Duration(envInt("FAILED_ANALYSIS_HOLD", 1800, 0)) * time.Second,
 		MaxCandidates:         envInt("MAX_COMPARE_CANDIDATES", compare.DefaultMaxCandidates, 1),
 		CoverWindow:           envDuration("INCIDENT_COVER_WINDOW", "24h"),
+		RecoveredAfter:        envDuration("RECOVERED_AFTER", "0"),
 		AnalysisRetries:       envInt("ANALYSIS_RETRIES", 2, 0),
 		AnalysisRetryDelay:    time.Duration(envInt("ANALYSIS_RETRY_DELAY", 120, 1)) * time.Second,
 		AnalysisTimeout:       envDuration("ANALYSIS_TIMEOUT", "30m"),
@@ -212,7 +215,8 @@ func run(log logging.Logger) error {
 		return fmt.Errorf("cannot create the discovery client: %w", err)
 	}
 	writer := incident.NewWriter(writerConfig, incident.NewKube(mgr.GetAPIReader(), mgr.GetClient()), a2a, comparer, log).
-		WithDiscovery(incident.NewDiscovery(disc, 5*time.Minute, log))
+		WithDiscovery(incident.NewDiscovery(disc, 5*time.Minute, log)).
+		WithResolutionReader(incident.NewResolutionReader(mgr.GetAPIReader()))
 
 	ctx := ctrl.SetupSignalHandler()
 	// Before any firing can open an incident, so only incidents a previous process left are swept.

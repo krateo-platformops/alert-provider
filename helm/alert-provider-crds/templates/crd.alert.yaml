@@ -64,6 +64,8 @@ spec:
               x-kubernetes-validations:
                 - rule: "!has(self.metricRef) || self.where == ''"
                   message: "metricRef and where are mutually exclusive: an Alert counts log rows (where) or aggregates a metric (metricRef), never both"
+                - rule: "!has(self.metricRef) || !has(self.evidenceWhere) || self.evidenceWhere == ''"
+                  message: "evidenceWhere filters log or span rows; a metric alert's evidence is the points of its own metric"
                 - rule: "has(self.aggregation) == (has(self.metricRef) || has(self.value))"
                   message: "aggregation is required with metricRef or value, and only valid with one of them"
                 - rule: "!(has(self.metricRef) && has(self.value))"
@@ -132,6 +134,18 @@ spec:
                     JSONExtractString(Body, 'object', 'reason') = 'BackOff'. In the traces source,
                     predicates read the span — e.g. ServiceName = 'snowplow' AND StatusCode =
                     'Error'.
+                evidenceWhere:
+                  type: string
+                  description: >
+                    ClickHouse SQL boolean expression over the same source: the rows that prove the
+                    thing the alert watches is being collected at all (for container logs,
+                    ResourceAttributes['telemetry.source'] = ''). An incident of this alert closes as
+                    recovered only when rows matching it arrived in every 15-minute piece of the
+                    recovery time, at most the last hour; empty counts every row of the source. It is
+                    never taken from `where` (no matching rows is the healthy case there), and it does
+                    not change what the alert counts. Refused with metricRef: a metric's evidence is
+                    the points of its own metric. Limit: when only ONE node's collector fails, the
+                    other nodes' rows still match.
                 metricRef:
                   type: object
                   required: [name]
@@ -383,13 +397,25 @@ spec:
                     at:
                       type: string
                       format: date-time
+                lastPushedAt:
+                  type: string
+                  format: date-time
+                  description: >
+                    When the provider last made the HyperDX alert what the spec says, to the second:
+                    its creation, or the later push of a changed spec, webhook or tile. A HyperDX
+                    alert made anew starts OK without having been evaluated, so no incident is
+                    closed as recovered before this time plus one evaluation span (interval times
+                    consecutiveWindows), one more interval and a short slack. An Alert that had a
+                    hyperdxAlertId before the field existed gets the time of its first pass.
                 firstSyncedAt:
                   type: string
                   format: date-time
                   description: >
                     When the Alert was first synced to HyperDX, to the second: the anchor of the
                     warm-up of an absence alert (OpensIncidents reason WarmingUp), which lasts one
-                    evaluation span, interval times consecutiveWindows. Set once, in the status write
+                    evaluation span (interval times consecutiveWindows) plus one more interval,
+                    because the first windows are aligned to the clock and can begin before the
+                    alert existed (a short slack for one pass and HyperDX's run is added). Set once, in the status write
                     in which hyperdxAlertId is first obtained, and never moved again, not when the
                     HyperDX alert is recreated. An Alert that already had a hyperdxAlertId before the
                     field existed gets its metadata.creationTimestamp, so an upgrade does not put it
