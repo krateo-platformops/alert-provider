@@ -38,6 +38,10 @@ type fakeKube struct {
 	failPatch error
 	// noController leaves spec.closed unhandled, as while the incident controller is down.
 	noController bool
+	// recordsReason makes the incident controller record resolution.by from the writer's
+	// closed-reason annotation, as incident-provider does once it lists the writer in
+	// closedReason.writers; without it every close reads "user".
+	recordsReason bool
 	// prune, when set, edits each status patch's body before it lands, as the apiserver prunes
 	// the fields an older CRD's schema does not declare. The recorded call keeps the body sent.
 	prune func(status map[string]any)
@@ -295,7 +299,11 @@ func (f *fakeKube) Patch(_ context.Context, ns, name string, patch map[string]an
 		st := obj["status"].(map[string]any)
 		if st["state"] != "Closed" {
 			st["state"] = "Closed"
-			st["resolution"] = map[string]any{"by": "user", "at": pyfmt.Isoformat(time.Now())}
+			by := "user"
+			if ann, _ := obj["metadata"].(map[string]any)["annotations"].(map[string]any); f.recordsReason && ann[AnnotationClosedReason] != nil {
+				by = ann[AnnotationClosedReason].(string)
+			}
+			st["resolution"] = map[string]any{"by": by, "at": pyfmt.Isoformat(time.Now())}
 		}
 	}
 	f.bump(obj)

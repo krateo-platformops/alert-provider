@@ -11,10 +11,10 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 )
 
-// config.recoveredAfter reaches RECOVERED_AFTER, 1h by default.
+// config.recoveredAfter reaches RECOVERED_AFTER, "0" (off) by default.
 // MUTATION: dropping the env entry from the Deployment fails this.
 func TestRecoveredAfterReachesTheDeployment(t *testing.T) {
-	for set, want := range map[string]string{"": "1h", "config.recoveredAfter=90m": "90m", "config.recoveredAfter=0": "0"} {
+	for set, want := range map[string]string{"": "0", "config.recoveredAfter=90m": "90m", "config.recoveredAfter=0": "0"} {
 		var args []string
 		if set != "" {
 			args = []string{"--set-string", set}

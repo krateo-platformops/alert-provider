@@ -383,6 +383,16 @@ spec:
                     at:
                       type: string
                       format: date-time
+                lastPushedAt:
+                  type: string
+                  format: date-time
+                  description: >
+                    When the provider last made the HyperDX alert what the spec says, to the second:
+                    its creation, or the later push of a changed spec, webhook or tile. A HyperDX
+                    alert made anew starts OK without having been evaluated, so no incident is
+                    closed as recovered before this time plus one evaluation span (interval times
+                    consecutiveWindows), one more interval and a short slack. An Alert that had a
+                    hyperdxAlertId before the field existed gets the time of its first pass.
                 firstSyncedAt:
                   type: string
                   format: date-time

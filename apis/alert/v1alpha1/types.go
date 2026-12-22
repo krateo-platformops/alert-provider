@@ -282,7 +282,9 @@ type AlertStatus struct {
 
 	// StateSince is when State last changed to its current value (RFC 3339): a lastTransitionTime
 	// for State. It moves only when a read finds a different state, never on a re-read of the same
-	// one, so "ALERT since 09:12" is the start of this firing, not the latest observation. Empty
+	// one, so "ALERT since 09:12" is the start of this firing, not the latest observation. It is
+	// read for one decision: an incident with no analysis closes only when the Alert has been OK
+	// since this time for config.recoveredAfter (see LastPushedAt for the other condition). Empty
 	// for an Alert already in its state before the provider wrote this field and not OK (an OK one
 	// takes okSince): the provider never saw that transition and does not invent its time.
 	StateSince string `json:"stateSince,omitempty"`
@@ -337,6 +339,16 @@ type AlertStatus struct {
 	// long been past its span).
 	// +optional
 	FirstSyncedAt *metav1.Time `json:"firstSyncedAt,omitempty"`
+
+	// LastPushedAt is when the provider last made the HyperDX alert what the spec says (RFC 3339, to
+	// the second): the time it created the alert, or the later one at which it pushed a changed spec,
+	// webhook or tile to it. A HyperDX alert made anew starts OK without having been evaluated, so
+	// an OK read before it has been evaluated (this time plus one evaluation span, one more interval
+	// and a slack: WarmupLength) is not a recovery, and no incident is closed on it. Unlike
+	// firstSyncedAt it moves with every create and push. An Alert that had a hyperdxAlertId before the
+	// field existed gets the time of its first pass.
+	// +optional
+	LastPushedAt *metav1.Time `json:"lastPushedAt,omitempty"`
 
 	// SuppressedBy is the suppression in force now: present only while the OpensIncidents condition
 	// is False with reason MaintenanceWindow, and removed in the status write in which the
@@ -581,6 +593,17 @@ func (mg *Alert) WarmupAnchor() (time.Time, bool) {
 		return mg.CreationTimestamp.Time, true
 	}
 	return time.Time{}, false
+}
+
+// EvaluatedAfter is the earliest instant at which an OK read of the Alert is a result of an
+// evaluation that began after the HyperDX alert was last made or pushed to: status.lastPushedAt plus
+// WarmupLength (the span, one more interval and the slack, since HyperDX judges aligned windows).
+// False when the provider has not recorded a push yet: such an Alert is not recovered.
+func (mg *Alert) EvaluatedAfter() (time.Time, bool) {
+	if mg.Status.LastPushedAt == nil {
+		return time.Time{}, false
+	}
+	return mg.Status.LastPushedAt.Add(mg.WarmupLength()), true
 }
 
 // WarmupSlack is added to the end of the warm-up: one pass of the controller (config.reconcileInterval)

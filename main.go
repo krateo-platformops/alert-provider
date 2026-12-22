@@ -170,7 +170,7 @@ func run(log logging.Logger) error {
 		FailedAnalysisHold:    time.Duration(envInt("FAILED_ANALYSIS_HOLD", 1800, 0)) * time.Second,
 		MaxCandidates:         envInt("MAX_COMPARE_CANDIDATES", compare.DefaultMaxCandidates, 1),
 		CoverWindow:           envDuration("INCIDENT_COVER_WINDOW", "24h"),
-		RecoveredAfter:        envDuration("RECOVERED_AFTER", "1h"),
+		RecoveredAfter:        envDuration("RECOVERED_AFTER", "0"),
 		AnalysisRetries:       envInt("ANALYSIS_RETRIES", 2, 0),
 		AnalysisRetryDelay:    time.Duration(envInt("ANALYSIS_RETRY_DELAY", 120, 1)) * time.Second,
 		AnalysisTimeout:       envDuration("ANALYSIS_TIMEOUT", "30m"),

@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/krateo-platformops/provider-runtime/pkg/logging"
@@ -23,11 +24,16 @@ func recoveredFirings(after time.Duration, got *[]incident.Recovered) *firings {
 		recovered: func(_ context.Context, r incident.Recovered) { *got = append(*got, r) }}
 }
 
+func timeMeta(t time.Time) *metav1.Time { m := metav1.NewTime(t); return &m }
+
 // recoveredAlert is an Alert that turned OK at since, with the state its status holds.
 func recoveredAlert(since time.Time, state string) *v1alpha1.Alert {
 	a := alertCR("rec", "w", v1alpha1.AlertStatus{State: state, StateSince: since.Format(time.RFC3339)})
 	a.Spec.Interval = "5m"
 	a.Spec.Severity = "Low"
+	// pushed long ago: the OK it reads is the result of an evaluation
+	pushed := metav1.NewTime(since.Add(-24 * time.Hour))
+	a.Status.LastPushedAt = &pushed
 	return a
 }
 
@@ -64,6 +70,23 @@ func TestAnAlertOKForLongEnoughIsHandedToTheWriter(t *testing.T) {
 			m.windows = []v1alpha1.MaintenanceWindow{*declared(nightly, at.Add(-3*time.Hour), nil, 10*time.Minute)}
 		}, time.Hour, false},
 		{"the windows could not be read", "OK", nil, func(m *maintenance) { m.unread = "Unreadable" }, time.Hour, false},
+		// a HyperDX alert made anew, or pushed to, starts OK without having been evaluated: nothing
+		// closes before lastPushedAt plus one evaluation span, one more interval and the slack
+		// (5m interval: 12 minutes)
+		{"pushed 5 minutes ago", "OK", func(a *v1alpha1.Alert) { a.Status.LastPushedAt = timeMeta(at.Add(-5 * time.Minute)) }, nil, time.Hour, false},
+		{"pushed 11 minutes ago", "OK", func(a *v1alpha1.Alert) { a.Status.LastPushedAt = timeMeta(at.Add(-11 * time.Minute)) }, nil, time.Hour, false},
+		{"pushed 13 minutes ago", "OK", func(a *v1alpha1.Alert) { a.Status.LastPushedAt = timeMeta(at.Add(-13 * time.Minute)) }, nil, time.Hour, true},
+		{"no push recorded", "OK", func(a *v1alpha1.Alert) { a.Status.LastPushedAt = nil }, nil, time.Hour, false},
+		// the webhook was recreated and every alert pushed again 2 hours ago: a 1d alert has not been
+		// evaluated since (HyperDX judges whole days), however long its state has read OK
+		{"webhook recreated, 1d interval, 2 hours later", "OK", func(a *v1alpha1.Alert) {
+			a.Spec.Interval = "1d"
+			a.Status.LastPushedAt = timeMeta(at.Add(-2 * time.Hour))
+		}, nil, time.Hour, false},
+		{"1d interval, pushed three days ago", "OK", func(a *v1alpha1.Alert) {
+			a.Spec.Interval = "1d"
+			a.Status.LastPushedAt = timeMeta(at.Add(-72 * time.Hour))
+		}, nil, time.Hour, true},
 		{"a window that ended long ago", "OK", nil, func(m *maintenance) {
 			m.windows = []v1alpha1.MaintenanceWindow{*declared(nightly, at.AddDate(0, 0, -30), timePtr(at.AddDate(0, 0, -30).Add(5*time.Hour)), 10*time.Minute)}
 		}, time.Hour, true},
@@ -79,7 +102,7 @@ func TestAnAlertOKForLongEnoughIsHandedToTheWriter(t *testing.T) {
 			if c.m != nil {
 				c.m(&m)
 			}
-			f.recover(ctx, a, c.live, m)
+			f.recover(ctx, a, c.live, m, nil)
 			if (len(got) == 1) != c.want || len(got) > 1 {
 				t.Fatalf("handed over %d times, want %v", len(got), c.want)
 			}
@@ -152,4 +175,39 @@ func TestAnAlertWithNoStateIsNeverRecovered(t *testing.T) {
 		h.pass(1)
 	}
 	eq(t, "handed over", len(got), 0)
+}
+
+// status.lastPushedAt is the time the HyperDX alert was made or last pushed to: the clock of
+// "evaluated since". Created with the alert, moved by a push that changes something, left alone by
+// a pass that changes nothing, and given to an Alert that had a HyperDX alert before the field.
+// MUTATION: not writing it in create, in push, or in the backfill fails the matching step.
+func TestLastPushedAtFollowsEveryMakingOfTheHyperDXAlert(t *testing.T) {
+	now := clockAt(12, 0, 0)
+	a := alertCR("rec", "w", v1alpha1.AlertStatus{})
+	a.Spec.Interval = "5m"
+	a.Spec.Severity = "Low"
+	setClock(t, &now)
+	h := newHarness(t, a)
+	h.pass(1) // creates the HyperDX alert
+	got := h.status("rec").LastPushedAt
+	if got == nil || !got.Time.Equal(now) {
+		t.Fatalf("after the create: lastPushedAt %v, want %v", got, now)
+	}
+	now = now.Add(3 * time.Hour)
+	h.pass(1) // nothing changed: nothing is pushed
+	if got := h.status("rec").LastPushedAt; got == nil || got.Time.Equal(now) {
+		t.Errorf("a pass that pushed nothing moved lastPushedAt to %v", got)
+	}
+	h.edit("rec", func(a *v1alpha1.Alert) { a.Spec.Threshold = "5" })
+	h.pass(1) // the threshold differs: pushed
+	if got := h.status("rec").LastPushedAt; got == nil || !got.Time.Equal(now) {
+		t.Errorf("after a push: lastPushedAt %v, want %v", got, now)
+	}
+	// the Alert from before the field: it had a HyperDX alert and no lastPushedAt
+	h.editStatus("rec", func(s *v1alpha1.AlertStatus) { s.LastPushedAt = nil })
+	now = now.Add(time.Hour)
+	h.pass(1)
+	if got := h.status("rec").LastPushedAt; got == nil || !got.Time.Equal(now) {
+		t.Errorf("an Alert with a HyperDX alert and no lastPushedAt: %v, want the pass's time %v", got, now)
+	}
 }

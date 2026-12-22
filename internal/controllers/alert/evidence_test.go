@@ -1,0 +1,154 @@
+package alert
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/krateo-platformops/alert-provider/apis/alert/v1alpha1"
+	"github.com/krateo-platformops/alert-provider/internal/hyperdx"
+)
+
+// fakeBuckets answers GroupBuckets with the buckets it holds, and remembers the question.
+type fakeBuckets struct {
+	buckets     []hyperdx.Bucket
+	err         error
+	source      map[string]any
+	sel         hyperdx.Select
+	granularity string
+	start, end  time.Time
+	calls       int
+}
+
+func (f *fakeBuckets) GroupBuckets(_ context.Context, source map[string]any, sel hyperdx.Select, granularity string, start, end time.Time) ([]hyperdx.Bucket, error) {
+	f.calls++
+	f.source, f.sel, f.granularity, f.start, f.end = source, sel, granularity, start, end
+	return f.buckets, f.err
+}
+
+// pieces are one bucket per piece between start and end, each with value v.
+func pieces(start, end time.Time, piece time.Duration, v float64) []hyperdx.Bucket {
+	var out []hyperdx.Bucket
+	for s := start; s.Before(end); s = s.Add(piece) {
+		out = append(out, hyperdx.Bucket{Start: s, Value: v, Has: true})
+	}
+	return out
+}
+
+var evidenceAt = time.Date(2026, 12, 22, 12, 7, 30, 0, time.UTC)
+
+func logAlert() *v1alpha1.Alert {
+	a := alertCR("rec", "w", v1alpha1.AlertStatus{})
+	a.Spec.Where = "ResourceAttributes['x'] = 'y'"
+	a.Spec.Interval = "15m"
+	return a
+}
+
+// A log alert's evidence is every row of its source, NOT its own where: 0 matching rows is the
+// healthy case. One bucket of the last hour in 15-minute pieces must hold rows.
+// MUTATION: reading the alert's own where, or accepting a missing piece, fails these rows.
+func TestLogEvidenceIsTheWholeSourceInEveryPiece(t *testing.T) {
+	source := map[string]any{"id": "src-logs"}
+	end := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	start := end.Add(-time.Hour)
+	for _, c := range []struct {
+		name    string
+		buckets []hyperdx.Bucket
+		err     error
+		wantErr string // "" = evidence
+	}{
+		{"rows in all four pieces", pieces(start, end, 15*time.Minute, 120), nil, ""},
+		{"collection stopped: the last piece is empty", pieces(start, end.Add(-15*time.Minute), 15*time.Minute, 120), nil, "no rows from 2026-12-22T11:45:00Z"},
+		{"collection stopped before the hour: the first piece is empty", pieces(start.Add(15*time.Minute), end, 15*time.Minute, 120), nil, "no rows from 2026-12-22T11:00:00Z"},
+		{"a piece that reads zero", append(pieces(start, end.Add(-15*time.Minute), 15*time.Minute, 5), hyperdx.Bucket{Start: end.Add(-15 * time.Minute), Value: 0, Has: true}), nil, "no rows from 2026-12-22T11:45:00Z"},
+		{"a piece with no value", append(pieces(start, end.Add(-15*time.Minute), 15*time.Minute, 5), hyperdx.Bucket{Start: end.Add(-15 * time.Minute)}), nil, "no rows from 2026-12-22T11:45:00Z"},
+		{"no buckets at all", nil, nil, "no rows from"},
+		{"the question fails", nil, errors.New("hyperdx 502"), "the question to HyperDX failed (hyperdx 502)"},
+		{"the question times out", nil, context.DeadlineExceeded, "the question to HyperDX failed"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := &fakeBuckets{buckets: c.buckets, err: c.err}
+			q := newEvidenceQuery(f, logAlert(), source, hyperdx.CountSelect("ResourceAttributes['x'] = 'y'"))
+			err := q.check(context.Background(), evidenceAt.Add(-3*time.Hour), evidenceAt)
+			switch {
+			case c.wantErr == "" && err != nil:
+				t.Fatalf("evidence refused: %v", err)
+			case c.wantErr != "" && (err == nil || !strings.Contains(err.Error(), c.wantErr)):
+				t.Fatalf("error %v, want one containing %q", err, c.wantErr)
+			}
+			// the question is the whole source, whatever the alert counts
+			eq(t, "where", f.sel.Where, "")
+			eq(t, "agg", f.sel.AggFn, "count")
+			eq(t, "source", f.source["id"], "src-logs")
+			eq(t, "granularity", f.granularity, "15m")
+			if !f.start.Equal(start) || !f.end.Equal(end) {
+				t.Errorf("range %v to %v, want %v to %v", f.start, f.end, start, end)
+			}
+		})
+	}
+}
+
+// The recovery time shorter than an hour is looked at as it is, in whole pieces (at least one).
+func TestEvidenceCoversTheRecoveryTimeUpToAnHour(t *testing.T) {
+	end := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	for _, c := range []struct {
+		recovered time.Duration
+		pieces    int
+	}{{10 * time.Minute, 1}, {16 * time.Minute, 2}, {45 * time.Minute, 3}, {61 * time.Minute, 4}, {30 * time.Hour, 4}} {
+		f := &fakeBuckets{}
+		f.buckets = pieces(end.Add(-time.Duration(c.pieces)*15*time.Minute), end, 15*time.Minute, 3)
+		q := newEvidenceQuery(f, logAlert(), map[string]any{"id": "s"}, hyperdx.CountSelect(""))
+		if err := q.check(context.Background(), evidenceAt.Add(-c.recovered), evidenceAt); err != nil {
+			t.Errorf("recovered %v: %v", c.recovered, err)
+		}
+		eq(t, "pieces", int(f.end.Sub(f.start)/(15*time.Minute)), c.pieces)
+	}
+}
+
+// A shorter interval gets a piece of its own length.
+func TestEvidencePieceFollowsTheInterval(t *testing.T) {
+	for interval, want := range map[string]string{"1m": "1m", "5m": "5m", "15m": "15m", "1h": "15m", "1d": "15m"} {
+		a := logAlert()
+		a.Spec.Interval = interval
+		_, name := evidencePiece(a)
+		eq(t, interval, name, want)
+	}
+}
+
+// A metric alert's evidence is the points of the same metric name without its labels, groups or
+// formula. A metric that is not there at all is no evidence; a point of 0 is evidence.
+// MUTATION: keeping the alert's labels in the question, or reading a missing bucket as data, fails this.
+func TestMetricEvidenceIsThePointsOfTheSameName(t *testing.T) {
+	a := alertCR("m", "", v1alpha1.AlertStatus{})
+	a.Spec.MetricRef = &v1alpha1.MetricRef{Name: "vol"}
+	a.Spec.Interval = "5m"
+	tile := hyperdx.Select{AggFn: "increase", Where: "ResourceAttributes['a'] = 'b'", MetricName: "k8s.volume.used", MetricType: "sum",
+		GroupBy: []hyperdx.GroupKey{{}}, Formula: "A"}
+	end := time.Date(2026, 12, 22, 12, 5, 0, 0, time.UTC)
+	f := &fakeBuckets{buckets: pieces(end.Add(-time.Hour), end, 5*time.Minute, 0)} // a gauge that reads 0 is a point
+	q := newEvidenceQuery(f, a, map[string]any{"id": "metrics"}, tile)
+	if err := q.check(context.Background(), evidenceAt.Add(-2*time.Hour), evidenceAt); err != nil {
+		t.Fatalf("points of 0 refused: %v", err)
+	}
+	eq(t, "question", []any{f.sel.AggFn, f.sel.Where, f.sel.MetricName, f.sel.MetricType, len(f.sel.GroupBy), f.sel.Formula, f.granularity},
+		[]any{"sum", "", "k8s.volume.used", "sum", 0, "", "5m"})
+	// the metric is gone
+	f.buckets = nil
+	err := q.check(context.Background(), evidenceAt.Add(-2*time.Hour), evidenceAt)
+	if err == nil || !strings.Contains(err.Error(), "no points of k8s.volume.used") {
+		t.Errorf("a metric that is not there: %v", err)
+	}
+}
+
+// No source to read from is no evidence, and a nil question never panics.
+func TestNoSourceIsNoEvidence(t *testing.T) {
+	var q *evidenceQuery
+	if q.check(context.Background(), evidenceAt.Add(-time.Hour), evidenceAt) == nil {
+		t.Error("a nil question gave evidence")
+	}
+	if newEvidenceQuery(&fakeBuckets{}, logAlert(), nil, hyperdx.CountSelect("")).check(context.Background(), evidenceAt.Add(-time.Hour), evidenceAt) == nil {
+		t.Error("an Alert with no source gave evidence")
+	}
+}

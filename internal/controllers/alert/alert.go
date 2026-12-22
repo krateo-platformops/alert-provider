@@ -469,6 +469,12 @@ func describe(home string, a *v1alpha1.Alert, m maintenance) {
 		t := a.CreationTimestamp
 		a.Status.FirstSyncedAt = &t
 	}
+	// An Alert whose HyperDX alert existed before status.lastPushedAt did gets the time of this pass,
+	// once: when it was last pushed to is not known, and an OK read is trusted only one warm-up later.
+	if a.Status.LastPushedAt == nil && a.Status.HyperdxAlertID != "" && !m.at.IsZero() {
+		t := metav1.NewTime(m.at.Truncate(time.Second))
+		a.Status.LastPushedAt = &t
+	}
 	a.Status.Type = a.AlertType()
 	a.Status.Severity = a.Spec.Severity
 	a.SetConditions(a.OpensIncidents(home, m.at, m.windows))
@@ -834,7 +840,10 @@ func (e *external) observe(ctx context.Context, mg resource.Managed) (reconciler
 	e.plan.drift = hyperdx.AlertDrift(alert, hyperdxName(e.home, a), e.fields(a))
 
 	e.firings.start(ctx, a, e.rows, st, e.maint)
-	e.firings.recover(ctx, a, liveState(alert), e.maint)
+	// An Alert that this pass will push to is not judged: its OK is the one from before the push.
+	if e.plan.deleteShared == "" && !e.plan.where && len(e.plan.drift) == 0 {
+		e.firings.recover(ctx, a, liveState(alert), e.maint, e.evidence(a))
+	}
 	if e.plan.deleteShared != "" || e.plan.where || len(e.plan.drift) > 0 {
 		return reconciler.ExternalObservation{ResourceExists: true, ResourceUpToDate: false, Diff: e.plan.String()}, nil
 	}
@@ -964,6 +973,10 @@ func (e *external) create(ctx context.Context, a *v1alpha1.Alert) error {
 		t := metav1.NewTime(e.maint.at.Truncate(time.Second))
 		a.Status.FirstSyncedAt = &t
 	}
+	// A HyperDX alert made anew starts OK without having been evaluated: the time of its making is
+	// where "evaluated since" starts (status.lastPushedAt), a recreate included.
+	made := metav1.NewTime(e.maint.at.Truncate(time.Second))
+	a.Status.LastPushedAt = &made
 	at := now()
 	a.Status.StateSince = StateSince(a.Status, st, at)
 	a.Status.OkSince = OkSince(a.Status, st, at)
@@ -1003,6 +1016,10 @@ func (e *external) push(ctx context.Context, a *v1alpha1.Alert) error {
 	}
 	a.Status.Phase, a.Status.Error = v1alpha1.PhaseSynced, ""
 	if len(changed) > 0 {
+		// The state HyperDX holds may be the one from before the push: it is trusted again once an
+		// evaluation that began after the push has passed (status.lastPushedAt, Alert.EvaluatedAfter).
+		pushed := metav1.NewTime(e.maint.at.Truncate(time.Second))
+		a.Status.LastPushedAt = &pushed
 		logging.WithContext(e.log, ctx).Info(fmt.Sprintf("[reconciler] Alert %s: pushed %s to hyperdx %s", hyperdxName(e.home, a), strings.Join(changed, ", "), e.plan.alertID))
 	}
 	return nil
@@ -1137,10 +1154,16 @@ func liveState(alert map[string]any) string {
 //   - the live state was read and is OK, and has been since status.stateSince, at least
 //     recoveredAfter ago; an empty or unparseable stateSince is not recovered, and neither is a
 //     PENDING or ALERT state (stateSince moves on every transition, so OK, ALERT, OK starts again);
-//   - the Alert is not paused, in a maintenance window or warming up, and the windows could be read.
+//   - the Alert is not paused, in a maintenance window or warming up, and the windows could be read;
+//   - the OK is the result of an evaluation: a HyperDX alert made anew, or pushed to, starts OK
+//     without having been evaluated, so nothing closes before status.lastPushedAt plus
+//     WarmupLength (Alert.EvaluatedAfter), and none at all for an Alert with no such time;
+//   - data arrived: ev asks HyperDX, only once there is an incident that could close, whether every
+//     piece of the recovery time has rows or points (see evidence.go). An OK that nobody measured
+//     is not a recovery.
 //
 // A read that failed never gets here: Observe returns before.
-func (f *firings) recover(ctx context.Context, a *v1alpha1.Alert, live string, m maintenance) {
+func (f *firings) recover(ctx context.Context, a *v1alpha1.Alert, live string, m maintenance, ev *evidenceQuery) {
 	if f.recovered == nil || f.recoveredAfter <= 0 || live != "OK" || a.Status.State != "OK" || m.unread != "" {
 		return
 	}
@@ -1152,7 +1175,11 @@ func (f *firings) recover(ctx context.Context, a *v1alpha1.Alert, live string, m
 	case v1alpha1.ReasonPaused, v1alpha1.ReasonMaintenanceWindow, v1alpha1.ReasonWarmingUp:
 		return
 	}
-	r := incident.Recovered{Namespace: a.Namespace, Name: a.Name, Since: since, At: m.at, Severity: a.Spec.Severity}
+	if after, ok := a.EvaluatedAfter(); !ok || m.at.Before(after) {
+		return
+	}
+	r := incident.Recovered{Namespace: a.Namespace, Name: a.Name, Since: since, At: m.at, Severity: a.Spec.Severity,
+		Evidence: func(ctx context.Context) error { return ev.check(ctx, since, m.at) }}
 	runCtx := tracing.Detach(f.ctx, ctx)
 	f.run(func() { f.recovered(runCtx, r) })
 }

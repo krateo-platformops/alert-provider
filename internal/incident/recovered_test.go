@@ -36,12 +36,14 @@ func recoveredCase(t *testing.T) (*writerCase, *fakeResolution) {
 	c.w.now = func() time.Time { return t0 }
 	res := &fakeResolution{values: knowsAll}
 	c.w.WithResolutionReader(res)
+	c.kube.recordsReason = true
 	return c, res
 }
 
 // recoveredOf is the hand-over of an Alert that has been OK for 61 minutes, severity Low.
 func recoveredOf() Recovered {
-	return Recovered{Namespace: ns, Name: alertName, Since: t0.Add(-61 * time.Minute), At: t0, Severity: "Low"}
+	return Recovered{Namespace: ns, Name: alertName, Since: t0.Add(-61 * time.Minute), At: t0, Severity: "Low",
+		Evidence: func(context.Context) error { return nil }}
 }
 
 // seedOpen seeds an Open incident with no analysis (what a start with no agent opens), severity
@@ -144,6 +146,8 @@ func TestRecoveredNeverClosesCriticalOrUnknownSeverity(t *testing.T) {
 		{"the higher of two: incident Low, alert Critical", "Low", "Critical", "", 0},
 		{"the higher of two: incident Critical, alert Low", "Critical", "Low", "", 0},
 		{"critical by the label", "", "Low", "Critical", 0},
+		{"the status says Low, the label says Critical", "Low", "Low", "Critical", 0},
+		{"the status says Critical, the label says Low", "Critical", "Low", "Low", 0},
 		{"no severity anywhere", "", "", "", 0},
 		{"a severity nobody knows, on the incident", "Urgent", "Low", "", 0},
 		{"a severity nobody knows, on the Alert", "Low", "Urgent", "", 0},
@@ -378,4 +382,154 @@ func TestRecoveredThenTheAlertFiresAgain(t *testing.T) {
 	c.w.now = func() time.Time { return t0.Add(2 * time.Hour) } // a later firing is a new incident's name
 	fire()
 	eq(t, "incidents", len(c.kube.incidents), 2)
+}
+
+// An OK that nobody measured is not a recovery: the evidence is asked only when an incident could
+// close, and without it (none arrived, the question failed, nobody can ask) every incident stays open
+// and the log says so once for each.
+// MUTATION: closing without calling Evidence, calling it with no candidate, or logging at every pass fails this.
+func TestRecoveredClosesOnlyWithEvidence(t *testing.T) {
+	for _, row := range []struct {
+		name     string
+		evidence func(context.Context) error
+	}{
+		{"collection stopped", func(context.Context) error {
+			return errors.New("no rows from 2026-12-22T11:45:00Z to 2026-12-22T12:00:00Z")
+		}},
+		{"the question failed", func(context.Context) error { return errors.New("the question to HyperDX failed (502)") }},
+		{"the question timed out", func(context.Context) error { return context.DeadlineExceeded }},
+		{"nobody can ask", nil},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			c, _ := recoveredCase(t)
+			c.seedOpen("i-1", nil)
+			r := recoveredOf()
+			r.Evidence = row.evidence
+			eq(t, "closed", c.w.CloseRecovered(context.Background(), r), 0)
+			c.w.quiet = map[string]quietMark{} // look again at the next pass
+			eq(t, "closed again", c.w.CloseRecovered(context.Background(), r), 0)
+			eq(t, "still open", statusOf(c.kube.get(ns, "i-1"))["state"], "Open")
+			said := 0
+			for _, l := range c.log.lines {
+				if strings.Contains(l, "no evidence that data arrived") && strings.Contains(l, ns+"/i-1") {
+					said++
+				}
+			}
+			eq(t, "said once for the incident", said, 1)
+			// the data comes back: it closes
+			r.Evidence = func(context.Context) error { return nil }
+			c.w.quiet = map[string]quietMark{}
+			eq(t, "closed with evidence", c.w.CloseRecovered(context.Background(), r), 1)
+		})
+	}
+}
+
+// The evidence is a question to HyperDX: it is asked only once there is an incident that could close,
+// and once per pass.
+func TestRecoveredAsksForEvidenceOnlyWithACandidate(t *testing.T) {
+	asked := 0
+	r := recoveredOf()
+	r.Evidence = func(context.Context) error { asked++; return nil }
+	c, _ := recoveredCase(t)
+	// nothing open
+	eq(t, "closed", c.w.CloseRecovered(context.Background(), r), 0)
+	// only incidents that may not close
+	c.seedOpen("i-crit", func(o map[string]any) { statusOf(o)["severity"] = "Critical" })
+	c.seedOpen("i-touched", func(o map[string]any) { specOf(o)["applied"] = true })
+	c.w.quiet = map[string]quietMark{}
+	eq(t, "closed", c.w.CloseRecovered(context.Background(), r), 0)
+	eq(t, "asked with no candidate", asked, 0)
+	c.seedOpen("i-1", nil)
+	c.w.quiet = map[string]quietMark{}
+	eq(t, "closed", c.w.CloseRecovered(context.Background(), r), 1)
+	eq(t, "asked", asked, 1)
+}
+
+// An incident the controller has not given a state yet may still become closable: the alert is
+// looked at again, not set aside for good.
+// MUTATION: reading an empty state as "never closable" fails this.
+func TestRecoveredLooksAgainAtAnIncidentWithNoStateYet(t *testing.T) {
+	c, _ := recoveredCase(t)
+	c.seedOpen("i-1", func(o map[string]any) { delete(statusOf(o), "state") })
+	eq(t, "closed", c.w.CloseRecovered(context.Background(), recoveredOf()), 0)
+	if q := c.w.quiet[ns+"/"+alertName]; q.forever {
+		t.Error("an alert whose only incident has no state yet was set aside for good")
+	}
+}
+
+// The history is read back after the FIRST close: at most one incident gets a wrong one. With an
+// incident-provider that does not know the reason it records "user": the first close stands, the
+// second incident stays open, the error is logged in its fixed words, and nothing more is closed by
+// this process, however often it is asked.
+// MUTATION: not reading back, or closing every candidate in the first pass, fails this.
+func TestRecoveredStopsAfterOneWrongHistory(t *testing.T) {
+	c, _ := recoveredCase(t)
+	c.kube.recordsReason = false // incident-provider does not list this writer: every close reads user
+	c.seedOpen("i-1", nil)
+	c.seedOpen("i-2", nil)
+	c.seedOpen("i-3", nil)
+	eq(t, "the first pass closes one", c.w.CloseRecovered(context.Background(), recoveredOf()), 1)
+	c.w.quiet = map[string]quietMark{}
+	eq(t, "the second pass reads it back and stops", c.w.CloseRecovered(context.Background(), recoveredOf()), 0)
+	for i := 0; i < 3; i++ {
+		c.w.quiet = map[string]quietMark{}
+		eq(t, "later passes", c.w.CloseRecovered(context.Background(), recoveredOf()), 0)
+	}
+	closedIncidents := 0
+	for _, n := range []string{"i-1", "i-2", "i-3"} {
+		if statusOf(c.kube.get(ns, n))["state"] == "Closed" {
+			closedIncidents++
+		}
+	}
+	eq(t, "incidents closed", closedIncidents, 1)
+	errs := 0
+	for _, l := range c.log.lines {
+		if l == ResolutionWrongText {
+			errs++
+		}
+	}
+	eq(t, "the error, once, in its fixed words", errs, 1)
+	if !strings.Contains(ResolutionWrongText, "ERROR") || !strings.Contains(ResolutionWrongText, "resolution.by") {
+		t.Errorf("the fixed text changed: %q", ResolutionWrongText)
+	}
+}
+
+// With a history that says alert-recovered the rest follow, one pass later.
+func TestRecoveredGoesOnOnceTheFirstHistoryIsRight(t *testing.T) {
+	c, _ := recoveredCase(t)
+	c.seedOpen("i-1", nil)
+	c.seedOpen("i-2", nil)
+	eq(t, "the first pass closes one", c.w.CloseRecovered(context.Background(), recoveredOf()), 1)
+	c.w.quiet = map[string]quietMark{}
+	eq(t, "the second closes the other", c.w.CloseRecovered(context.Background(), recoveredOf()), 1)
+	eq(t, "both closed", []any{statusOf(c.kube.get(ns, "i-1"))["state"], statusOf(c.kube.get(ns, "i-2"))["state"]}, []any{"Closed", "Closed"})
+	// verified for good: a third is closed in one pass with the next one
+	c.seedOpen("i-3", nil)
+	c.seedOpen("i-4", nil)
+	c.w.quiet = map[string]quietMark{}
+	eq(t, "once verified, all at once", c.w.CloseRecovered(context.Background(), recoveredOf()), 2)
+}
+
+// While the first incident has no resolution yet (the controller is slow), nothing more is closed;
+// after ten minutes with none it counts as not recorded.
+func TestRecoveredWaitsForTheFirstResolutionThenGivesUp(t *testing.T) {
+	c, _ := recoveredCase(t)
+	cur := t0
+	c.w.now = func() time.Time { return cur }
+	c.kube.noController = true
+	c.seedOpen("i-1", nil)
+	c.seedOpen("i-2", nil)
+	eq(t, "first", c.w.CloseRecovered(context.Background(), recoveredOf()), 1)
+	cur = t0.Add(2 * time.Minute)
+	c.w.quiet = map[string]quietMark{}
+	eq(t, "waiting", c.w.CloseRecovered(context.Background(), recoveredOf()), 0)
+	if c.w.closeOff {
+		t.Fatal("closing was switched off before the wait ended")
+	}
+	cur = t0.Add(resolutionWait + time.Minute)
+	c.w.quiet = map[string]quietMark{}
+	eq(t, "given up", c.w.CloseRecovered(context.Background(), recoveredOf()), 0)
+	if !c.w.closeOff {
+		t.Error("closing stayed on after the first resolution never came")
+	}
 }

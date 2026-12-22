@@ -2,6 +2,7 @@ package incident
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -32,6 +33,12 @@ type Recovered struct {
 	Since, At time.Time
 	// Severity is the Alert's spec.severity now.
 	Severity string
+	// Evidence is asked once there is an incident that could close, and answers nil only when data
+	// arrived in every piece of the recovery time: an OK that nobody measured (a collector that
+	// stopped reads as an empty window, which an `above` rule takes for 0) is not a recovery. The
+	// error says what was missing, or that the question failed or timed out. Nil, or an error,
+	// leaves every incident open.
+	Evidence func(ctx context.Context) error
 }
 
 // ResolutionReader reads the values the Incident CRD admits for status.resolution.by, nil when the
@@ -114,15 +121,12 @@ func (w *Writer) knowsRecovered(ctx context.Context) bool {
 var severityRank = map[string]int{"Critical": 3, "High": 2, "Medium": 1, "Low": 0}
 
 // recoverable says an incident of a recovered alert may close: the highest severity of the incident
-// (status.severity, else its label) and of the Alert now is known and is not Critical. Severities
-// that differ count as the higher; one that is absent is no information, and none at all is unknown.
+// (status.severity AND its label, which may differ) and of the Alert now is known and is not
+// Critical: the highest of the three decides, so a label of Critical on an incident whose status
+// has none keeps it open. One that is absent is no information, and none at all is unknown.
 func recoverable(incident map[string]any, alertSeverity string) bool {
-	sev := []string{alertSeverity}
-	if s := str(status(incident), "severity"); s != "" {
-		sev = append(sev, s)
-	} else if labels, _ := metadata(incident)["labels"].(map[string]any); str(labels, LabelSeverity) != "" {
-		sev = append(sev, str(labels, LabelSeverity))
-	}
+	labels, _ := metadata(incident)["labels"].(map[string]any)
+	sev := []string{alertSeverity, str(status(incident), "severity"), str(labels, LabelSeverity)}
 	top, have := -1, false
 	for _, s := range sev {
 		if s == "" {
@@ -156,6 +160,60 @@ func noAnalysis(obj map[string]any) bool {
 func touched(obj map[string]any) bool {
 	sp := spec(obj)
 	return pyfmt.Truthy(sp["applied"]) || sp["reanalysis"] != nil || status(obj)["reanalysis"] != nil
+}
+
+// firstClose is the first incident closed as recovered: where it is and when it was closed.
+type firstClose struct {
+	ns, name string
+	at       time.Time
+}
+
+// ResolutionWrongText is the log line, fixed and the same in docs/overview.md, that says the
+// first incident closed as recovered did not come back with resolution.by alert-recovered, after
+// which this process closes no more: at most one incident has a wrong history.
+const ResolutionWrongText = "[incident] ERROR incidents are no longer closed as recovered: the first one closed carries a resolution.by other than " + ClosedAlertRecovered + ", so incident-provider does not record the reason (set closedReason.writers there); incidents closed so far: 1"
+
+// resolutionWait is how long the first close has to show its resolution before it counts as not
+// recorded.
+const resolutionWait = 10 * time.Minute
+
+// mayCloseMore reads back the first incident this process closed as recovered, and says whether
+// more may be closed: yes once its status.resolution.by is alert-recovered (and then always), no
+// while it has no resolution yet (within resolutionWait), and no for good, with an error in the log,
+// when it has another one (user, when incident-provider does not know the reason) or none after
+// resolutionWait. Nothing is read before the first close.
+func (w *Writer) mayCloseMore(ctx context.Context) bool {
+	w.mu.Lock()
+	off, verified, first := w.closeOff, w.closeVerified, w.firstClose
+	w.mu.Unlock()
+	if off {
+		return false
+	}
+	if verified || first == nil {
+		return true
+	}
+	obj, err := w.kube.Get(ctx, first.ns, first.name)
+	if err != nil {
+		w.log.Info(fmt.Sprintf("[incident] %s/%s: the first incident closed as recovered could not be read back (%s); no more are closed until it is", first.ns, first.name, pyfmt.Cut(err.Error(), 200)))
+		return false
+	}
+	res, _ := status(obj)["resolution"].(map[string]any)
+	by := str(res, "by")
+	switch {
+	case by == ClosedAlertRecovered:
+		w.mu.Lock()
+		w.closeVerified, w.firstClose = true, nil
+		w.mu.Unlock()
+		w.log.Info("[incident] the first incident closed as recovered carries resolution.by " + ClosedAlertRecovered + ": incidents without an analysis close when their alert recovers")
+		return true
+	case by == "" && w.now().Sub(first.at) < resolutionWait:
+		return false
+	}
+	w.mu.Lock()
+	w.closeOff = true
+	w.mu.Unlock()
+	w.log.Info(ResolutionWrongText)
+	return false
 }
 
 // RecoveredAfter is Config.RecoveredAfter: the pass over an Alert asks it before it hands anything
@@ -206,7 +264,9 @@ func (w *Writer) CloseRecovered(ctx context.Context, r Recovered) int {
 	var candidates []map[string]any
 	possible := false
 	for _, i := range items {
-		if s, _ := state(i); s == "Analyzing" || noAnalysis(i) {
+		// An incident with no state yet (the incident controller has not set it) may still become
+		// closable: it counts as possible, so the alert is looked at again.
+		if s, _ := state(i); s == "" || s == "Analyzing" || noAnalysis(i) {
 			possible = true // it may become closable: keep looking
 		}
 		if noAnalysis(i) && !touched(i) && recoverable(i, r.Severity) {
@@ -219,7 +279,29 @@ func (w *Writer) CloseRecovered(ctx context.Context, r Recovered) int {
 	if !possible {
 		return 0
 	}
-	if len(candidates) == 0 || !w.knowsRecovered(ctx) {
+	if len(candidates) == 0 || !w.knowsRecovered(ctx) || !w.mayCloseMore(ctx) {
+		return 0
+	}
+	// Only now, with an incident that could close, is the evidence asked for: data in every piece of
+	// the recovery time. Without it (none arrived, the question failed or timed out, or there is no
+	// way to ask) every incident stays open, and the log says so once for each.
+	var evErr error
+	if r.Evidence == nil {
+		evErr = errors.New("no way to ask whether data arrived")
+	} else if err := r.Evidence(ctx); err != nil {
+		evErr = err
+	}
+	if evErr != nil {
+		for _, i := range candidates {
+			name := ns + "/" + str(metadata(i), "name")
+			w.mu.Lock()
+			said := w.noEvidenceSaid[name]
+			w.noEvidenceSaid[name] = true
+			w.mu.Unlock()
+			if !said {
+				log.Info(fmt.Sprintf("[incident] %s: not closed, alert %s reads OK but there is no evidence that data arrived (%s); it stays open", name, r.Name, pyfmt.Cut(evErr.Error(), 200)))
+			}
+		}
 		return 0
 	}
 	closed := 0
@@ -239,6 +321,17 @@ func (w *Writer) CloseRecovered(ctx context.Context, r Recovered) int {
 		}
 		closed++
 		log.Info(fmt.Sprintf("[incident] %s/%s: closed, alert %s has been OK since %s", ns, name, r.Name, pyfmt.Isoformat(r.Since)))
+		// The first one closed is read back before another is: if its history does not say
+		// alert-recovered, at most this one has a wrong history.
+		w.mu.Lock()
+		first := !w.closeVerified && w.firstClose == nil
+		if first {
+			w.firstClose = &firstClose{ns: ns, name: name, at: w.now()}
+		}
+		w.mu.Unlock()
+		if first {
+			break
+		}
 	}
 	return closed
 }

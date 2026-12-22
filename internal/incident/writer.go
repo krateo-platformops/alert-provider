@@ -227,6 +227,14 @@ type Writer struct {
 	fired   map[string]uint64
 	quiet   map[string]quietMark
 	closing map[string]bool
+	// firstClose is the first incident this process closed as recovered, until its history has been
+	// read back (see verifyFirstClose); closeVerified says it was alert-recovered, and closeOff
+	// that it was not, after which nothing is closed as recovered by this process.
+	firstClose    *firstClose
+	closeVerified bool
+	closeOff      bool
+	// noEvidenceSaid holds the incidents whose missing evidence the log has said once.
+	noEvidenceSaid map[string]bool
 }
 
 // verdict is a comparison the model answered: the incidents it weighed, the records it saw, and
@@ -259,15 +267,16 @@ func newWriter(cfg Config, kube Kube,
 		cfg.AnalysisRetries = 0
 	}
 	return &Writer{cfg: cfg, kube: kube, analyze: analyze, compare: cmp, log: log,
-		now:      func() time.Time { return time.Now().UTC() },
-		sleep:    sleep,
-		spawn:    func(f func()) { go f() },
-		slots:    make(chan struct{}, cfg.MaxConcurrentAnalyses),
-		firing:   map[string]bool{},
-		fired:    map[string]uint64{},
-		quiet:    map[string]quietMark{},
-		closing:  map[string]bool{},
-		verdicts: map[string]verdict{}}
+		now:            func() time.Time { return time.Now().UTC() },
+		sleep:          sleep,
+		spawn:          func(f func()) { go f() },
+		slots:          make(chan struct{}, cfg.MaxConcurrentAnalyses),
+		firing:         map[string]bool{},
+		fired:          map[string]uint64{},
+		quiet:          map[string]quietMark{},
+		closing:        map[string]bool{},
+		noEvidenceSaid: map[string]bool{},
+		verdicts:       map[string]verdict{}}
 }
 
 // WithDiscovery has w refuse checks that read resources the cluster does not serve (see
