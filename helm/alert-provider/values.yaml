@@ -48,8 +48,8 @@ config:
   # admits resolution.by alert-recovered: without it nothing is closed, and the log says so once. A Go
   # duration (1h, 90m); "0", the default, switches it off: the history of a closed incident is written by
   # incident-provider, so the platform's installer sets 1h in the same version that gives incident-provider
-  # closedReason.writers. After the FIRST close the provider reads the incident back, and stops closing for the
-  # process when its resolution.by is not alert-recovered (docs/overview.md). On an upgrade it also applies to
+  # closedReason.writers. After the FIRST close, and after every later one, the provider reads the incident back, and stops closing for the
+  # process when a resolution.by is not alert-recovered (docs/overview.md). On an upgrade it also applies to
   # incidents already open. Requires incident-provider 0.22.0 or later.
   recoveredAfter: "0"
   # Comma-separated tools the analysis agent may call when it analyses a tenant's incident (sent
