@@ -62,3 +62,27 @@ func failureReason(err error) string {
 	}
 	return "the call failed"
 }
+
+// GatewayRefusedGroup is the group the agent gateway must allow for the analysis to be possible.
+const GatewayRefusedGroup = "krateo:alert-provider"
+
+// failureSentence is status.error of an analysis whose call failed: one fixed plain sentence per
+// class, never the error's own text, which can carry parts of an answer. shutdown says the call was
+// cut by the provider's own end.
+func failureSentence(err error, shutdown bool) string {
+	var to *errTimedOut
+	var dns *net.DNSError
+	switch code := httpx.Code(err); {
+	case shutdown:
+		return "The analysis failed: the provider was stopped before the agent answered."
+	case code == 401 || code == 403:
+		return fmt.Sprintf("The analysis isn't possible: the agent gateway refused access (%d). Check that the group %s is allowed.", code, GatewayRefusedGroup)
+	case errors.As(err, &to), errors.Is(err, context.DeadlineExceeded), strings.Contains(err.Error(), "timed out"):
+		return "The analysis failed: the agent gave no answer in time."
+	case errors.As(err, &dns), errors.Is(err, syscall.ECONNREFUSED), errors.Is(err, syscall.ECONNRESET):
+		return "The analysis failed: the agent could not be reached."
+	case code != 0:
+		return fmt.Sprintf("The analysis failed: the agent answered with an error (HTTP %d).", code)
+	}
+	return "The analysis failed: the call to the agent failed."
+}

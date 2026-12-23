@@ -42,7 +42,8 @@ const evidenceMin = time.Hour
 // evidenceLag is the newest time left out of the question: data can still be on its way there.
 const evidenceLag = 2 * time.Minute
 
-// evidenceFrom is where the evidence begins: the LATER of stateSince less one evaluation span
+// evidenceFrom is where the evidence begins: the LATER of stateSince (rounded down to the interval,
+// because HyperDX judges aligned windows) less one evaluation span
 // (interval times consecutiveWindows, WarmupSpan) and now less the recovery time (at most recovered)
 // less TWO spans; at least an hour before now. An alert judged over a day is not vouched for by its
 // last hour: collection down from 00:00 to 22:00 reads OK at midnight, and the incident must not
@@ -51,7 +52,9 @@ const evidenceLag = 2 * time.Minute
 // question stays bounded however long the alert has been OK.
 func evidenceFrom(a *v1alpha1.Alert, since, at time.Time, recovered time.Duration) time.Time {
 	span := a.WarmupSpan()
-	from := since.Add(-span)
+	// HyperDX judges aligned windows: the window that gave the OK began at the interval boundary
+	// at or before stateSince, so the evidence starts there, not at stateSince itself.
+	from := since.Truncate(a.IntervalDuration()).Add(-span)
 	if recovered <= 0 || at.Sub(since) < recovered {
 		recovered = at.Sub(since)
 	}

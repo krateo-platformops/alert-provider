@@ -79,6 +79,9 @@ func TestAnIncidentOfAnAlertWithoutSeverityHasNone(t *testing.T) {
 // nothing on it, a firing it covers does not rewrite it, and the next incident takes the new value.
 func TestALaterSeverityChangeLeavesTheOpenIncidentAlone(t *testing.T) {
 	c := newCase(t)
+	// The analysis runs in the firing's own goroutine: it writes the incident's status as the
+	// test counts the writes, and the count then differs from run to run.
+	c.w.spawn = func(f func()) { f() }
 	c.fireSeverity("Low")
 	first := c.kube.only(ns)
 	wantSeverity(t, first, "Low")

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/krateo-platformops/alert-provider/internal/compare"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 )
 
 // An incident with no analysis closes by itself once its alert has been back to normal for
@@ -55,6 +56,7 @@ func (c *writerCase) seedOpen(name string, mod func(obj map[string]any)) {
 	obj := c.kube.incidents[ns+"/"+name]
 	st := obj["status"].(map[string]any)
 	st["severity"] = "Low"
+	obj["metadata"].(map[string]any)["labels"].(map[string]any)[LabelSeverity] = "Low"
 	st["conditions"] = []any{map[string]any{"type": ConditionAnalysisUnavailable, "status": "True", "reason": ReasonNoAgent}}
 	if mod != nil {
 		mod(obj)
@@ -124,45 +126,48 @@ func TestRecoveredLeavesWhatIsNotAnIncidentWithoutAnAnalysis(t *testing.T) {
 	}
 }
 
-// Rule 3: never Critical, and an unknown severity counts as Critical. The higher of the incident's
-// and the Alert's decides.
-// MUTATION: taking Critical out of severityRank, reading an unknown or absent severity as Low, or
-// judging only the incident's severity, fails this.
+// Rule 3: BOTH the status severity and the severity label must be there and be High, Medium or
+// Low; one missing, Critical or a value nobody knows is not closable. The Alert's own severity
+// counts for the highest only.
+// MUTATION: reading a missing status severity or a missing label as "no information" fails the
+// "missing" rows; taking Critical out of severityRank, or ignoring the Alert's, fails the others.
 func TestRecoveredNeverClosesCriticalOrUnknownSeverity(t *testing.T) {
 	for _, row := range []struct {
 		name            string
 		incident, alert string // "" = absent
-		label           string // the incident's label when its status has none
+		label           string // the incident's label
 		want            int
 	}{
-		{"low and low", "Low", "Low", "", 1},
-		{"medium", "Medium", "Medium", "", 1},
-		{"high", "High", "High", "", 1},
-		{"low, the alert has none yet", "Low", "", "", 1},
-		{"no status severity, the label says Low", "", "Low", "Low", 1},
-		{"the Alert is Medium, the incident has none", "", "Medium", "", 1},
-		{"critical incident", "Critical", "Low", "", 0},
-		{"critical alert", "Low", "Critical", "", 0},
-		{"the higher of two: incident Low, alert Critical", "Low", "Critical", "", 0},
-		{"the higher of two: incident Critical, alert Low", "Critical", "Low", "", 0},
-		{"critical by the label", "", "Low", "Critical", 0},
-		{"the status says Low, the label says Critical", "Low", "Low", "Critical", 0},
+		{"low and low", "Low", "Low", "Low", 1},
+		{"medium", "Medium", "Medium", "Medium", 1},
+		{"high", "High", "High", "High", 1},
+		{"low, the alert has none yet", "Low", "", "Low", 1},
+		{"status and label differ, both known", "Low", "Low", "High", 1},
+		{"no status severity, the label says Low", "", "Low", "Low", 0},
+		{"no label, the status says Low", "Low", "Low", "", 0},
+		{"neither", "", "Low", "", 0},
+		{"critical incident", "Critical", "Low", "Low", 0},
+		{"critical alert", "Low", "Critical", "Low", 0},
+		{"critical by the label", "Low", "Low", "Critical", 0},
 		{"the status says Critical, the label says Low", "Critical", "Low", "Low", 0},
 		{"no severity anywhere", "", "", "", 0},
-		{"a severity nobody knows, on the incident", "Urgent", "Low", "", 0},
-		{"a severity nobody knows, on the Alert", "Low", "Urgent", "", 0},
-		{"lower case critical is unknown", "critical", "Low", "", 0},
+		{"a severity nobody knows, on the incident", "Urgent", "Low", "Low", 0},
+		{"a severity nobody knows, on the label", "Low", "Low", "Urgent", 0},
+		{"a severity nobody knows, on the Alert", "Low", "Urgent", "Low", 0},
+		{"lower case critical is unknown", "critical", "Low", "Low", 0},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			c, _ := recoveredCase(t)
 			c.seedOpen("i-1", func(o map[string]any) {
+				labels := o["metadata"].(map[string]any)["labels"].(map[string]any)
+				delete(labels, LabelSeverity)
 				if row.incident == "" {
 					delete(statusOf(o), "severity")
 				} else {
 					statusOf(o)["severity"] = row.incident
 				}
 				if row.label != "" {
-					o["metadata"].(map[string]any)["labels"].(map[string]any)[LabelSeverity] = row.label
+					labels[LabelSeverity] = row.label
 				}
 			})
 			r := recoveredOf()
@@ -212,7 +217,7 @@ func TestRecoveredNeverClosesOnAFailedRead(t *testing.T) {
 func TestRecoveredCarriesOnPastARefusedClose(t *testing.T) {
 	c, _ := recoveredCase(t)
 	c.seedOpen("i-1", nil)
-	c.kube.failPatch = errors.New("refused")
+	c.kube.failPatch = apierrors.NewBadRequest("refused") // a refusal that is neither final nor unclear
 	eq(t, "closed", c.w.CloseRecovered(context.Background(), recoveredOf()), 0)
 	eq(t, "still open", statusOf(c.kube.get(ns, "i-1"))["state"], "Open")
 	if !strings.Contains(strings.Join(c.log.lines, "\n"), "not closed as recovered") {
@@ -510,30 +515,6 @@ func TestRecoveredGoesOnOnceTheFirstHistoryIsRight(t *testing.T) {
 	eq(t, "once verified, all at once", c.w.CloseRecovered(context.Background(), recoveredOf()), 2)
 }
 
-// While the first incident has no resolution yet (incident-provider writes it a moment after the
-// close), nothing more is closed; after two minutes with none it counts as not recorded.
-func TestRecoveredWaitsForTheFirstResolutionThenGivesUp(t *testing.T) {
-	c, _ := recoveredCase(t)
-	cur := t0
-	c.w.now = func() time.Time { return cur }
-	c.kube.noController = true
-	c.seedOpen("i-1", nil)
-	c.seedOpen("i-2", nil)
-	eq(t, "first", c.w.CloseRecovered(context.Background(), recoveredOf()), 1)
-	cur = t0.Add(time.Minute)
-	c.w.quiet = map[string]quietMark{}
-	eq(t, "waiting", c.w.CloseRecovered(context.Background(), recoveredOf()), 0)
-	if c.w.closeOff {
-		t.Fatal("closing was switched off before the wait ended")
-	}
-	cur = t0.Add(resolutionWait + time.Minute)
-	c.w.quiet = map[string]quietMark{}
-	eq(t, "given up", c.w.CloseRecovered(context.Background(), recoveredOf()), 0)
-	if !c.w.closeOff {
-		t.Error("closing stayed on after the first resolution never came")
-	}
-}
-
 // incident-provider writes the resolution a moment after the close: the second incident closes only
 // once it is there, and not before.
 // MUTATION: closing the second incident while the first has no resolution fails this.
@@ -562,25 +543,6 @@ func TestRecoveredClosesTheSecondOnlyAfterTheResolutionAppears(t *testing.T) {
 	eq(t, "the second closes afterwards", c.w.CloseRecovered(context.Background(), recoveredOf()), 1)
 	if c.w.closeOff {
 		t.Error("closing was switched off though the resolution was right")
-	}
-}
-
-// A resolution that never appears is treated like a wrong one: the incident stays open, the error is
-// logged, and nothing more is closed.
-func TestRecoveredNeverSeeingTheResolutionStopsWithTheError(t *testing.T) {
-	c, _ := recoveredCase(t)
-	cur := t0
-	c.w.now = func() time.Time { return cur }
-	c.kube.noController = true
-	c.seedOpen("i-1", nil)
-	c.seedOpen("i-2", nil)
-	eq(t, "first", c.w.CloseRecovered(context.Background(), recoveredOf()), 1)
-	cur = t0.Add(resolutionWait + time.Second)
-	c.w.quiet = map[string]quietMark{}
-	eq(t, "after the deadline", c.w.CloseRecovered(context.Background(), recoveredOf()), 0)
-	eq(t, "the second stays open", statusOf(c.kube.get(ns, "i-2"))["state"], "Open")
-	if !strings.Contains(strings.Join(c.log.lines, "\n"), ResolutionWrongText) {
-		t.Errorf("the error is not logged: %v", c.log.lines)
 	}
 }
 

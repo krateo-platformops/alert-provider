@@ -24,7 +24,8 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldfl
 
 # Deployment environment
 # ----------------------
-FROM gcr.io/distroless/static:nonroot
+# distroless static, nonroot, pinned by digest (the tag alone moves)
+FROM gcr.io/distroless/static:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 
 COPY --from=builder /bin/alert-provider /bin/alert-provider
 

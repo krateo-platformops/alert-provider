@@ -120,26 +120,40 @@ func (w *Writer) knowsRecovered(ctx context.Context) bool {
 // it and counts as the highest: an unknown severity is never closed on its own.
 var severityRank = map[string]int{"Critical": 3, "High": 2, "Medium": 1, "Low": 0}
 
-// recoverable says an incident of a recovered alert may close: the highest severity of the incident
-// (status.severity AND its label, which may differ) and of the Alert now is known and is not
-// Critical: the highest of the three decides, so a label of Critical on an incident whose status
-// has none keeps it open. One that is absent is no information, and none at all is unknown.
+// recoverable says an incident of a recovered alert may close: BOTH its status.severity and its
+// severity label are there and are High, Medium or Low (one missing, or another value, Critical
+// included, is not closable: the incident-provider closes on what the two say), and the Alert's own
+// severity, when it has one, is known too and counts for the highest: nothing Critical anywhere.
 func recoverable(incident map[string]any, alertSeverity string) bool {
 	labels, _ := metadata(incident)["labels"].(map[string]any)
-	sev := []string{alertSeverity, str(status(incident), "severity"), str(labels, LabelSeverity)}
-	top, have := -1, false
-	for _, s := range sev {
-		if s == "" {
-			continue
-		}
+	top := -1
+	for _, s := range []string{str(status(incident), "severity"), str(labels, LabelSeverity)} {
 		r, known := severityRank[s]
+		if s == "" || !known || r >= severityRank["Critical"] {
+			return false
+		}
+		top = max(top, r)
+	}
+	if alertSeverity != "" {
+		r, known := severityRank[alertSeverity]
 		if !known {
 			return false
 		}
-		have = true
 		top = max(top, r)
 	}
-	return have && top < severityRank["Critical"]
+	return top < severityRank["Critical"]
+}
+
+// leftoverReason is the closed-reason of an OPEN incident that carries one this provider writes
+// itself: a leftover (an incident cannot be reopened, so one that carries it was closed once by
+// this provider, or the annotation was written by hand). While it stays, incident-provider refuses
+// every close, a person's too. Any other value is left alone.
+func leftoverReason(obj map[string]any) string {
+	switch r := str(annotations(obj), AnnotationClosedReason); r {
+	case ClosedAlertRecovered, ClosedAnalysisFailed:
+		return r
+	}
+	return ""
 }
 
 // noAnalysis says the incident is Open with no analysis and nothing to run: no scripts of either
@@ -166,6 +180,13 @@ func touched(obj map[string]any) bool {
 type firstClose struct {
 	ns, name string
 	at       time.Time
+	// unclear says the patch ended without an answer (a time-out, a lost connection): the incident
+	// may or may not be closed, and the read-back decides which.
+	unclear bool
+	// notedAt is when the log last told that the resolution is late (zero: not yet). The line is
+	// repeated once a day while the state lasts, because logs are kept for 7 days and the
+	// standstill shows nowhere else.
+	notedAt time.Time
 }
 
 // ResolutionWrongText is the log line, fixed and the same in docs/overview.md, that says the
@@ -173,10 +194,24 @@ type firstClose struct {
 // which this process closes no more: at most one incident has a wrong history.
 const ResolutionWrongText = "[incident] ERROR incidents are no longer closed as recovered: the first one closed carries a resolution.by other than " + ClosedAlertRecovered + ", so incident-provider does not record the reason (set closedReason.writers there, then restart alert-provider); incidents closed so far: 1"
 
-// resolutionWait is how long the first close has to show its resolution before it counts as not
-// recorded: incident-provider writes it a moment AFTER the close, so the read-back waits for it,
-// over the normal passes and without blocking one, and closes nothing more meanwhile.
-const resolutionWait = 2 * time.Minute
+// resolutionNoteAfter is how long the first close may show no resolution before the log says so, once.
+// An EMPTY resolution.by is never a reason to switch closing off: incident-provider may hold an
+// annotated close for minutes (its policy not there yet, or its controller started without
+// writers), so the read-back keeps waiting, closes nothing more meanwhile, and only another VALUE
+// of resolution.by switches closing off.
+const resolutionNoteAfter = 10 * time.Minute
+
+// noteEvery is how often the "still no resolution" line is repeated while the state lasts.
+const noteEvery = 24 * time.Hour
+
+// unclearWait is how long an incident left open after an unclear answer may still be one whose
+// close lands: the API server's own limit for a request is 60 seconds. Closed counts at once; open
+// counts as "never landed" only this long after the close was sent.
+const unclearWait = 2 * time.Minute
+
+// refusedFor is how long a final refusal (403, 422) holds besides a change of the incident: the
+// reason can be a setting that an administrator corrects.
+const refusedFor = 24 * time.Hour
 
 // mayCloseMore says whether this pass may close, and whether it is the FIRST close of the process,
 // which is closed alone and read back before any other. The first place is RESERVED here, under the
@@ -186,16 +221,20 @@ const resolutionWait = 2 * time.Minute
 // firing meanwhile, a refused patch).
 //
 // Once an incident has been closed first, its status.resolution.by is read: alert-recovered
-// verifies the process for good (and then every pass may close); no resolution yet, within
-// resolutionWait, waits (incident-provider writes it a moment after the close); another value, or
-// none after resolutionWait, switches closing off with an error in the log; an incident that no
-// longer exists (a person deleted it, or a clean-up did) decides nothing: the next close is the first
-// again and is checked. Any other read error waits, and is logged once, not at every pass. The check
-// is per process: a restart asks again, unless an incident closed earlier already shows the history
-// (see useHistory).
+// verifies the process for good (and then every pass may close); no resolution yet waits, with one
+// log line after resolutionNoteAfter and never a switch-off; another VALUE switches closing off
+// with an error in the log; an incident that no longer exists (a person deleted it, or a clean-up
+// did) decides nothing: the next close is the first again and is checked. After an unclear answer to
+// the close, closed counts at once and open counts as "never landed" only unclearWait after the
+// close was sent. Any other read error waits, and is logged once. The check is per process: a
+// restart asks again, unless an incident closed earlier already shows the history (see useHistory).
+//
+// Every ending (verified, off, the place freed) acts under the lock and only while
+// w.firstClose is still prior: two passes that read the same incident cannot undo each other.
 func (w *Writer) mayCloseMore(ctx context.Context) (ok, first bool) {
 	w.mu.Lock()
 	off, verified, pending, prior := w.closeOff, w.closeVerified, w.firstPending, w.firstClose
+	unclear := prior != nil && prior.unclear // copied here: another pass sets it under the lock
 	w.mu.Unlock()
 	switch {
 	case off || pending:
@@ -208,14 +247,8 @@ func (w *Writer) mayCloseMore(ctx context.Context) (ok, first bool) {
 	obj, err := w.kube.Get(ctx, prior.ns, prior.name)
 	switch {
 	case err != nil && code(err) == 404:
-		w.mu.Lock()
-		if w.firstClose == prior {
-			w.firstClose = nil
-			w.readBackNote = ""
-			w.mu.Unlock()
+		if w.freeFirst(prior) {
 			w.log.Info(fmt.Sprintf("[incident] %s/%s: the first incident closed as recovered is gone before it was read back; the next close is the first one again and is checked", prior.ns, prior.name))
-		} else {
-			w.mu.Unlock()
 		}
 		return w.reserveFirst(), true
 	case err != nil:
@@ -232,23 +265,76 @@ func (w *Writer) mayCloseMore(ctx context.Context) (ok, first bool) {
 	w.mu.Lock()
 	w.readBackNote = ""
 	w.mu.Unlock()
+	if unclear {
+		if !closedInSpec(obj) {
+			if w.now().Sub(prior.at) < unclearWait {
+				return false, false // it may still land
+			}
+			// It never landed: nothing is decided, and the next close is the first again.
+			if w.freeFirst(prior) {
+				w.log.Info(fmt.Sprintf("[incident] %s/%s: the first close ended without an answer and the incident is still open after %s; the next close is the first again and is checked", prior.ns, prior.name, unclearWait))
+			}
+			return w.reserveFirst(), true
+		}
+		w.mu.Lock()
+		if w.firstClose == prior {
+			prior.unclear = false
+		}
+		w.mu.Unlock()
+	}
 	res, _ := status(obj)["resolution"].(map[string]any)
 	by := str(res, "by")
 	switch {
 	case by == ClosedAlertRecovered:
 		w.mu.Lock()
-		w.closeVerified, w.firstClose = true, nil
+		verifiedNow := false
+		if w.firstClose == prior {
+			w.closeVerified, w.firstClose = true, nil
+			verifiedNow = true
+		}
+		ok := w.closeVerified && !w.closeOff
 		w.mu.Unlock()
-		w.log.Info("[incident] the first incident closed as recovered carries resolution.by " + ClosedAlertRecovered + ": incidents without an analysis close when their alert recovers")
-		return true, false
-	case by == "" && w.now().Sub(prior.at) < resolutionWait:
+		if verifiedNow {
+			w.log.Info("[incident] the first incident closed as recovered carries resolution.by " + ClosedAlertRecovered + ": incidents without an analysis close when their alert recovers")
+		}
+		return ok, false
+	case by == "":
+		// No resolution yet: wait, also when the incident already shows state Closed. Freeing the
+		// place then would allow one unchecked close after another.
+		w.mu.Lock()
+		say := w.firstClose == prior && w.now().Sub(prior.at) >= resolutionNoteAfter && (prior.notedAt.IsZero() || w.now().Sub(prior.notedAt) >= noteEvery)
+		if say {
+			prior.notedAt = w.now()
+		}
+		w.mu.Unlock()
+		if say {
+			w.log.Info(fmt.Sprintf("[incident] %s/%s: the first incident closed as recovered still has no resolution.by after %s; incident-provider may hold the close (its policy not there yet, or its controller started without writers); no more are closed until it shows one", prior.ns, prior.name, resolutionNoteAfter))
+		}
 		return false, false
 	}
 	w.mu.Lock()
-	w.closeOff = true
+	switchOff := w.firstClose == prior && !w.closeVerified
+	if switchOff {
+		w.closeOff = true
+	}
 	w.mu.Unlock()
-	w.log.Info(ResolutionWrongText)
+	if switchOff {
+		w.log.Info(ResolutionWrongText)
+	}
 	return false, false
+}
+
+// freeFirst gives the first close's place up, but only while w.firstClose is still prior and nothing
+// has decided meanwhile; it reports whether it did.
+func (w *Writer) freeFirst(prior *firstClose) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.firstClose != prior || w.closeVerified || w.closeOff {
+		return false
+	}
+	w.firstClose = nil
+	w.readBackNote = ""
+	return true
 }
 
 // reserveFirst takes the first place of the process under the lock: true for one caller at a time,
@@ -284,12 +370,23 @@ func (w *Writer) useHistory(items []map[string]any) {
 	if decided {
 		return
 	}
-	var latest map[string]any
+	var latest, adopt map[string]any
 	var latestAt time.Time
 	for _, i := range items {
 		ann, _ := metadata(i)["annotations"].(map[string]any)
 		res, _ := status(i)["resolution"].(map[string]any)
-		if str(ann, AnnotationClosedReason) != ClosedAlertRecovered || str(res, "by") == "" {
+		if str(ann, AnnotationClosedReason) != ClosedAlertRecovered {
+			continue
+		}
+		if str(res, "by") == "" {
+			// Closed by this provider and not yet read back: a restart between the write and the
+			// read-back. It is adopted as the first close below, unless a right history shows. Only
+			// while its state is not Closed yet: incident-provider writes the state Closed and the
+			// resolution in the same status write, so a Closed incident without a resolution never
+			// gets one, and adopting it would wait for ever.
+			if st, _ := state(i); closedInSpec(i) && st != "Closed" && adopt == nil {
+				adopt = i
+			}
 			continue
 		}
 		at, _ := timestamp(res["at"])
@@ -297,16 +394,28 @@ func (w *Writer) useHistory(items []map[string]any) {
 			latest, latestAt = i, at
 		}
 	}
-	if latest == nil {
+	if latest != nil {
+		if res, _ := status(latest)["resolution"].(map[string]any); str(res, "by") == ClosedAlertRecovered {
+			w.mu.Lock()
+			w.closeVerified = true
+			w.mu.Unlock()
+			w.log.Info("[incident] an incident this provider closed as recovered earlier carries resolution.by " + ClosedAlertRecovered + ": no first check is needed")
+			return
+		}
+	}
+	if adopt == nil {
 		return
 	}
-	if res, _ := status(latest)["resolution"].(map[string]any); str(res, "by") != ClosedAlertRecovered {
-		return
-	}
+	m := metadata(adopt)
+	ns, name := str(m, "namespace"), str(m, "name")
 	w.mu.Lock()
-	w.closeVerified = true
+	if w.closeOff || w.closeVerified || w.firstClose != nil || w.firstPending {
+		w.mu.Unlock()
+		return
+	}
+	w.firstClose = &firstClose{ns: ns, name: name, at: w.now()}
 	w.mu.Unlock()
-	w.log.Info("[incident] an incident this provider closed as recovered earlier carries resolution.by " + ClosedAlertRecovered + ": no first check is needed")
+	w.log.Info(fmt.Sprintf("[incident] %s/%s: closed as recovered by this provider and not read back yet; it counts as the first close, and nothing more is closed until it shows its resolution", ns, name))
 }
 
 // RecoveredAfter is Config.RecoveredAfter: the pass over an Alert asks it before it hands anything
@@ -355,7 +464,8 @@ func (w *Writer) CloseRecovered(ctx context.Context, r Recovered) int {
 		return 0
 	}
 	w.useHistory(items)
-	var candidates []map[string]any
+	w.pruneRefused(key, ns, items)
+	var candidates, leftovers []map[string]any
 	possible := false
 	for _, i := range items {
 		// An incident with no state yet (the incident controller has not set it) may still become
@@ -363,13 +473,57 @@ func (w *Writer) CloseRecovered(ctx context.Context, r Recovered) int {
 		if s, _ := state(i); s == "" || s == "Analyzing" || noAnalysis(i) {
 			possible = true // it may become closable: keep looking
 		}
-		if noAnalysis(i) && !touched(i) && recoverable(i, r.Severity) {
+		if !noAnalysis(i) || touched(i) || !recoverable(i, r.Severity) {
+			continue
+		}
+		name := ns + "/" + str(metadata(i), "name")
+		if reason := str(annotations(i), AnnotationClosedReason); reason != "" && leftoverReason(i) == "" {
+			continue // a reason this provider does not write: left alone
+		}
+		if leftoverReason(i) != "" {
+			leftovers = append(leftovers, i)
+			continue
+		}
+		w.mu.Lock()
+		rf, refused := w.refused[name]
+		if refused && (rf.rv != str(metadata(i), "resourceVersion") || w.now().Sub(rf.at) >= refusedFor) {
+			delete(w.refused, name) // it changed, or the day is over: try again
+			refused = false
+		}
+		w.mu.Unlock()
+		if !refused {
 			candidates = append(candidates, i)
 		}
+	}
+	// A leftover is not closed in this pass: its annotation is removed, in a patch of its own tied to
+	// the version listed, and from the next pass on it is an ordinary incident.
+	removed := false
+	for _, i := range leftovers {
+		name := str(metadata(i), "name")
+		reason := leftoverReason(i)
+		ann := map[string]any{AnnotationClosedReason: nil}
+		if reason == ClosedAlertRecovered {
+			ann[AnnotationRecoveredSince] = nil
+		}
+		meta := map[string]any{"annotations": ann}
+		if rv := str(metadata(i), "resourceVersion"); rv != "" {
+			meta["resourceVersion"] = rv
+		}
+		if err := w.kube.Patch(ctx, ns, name, map[string]any{"metadata": meta}); err != nil {
+			log.Info(fmt.Sprintf("[incident] %s/%s: the leftover closed-reason %s could not be removed (%s)", ns, name, reason, pyfmt.Cut(err.Error(), 200)))
+			continue
+		}
+		removed = true
+		log.Info(fmt.Sprintf("[incident] %s/%s: an open incident carried closed-reason %s, which stops every close: removed, it is closed in a later pass if it still qualifies", ns, name, reason))
 	}
 	w.mu.Lock()
 	w.quiet[key] = quietMark{gen: gen, until: w.now().Add(recoveredRecheck), forever: !possible}
 	w.mu.Unlock()
+	if removed { // look again at the next pass, not after the recheck time
+		w.mu.Lock()
+		delete(w.quiet, key)
+		w.mu.Unlock()
+	}
 	if !possible {
 		return 0
 	}
@@ -429,7 +583,26 @@ func (w *Writer) CloseRecovered(ctx context.Context, r Recovered) int {
 			patchMeta["resourceVersion"] = rv
 		}
 		if err := w.kube.Patch(ctx, ns, name, map[string]any{"metadata": patchMeta, "spec": map[string]any{"closed": true}}); err != nil {
-			log.Info(fmt.Sprintf("[incident] %s/%s: not closed as recovered (%s)", ns, name, pyfmt.Cut(err.Error(), 200)))
+			switch c := code(err); {
+			case c == 403 || c == 422:
+				// The API refused (an admission policy): final for this version of the incident, no
+				// attempt every ten minutes. Network errors and 409 are tried again as before.
+				w.mu.Lock()
+				w.refused[ns+"/"+name] = refusal{alert: key, rv: str(metadata(i), "resourceVersion"), at: w.now()}
+				w.mu.Unlock()
+				log.Info(fmt.Sprintf("[incident] %s/%s: not closed as recovered, the API refused it (%d: %s); tried again when the incident changes, or after 24 hours; if a setting was corrected, restart alert-provider to try at once", ns, name, c, pyfmt.Cut(err.Error(), 200)))
+			case first && (c == 0 || c >= 500):
+				// Unclear: the close may have landed. The place is kept and the incident read back.
+				log.Info(fmt.Sprintf("[incident] %s/%s: the first close ended without a clear answer (%s); the incident is read back before another is closed", ns, name, pyfmt.Cut(err.Error(), 200)))
+				w.mu.Lock()
+				w.firstClose = &firstClose{ns: ns, name: name, at: w.now(), unclear: true}
+				w.firstPending = false
+				w.mu.Unlock()
+				holding = false
+				return closed
+			default:
+				log.Info(fmt.Sprintf("[incident] %s/%s: not closed as recovered (%s)", ns, name, pyfmt.Cut(err.Error(), 200)))
+			}
 			continue
 		}
 		closed++
@@ -447,4 +620,30 @@ func (w *Writer) CloseRecovered(ctx context.Context, r Recovered) int {
 		}
 	}
 	return closed
+}
+
+// refusal is a final refusal of a close: the alert whose incident it was, the version of the
+// incident it concerned and when it came.
+type refusal struct {
+	alert string
+	rv    string
+	at    time.Time
+}
+
+// pruneRefused drops the refusals of the alert's incidents that are not in its list any more.
+func (w *Writer) pruneRefused(alert, ns string, items []map[string]any) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if len(w.refused) == 0 {
+		return
+	}
+	listed := map[string]bool{}
+	for _, i := range items {
+		listed[ns+"/"+str(metadata(i), "name")] = true
+	}
+	for name, rf := range w.refused {
+		if rf.alert == alert && !listed[name] {
+			delete(w.refused, name)
+		}
+	}
 }

@@ -65,7 +65,7 @@ func TestAnAutomaticReanalysisThatFailsTransientlyGoesBackToOpen(t *testing.T) {
 		answer string
 		why    string
 	}{
-		{"call failed", errors.New("429 Too Many Requests"), "", "429 Too Many Requests"},
+		{"call failed", errors.New("429 Too Many Requests"), "", "the call to the agent failed."},
 		{"model error", nil, "LLM error: 429 rate limited", "no structured block"},
 		{"empty answer", nil, "", "no output"},
 	} {
@@ -132,7 +132,7 @@ func TestARestartsRerunOfAReanalysisThatFailsFollowsItsCause(t *testing.T) {
 	c.interruptedReanalysis("person-1", CausePerson, "")
 	c.w.RecoverInterrupted(context.Background())
 	eq(t, "rca calls", len(c.rca), 2)
-	wantKeptOpen(t, c, "stale-1", "503")
+	wantKeptOpen(t, c, "stale-1", "the call to the agent failed.")
 	wantClosedAsFailed(t, c, "person-1")
 }
 

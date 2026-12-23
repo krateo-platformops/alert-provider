@@ -47,6 +47,7 @@ The reconciler creates the HyperDX webhook and alerts from the `Alert` CRs.
 - `A2A_TIMEOUT` (default `900`s) — the longest silence on the RCA stream; above the agentgateway LLM route's 600s timeout.
 - `COMPARE_MODEL_CONFIG` — the kagent ModelConfig whose model compares incidents (default `gemini-flash`).
 - `COMPARE_TIMEOUT` (default `60`s).
+- `RECOVERED_AFTER` (default `0`, off) — how long an Alert must read OK before an incident of it with no analysis closes by itself; requires incident-provider 0.22.0 or later.
 
 ## Install
 ```sh

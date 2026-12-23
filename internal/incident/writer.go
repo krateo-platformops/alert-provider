@@ -239,6 +239,9 @@ type Writer struct {
 	readBackNote string
 	// noEvidenceSaid holds the incidents whose missing evidence the log has said once.
 	noEvidenceSaid map[string]bool
+	// refused holds, per incident, the version at which the API refused a close for good (403, 422: an
+	// admission policy): no attempt is made again until the version changes or refusedFor has passed.
+	refused map[string]refusal
 }
 
 // verdict is a comparison the model answered: the incidents it weighed, the records it saw, and
@@ -280,6 +283,7 @@ func newWriter(cfg Config, kube Kube,
 		quiet:          map[string]quietMark{},
 		closing:        map[string]bool{},
 		noEvidenceSaid: map[string]bool{},
+		refused:        map[string]refusal{},
 		verdicts:       map[string]verdict{}}
 }
 
@@ -1039,7 +1043,7 @@ func automaticFailure(why string, transient bool) string {
 	if !transient {
 		return AutomaticReanalysisNoFix + why
 	}
-	for _, p := range []string{"The analysis failed: ", "The analysis was interrupted: "} {
+	for _, p := range []string{"The analysis failed: ", "The analysis isn't possible: ", "The analysis was interrupted: "} {
 		why = strings.TrimPrefix(why, p)
 	}
 	return AutomaticReanalysisFailed + why
@@ -1309,15 +1313,11 @@ func (w *Writer) analysis(ctx context.Context, ns, name, prompt, contextID strin
 	}
 	if err != nil { // a failed RCA still writes why
 		reason := failureReason(err)
-		msg := pyfmt.Cut(err.Error(), 500)
 		if ctx.Err() != nil { // a shutdown, not a failure of the call
 			reason = "the call failed"
 		}
-		var to *errTimedOut
-		if errors.As(err, &to) {
-			msg = reason
-		}
-		return result{st: map[string]any{"error": "The analysis failed: " + msg},
+		// The error's own text can carry parts of an answer: neither the object nor the log gets it.
+		return result{st: map[string]any{"error": failureSentence(err, ctx.Err() != nil)},
 			transient: reason, contextID: contextID}
 	}
 	log := logging.WithContext(w.log, ctx)

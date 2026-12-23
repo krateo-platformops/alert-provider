@@ -728,7 +728,7 @@ func TestAFailedRCAClosesTheIncidentWithTheError(t *testing.T) {
 	c.fire(fireOpt{})
 	s := st(c.kube.only(ns))
 	eq(t, "state", s["state"], "Closed")
-	if !strings.Contains(s["error"].(string), "A2A timed out") {
+	if !strings.Contains(s["error"].(string), "the agent gave no answer in time.") {
 		t.Errorf("error %q", s["error"])
 	}
 	for _, k := range []string{"howToFix", "report"} {
