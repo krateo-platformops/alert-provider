@@ -183,8 +183,10 @@ type firstClose struct {
 	// unclear says the patch ended without an answer (a time-out, a lost connection): the incident
 	// may or may not be closed, and the read-back decides which.
 	unclear bool
-	// noted says the log has told that the resolution is late.
-	noted bool
+	// notedAt is when the log last told that the resolution is late (zero: not yet). The line is
+	// repeated once a day while the state lasts, because logs are kept for 7 days and the
+	// standstill shows nowhere else.
+	notedAt time.Time
 }
 
 // ResolutionWrongText is the log line, fixed and the same in docs/overview.md, that says the
@@ -198,6 +200,9 @@ const ResolutionWrongText = "[incident] ERROR incidents are no longer closed as 
 // writers), so the read-back keeps waiting, closes nothing more meanwhile, and only another VALUE
 // of resolution.by switches closing off.
 const resolutionNoteAfter = 10 * time.Minute
+
+// noteEvery is how often the "still no resolution" line is repeated while the state lasts.
+const noteEvery = 24 * time.Hour
 
 // unclearWait is how long an incident left open after an unclear answer may still be one whose
 // close lands: the API server's own limit for a request is 60 seconds. Closed counts at once; open
@@ -294,11 +299,12 @@ func (w *Writer) mayCloseMore(ctx context.Context) (ok, first bool) {
 		}
 		return ok, false
 	case by == "":
-		// No resolution yet: wait. incident-provider may hold the close for minutes.
+		// No resolution yet: wait, also when the incident already shows state Closed. Freeing the
+		// place then would allow one unchecked close after another.
 		w.mu.Lock()
-		say := w.firstClose == prior && !prior.noted && w.now().Sub(prior.at) >= resolutionNoteAfter
+		say := w.firstClose == prior && w.now().Sub(prior.at) >= resolutionNoteAfter && (prior.notedAt.IsZero() || w.now().Sub(prior.notedAt) >= noteEvery)
 		if say {
-			prior.noted = true
+			prior.notedAt = w.now()
 		}
 		w.mu.Unlock()
 		if say {
@@ -374,8 +380,11 @@ func (w *Writer) useHistory(items []map[string]any) {
 		}
 		if str(res, "by") == "" {
 			// Closed by this provider and not yet read back: a restart between the write and the
-			// read-back. It is adopted as the first close below, unless a right history shows.
-			if closedInSpec(i) && adopt == nil {
+			// read-back. It is adopted as the first close below, unless a right history shows. Only
+			// while its state is not Closed yet: incident-provider writes the state Closed and the
+			// resolution in the same status write, so a Closed incident without a resolution never
+			// gets one, and adopting it would wait for ever.
+			if st, _ := state(i); closedInSpec(i) && st != "Closed" && adopt == nil {
 				adopt = i
 			}
 			continue

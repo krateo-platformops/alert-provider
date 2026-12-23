@@ -269,6 +269,14 @@ func TestRecoveredAnEmptyResolutionOnlyWaits(t *testing.T) {
 		}
 		eq(t, "the second stays open", statusOf(c.kube.get(ns, "i-2"))["state"], "Open")
 		eq(t, "one line", c.loggedPart("still has no resolution.by"), 1)
+		*cur = t0.Add(23 * time.Hour)
+		c.again()
+		c.w.CloseRecovered(context.Background(), recoveredOf())
+		eq(t, "none in between", c.loggedPart("still has no resolution.by"), 1)
+		*cur = t0.Add(24*time.Hour + 11*time.Minute)
+		c.again()
+		c.w.CloseRecovered(context.Background(), recoveredOf())
+		eq(t, "once a day", c.loggedPart("still has no resolution.by"), 2)
 		eq(t, "no switch-off text", c.loggedPart(ResolutionWrongText), 0)
 	})
 	t.Run("another value switches off", func(t *testing.T) {
@@ -478,4 +486,19 @@ func TestRecoveredRefusalsArePruned(t *testing.T) {
 	c.again()
 	c.w.CloseRecovered(context.Background(), recoveredOf())
 	eq(t, "dropped", len(c.w.refused), 0)
+}
+
+// Closed without a resolution is not adopted: incident-provider writes the state Closed and the
+// resolution in one status write, so waiting for one would never end; the next close is the first.
+// MUTATION: adopting it leaves the next close waiting for ever.
+func TestRecoveredDoesNotAdoptAClosedIncidentWithoutResolution(t *testing.T) {
+	c, _ := recoveredCase(t)
+	c.seedOpen("old", func(o map[string]any) {
+		o["metadata"].(map[string]any)["annotations"] = map[string]any{AnnotationClosedReason: ClosedAlertRecovered}
+		specOf(o)["closed"] = true
+		statusOf(o)["state"] = "Closed"
+	})
+	c.seedOpen("i-2", nil)
+	eq(t, "the next close is the first again", c.w.CloseRecovered(context.Background(), recoveredOf()), 1)
+	eq(t, "i-2 closed", statusOf(c.kube.get(ns, "i-2"))["state"], "Closed")
 }
