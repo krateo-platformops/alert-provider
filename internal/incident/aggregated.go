@@ -150,7 +150,7 @@ func BuildAggregatedPrompt(alertName, rule, group, value, since, where, descript
 		scope += " Its value is " + value + "."
 	}
 	if description != "" {
-		scope += " Intent: " + description + "."
+		scope += " Intent: " + strings.TrimRight(strings.TrimSpace(description), ".") + "."
 	}
 	scope += " Read the metric's own points (the otel_metrics tables) for that group, and diagnose the workload, volume or component the group names."
 	return fmt.Sprintf("The HyperDX alert \"%s\" has fired (state ALERT) on this Krateo PlatformOps cluster.", alertName) +
