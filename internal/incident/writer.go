@@ -905,8 +905,17 @@ func (w *Writer) openOrCover(ctx context.Context, ns string, alert Alert, prompt
 		}
 		// openWith writes the state conditionally and may find the incident moved on, so the
 		// severity, written once and only here, goes first on its own.
+		pre := map[string]any{}
 		if alert.Severity != "" {
-			if err := w.kube.PatchStatus(ctx, ns, name, map[string]any{"status": map[string]any{"severity": alert.Severity}}); err != nil {
+			pre["severity"] = alert.Severity
+		}
+		if alert.group != nil {
+			if ar := alert.group.analyzedResources(); ar != nil {
+				pre["analyzedResources"] = ar
+			}
+		}
+		if len(pre) > 0 {
+			if err := w.kube.PatchStatus(ctx, ns, name, map[string]any{"status": pre}); err != nil {
 				return nil, len(stale), err
 			}
 		}
@@ -922,6 +931,11 @@ func (w *Writer) openOrCover(ctx context.Context, ns string, alert Alert, prompt
 	}
 	if alert.Severity != "" {
 		first["severity"] = alert.Severity
+	}
+	if alert.group != nil {
+		if ar := alert.group.analyzedResources(); ar != nil {
+			first["analyzedResources"] = ar
+		}
 	}
 	if err := w.kube.PatchStatus(ctx, ns, name, map[string]any{"status": first}); err != nil {
 		return nil, len(stale), err

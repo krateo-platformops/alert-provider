@@ -49,8 +49,8 @@ const LimitText = "[incident] alert %s: %d groups in ALERT, %d new incidents ope
 // no group yet (they are judged one interval late): nothing opens, the next pass retries.
 const NoGroupsText = "[incident] alert %s: in ALERT, but status.groups lists no group yet (they are judged one interval late); the next pass retries"
 
-// Group is one group of an aggregated alert that is in ALERT.
-type Group struct {
+// FiringGroup is one group of an aggregated alert that is in ALERT.
+type FiringGroup struct {
 	// Key is the group's value of each groupBy key; nil for an alert with no groupBy.
 	Key map[string]string
 	// Value is the series' value in the last completed interval, "" when unknown.
@@ -72,7 +72,7 @@ type Aggregated struct {
 	// ThresholdMax is the upper bound of a between rule, "" otherwise.
 	ThresholdMax string
 	// Groups are the groups in ALERT now (status.groups), at most 50, and Truncated those past it.
-	Groups    []Group
+	Groups    []FiringGroup
 	Truncated int
 	// MaxNew is how many new incidents one pass opens; DefaultMaxNewPerPass when 0.
 	MaxNew int
@@ -81,7 +81,7 @@ type Aggregated struct {
 // groupSel is the group an incident belongs to, set on the Alert copy one group's pass works on.
 type groupSel struct {
 	hash, text string
-	group      Group
+	group      FiringGroup
 }
 
 // GroupKey is the stable key of a group: GroupAll for no group, else the first 16 hex digits of the
@@ -211,7 +211,7 @@ func (w *Writer) FireAggregated(ctx context.Context, alert Alert) {
 	key := ns + "/" + alert.Name
 	groups := ag.Groups
 	if len(ag.GroupBy) == 0 {
-		groups = []Group{{}}
+		groups = []FiringGroup{{}}
 	}
 	if len(groups) == 0 {
 		log.Info(fmt.Sprintf(NoGroupsText, key))
@@ -303,4 +303,30 @@ func (g *groupSel) annotations() map[string]any {
 		return nil
 	}
 	return map[string]any{AnnotationGroup: g.text}
+}
+
+// groupObjects maps a groupBy key naming a workload to the resource the incident page links. Only
+// kinds that are certain from the key itself: a volume, a node pool or a container names no object
+// the page can link, so it has no entry.
+var groupObjects = []struct{ key, gvr string }{
+	{"k8s.pod.name", "v1/pods"},
+	{"k8s.deployment.name", "apps/v1/deployments"},
+	{"k8s.statefulset.name", "apps/v1/statefulsets"},
+	{"k8s.daemonset.name", "apps/v1/daemonsets"},
+}
+
+// analyzedResources is status.analyzedResources of a new incident: the one object the group names
+// (the narrowest of groupObjects, with the group's k8s.namespace.name), or nil when the group names no
+// object whose kind is certain. The incident page shows it as an "Affected" row with a link.
+func (g *groupSel) analyzedResources() []any {
+	ns := g.group.Key["k8s.namespace.name"]
+	if ns == "" {
+		return nil
+	}
+	for _, o := range groupObjects {
+		if name := g.group.Key[o.key]; name != "" {
+			return []any{map[string]any{"gvr": o.gvr, "namespace": ns, "name": name, "whatWasRead": "the group of the alert (no analysis)"}}
+		}
+	}
+	return nil
 }

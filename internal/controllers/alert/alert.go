@@ -1169,7 +1169,7 @@ func aggregatedFiring(a *v1alpha1.Alert) *incident.Aggregated {
 		ag.Metric = a.Spec.MetricRef.Name
 	}
 	for _, g := range a.Status.Groups {
-		ag.Groups = append(ag.Groups, incident.Group{Key: g.Group, Value: string(g.Value), Since: g.Since})
+		ag.Groups = append(ag.Groups, incident.FiringGroup{Key: g.Group, Value: string(g.Value), Since: g.Since})
 	}
 	return ag
 }

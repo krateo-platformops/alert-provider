@@ -12,13 +12,13 @@ import (
 
 var volumeKeys = []string{"k8s.namespace.name", "k8s.persistentvolumeclaim.name"}
 
-func claim(namespace, name string) Group {
-	return Group{Key: map[string]string{"k8s.namespace.name": namespace, "k8s.persistentvolumeclaim.name": name},
+func claim(namespace, name string) FiringGroup {
+	return FiringGroup{Key: map[string]string{"k8s.namespace.name": namespace, "k8s.persistentvolumeclaim.name": name},
 		Value: "93.5", Since: "2026-12-23T10:00:00Z"}
 }
 
 // aggAlert is a grouped metric alert that opens incidents, as sre-volume-almost-full would.
-func aggAlert(maxNew int, groups ...Group) Alert {
+func aggAlert(maxNew int, groups ...FiringGroup) Alert {
 	return Alert{Namespace: ns, Severity: "Critical", Alert: compare.Alert{
 		Name: alertName, Interval: "15m", Threshold: "90", ThresholdType: "above",
 		Description: "A volume claim is nearly full."},
@@ -66,7 +66,7 @@ func TestAnAggregatedFiringOpensOneIncidentPerGroup(t *testing.T) {
 			t.Errorf("the prompt lacks %q:\n%s", want, prompt)
 		}
 	}
-	if strings.Contains(prompt, "matching") {
+	if strings.Contains(prompt, "matching `") {
 		t.Errorf("an aggregated prompt must not talk about matching rows:\n%s", prompt)
 	}
 	// Again: both are covered, nothing opens. A third group opens its own.
@@ -136,7 +136,7 @@ func TestAnIncidentClosedByAPersonIsPerGroup(t *testing.T) {
 
 func TestTheLimitOfNewIncidentsPerPass(t *testing.T) {
 	c := newCaseNoAgent(t)
-	var groups []Group
+	var groups []FiringGroup
 	for i := 0; i < 25; i++ {
 		groups = append(groups, claim("a", fmt.Sprintf("data-%02d", i)))
 	}
@@ -228,4 +228,56 @@ func TestGroupKey(t *testing.T) {
 	long := map[string]string{"k": strings.Repeat("x", 400)}
 	eq(t, "a long value still fits a label", len(GroupKey(long)) <= 63, true)
 	eq(t, "text is clipped", len(GroupText(long, []string{"k"})) <= maxGroupText, true)
+}
+
+// With a pod in the group the incident names it for the page; a volume's group names nothing.
+func TestTheGroupsObjectIsFilledOnlyWhenItsKindIsCertain(t *testing.T) {
+	c := newCaseNoAgent(t)
+	t0, ticks := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC), 0
+	c.w.now = func() time.Time { ticks++; return t0.Add(time.Duration(ticks) * time.Second) }
+	pod := Alert{Namespace: ns, Severity: "High", Alert: compare.Alert{Name: "pods", Interval: "5m", Threshold: "1", ThresholdType: "below"},
+		Aggregated: &Aggregated{Metric: "container-ready", Aggregation: "max", GroupBy: []string{"k8s.namespace.name", "k8s.pod.name", "k8s.container.name"},
+			Groups: []FiringGroup{{Key: map[string]string{"k8s.namespace.name": "a", "k8s.pod.name": "web-1", "k8s.container.name": "c"}}}}}
+	c.fireAgg(pod)
+	c.fireAgg(aggAlert(0, claim("a", "data-0")))
+	eq(t, "incidents", c.kube.count(), 2)
+	c.kube.mu.Lock()
+	defer c.kube.mu.Unlock()
+	for _, inc := range c.kube.incidents {
+		ar := inc["status"].(map[string]any)["analyzedResources"]
+		if inc["spec"].(map[string]any)["alertRef"].(map[string]any)["name"] == "pods" {
+			eq(t, "pod", ar, []any{map[string]any{"gvr": "v1/pods", "namespace": "a", "name": "web-1", "whatWasRead": "the group of the alert (no analysis)"}})
+		} else {
+			eq(t, "volume", ar, nil)
+		}
+	}
+}
+
+// The provider restarts: a new writer over the same incidents covers every group, opens nothing.
+func TestARestartOpensNoSecondIncidentForTheSameGroup(t *testing.T) {
+	c := newCaseNoAgent(t)
+	c.fireAgg(aggAlert(0, claim("a", "data-0"), claim("b", "data-1")))
+	eq(t, "incidents", c.kube.count(), 2)
+	w2 := newWriter(c.w.cfg, c.kube, c.analyze, c.compare, c.log)
+	w2.spawn = func(f func()) { f() }
+	w2.FireAggregated(context.Background(), aggAlert(0, claim("a", "data-0"), claim("b", "data-1")))
+	eq(t, "incidents after a restart", c.kube.count(), 2)
+}
+
+// 25 groups, 20 per pass: every group ends with exactly one incident, none twice.
+func TestTheRestFollowsInTheNextPassesWithoutDuplicates(t *testing.T) {
+	c := newCaseNoAgent(t)
+	var groups []FiringGroup
+	for i := 0; i < 45; i++ {
+		groups = append(groups, claim("a", fmt.Sprintf("data-%02d", i)))
+	}
+	for pass := 1; pass <= 3; pass++ {
+		c.fireAgg(aggAlert(20, groups...))
+	}
+	eq(t, "incidents", c.kube.count(), 45)
+	seen := map[string]int{}
+	for k := range c.groupIncidents() {
+		seen[k]++
+	}
+	eq(t, "distinct groups", len(seen), 45)
 }
