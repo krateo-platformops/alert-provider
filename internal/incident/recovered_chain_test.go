@@ -147,3 +147,67 @@ func TestRecoveredWrongFirstCloseIsSeenInTheNextPass(t *testing.T) {
 		t.Error("closing is not off")
 	}
 }
+
+// The limit of the protection, pinned: with a right history several alerts close in the same
+// seconds, BEFORE incident-provider has written the first resolution. If the setting is gone, all
+// of those get a wrong history. Then ONE error line, closing off, and nothing more closes: those
+// closed until the first wrong value is read.
+func TestRecoveredThoseClosedBeforeTheFirstWrongValueAreReadAreWrong(t *testing.T) {
+	c, _ := recoveredCase(t)
+	cur := t0
+	c.w.now = func() time.Time { return cur }
+	c.kube.noController = true // the resolutions come later
+	c.seedOpen("old", func(o map[string]any) {
+		o["metadata"].(map[string]any)["annotations"] = map[string]any{AnnotationClosedReason: ClosedAlertRecovered}
+		statusOf(o)["state"] = "Closed"
+		statusOf(o)["resolution"] = map[string]any{"by": ClosedAlertRecovered, "at": "2026-12-22T09:00:00+00:00"}
+	})
+	c.seedOpen("i-1", nil)
+	c.seedOpenFor("b", "b-i")
+	c.seedOpenFor("c", "c-i")
+	c.seedOpenFor("d", "d-i")
+	total := 0
+	for _, n := range []string{alertName, "b", "c"} {
+		total += c.w.CloseRecovered(context.Background(), rec(n))
+	}
+	eq(t, "three are closed, as the history allows", total, 3)
+	for _, n := range []string{"i-1", "b-i", "c-i"} {
+		c.writeResolution(n, "user")
+	}
+	cur = cur.Add(time.Minute)
+	eq(t, "the next pass reads the wrong value and closes nothing", c.w.CloseRecovered(context.Background(), rec("d")), 0)
+	eq(t, "one error line", c.errorLines(), 1)
+	if !c.w.closeOff {
+		t.Error("closing is not off")
+	}
+	cur = cur.Add(time.Minute)
+	eq(t, "nothing more closes", c.w.CloseRecovered(context.Background(), rec("d")), 0)
+	eq(t, "still one error line", c.errorLines(), 1)
+}
+
+// A reader that hangs in Get must not hold the other alerts: a pass that finds it at work goes on.
+// MUTATION: taking the lock with Lock at the start of a pass fails this by time-out.
+func TestRecoveredAHangingReaderDoesNotHoldOtherAlerts(t *testing.T) {
+	c, _ := recoveredCase(t)
+	c.kube.noController = true
+	c.seedOpen("old", func(o map[string]any) {
+		o["metadata"].(map[string]any)["annotations"] = map[string]any{AnnotationClosedReason: ClosedAlertRecovered}
+		statusOf(o)["state"] = "Closed"
+		statusOf(o)["resolution"] = map[string]any{"by": ClosedAlertRecovered, "at": "2026-12-22T09:00:00+00:00"}
+	})
+	c.seedOpen("i-1", nil)
+	eq(t, "closed (verified by the history)", c.w.CloseRecovered(context.Background(), recoveredOf()), 1)
+	entered, release := make(chan struct{}), make(chan struct{})
+	defer close(release)
+	c.w.kube = &gateKube{Kube: c.kube, entered: entered, release: release}
+	go c.w.CloseRecovered(context.Background(), rec("b")) // reads the remembered close and hangs
+	<-entered
+	done := make(chan int)
+	go func() { done <- c.w.CloseRecovered(context.Background(), rec("c")) }() // nothing to close
+	select {
+	case n := <-done:
+		eq(t, "the second alert finished", n, 0)
+	case <-time.After(3 * time.Second):
+		t.Fatal("the second alert waits behind the hanging reader")
+	}
+}

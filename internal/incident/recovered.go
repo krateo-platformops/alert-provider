@@ -374,8 +374,16 @@ func (w *Writer) dropRecent(e *firstClose) {
 // resolutionNoteAfter), and another VALUE switches closing off at once, for every alert, with the
 // error line. It does not depend on any alert's quiet mark, so the line comes with the first pass
 // after the resolution is written, not ten minutes later.
-func (w *Writer) checkRecent(ctx context.Context) {
-	w.checkMu.Lock()
+//
+// With wait false (the start of a pass) a pass finding another reader at work goes on at once, so a
+// slow API server does not hold every alert behind one reader; after an own close (wait true) it
+// waits its turn.
+func (w *Writer) checkRecent(ctx context.Context, wait bool) {
+	if wait {
+		w.checkMu.Lock()
+	} else if !w.checkMu.TryLock() {
+		return
+	}
 	defer w.checkMu.Unlock()
 	w.mu.Lock()
 	if w.closeOff || len(w.recent) == 0 {
@@ -567,7 +575,7 @@ func (w *Writer) CloseRecovered(ctx context.Context, r Recovered) int {
 	// What the closes of this process recorded is read in every pass, whatever this alert's quiet
 	// mark says: a wrong value switches closing off for all alerts at once.
 	w.readBackFirst(ctx)
-	w.checkRecent(ctx)
+	w.checkRecent(ctx, false)
 
 	w.mu.Lock()
 	gen, quiet := w.fired[key], false
@@ -749,7 +757,7 @@ func (w *Writer) CloseRecovered(ctx context.Context, r Recovered) int {
 		if !first {
 			// Verified by an earlier history: this close is read back too, now and in later passes.
 			w.trackClose(ns, name)
-			w.checkRecent(ctx)
+			w.checkRecent(ctx, true)
 			w.mu.Lock()
 			off := w.closeOff
 			w.mu.Unlock()
