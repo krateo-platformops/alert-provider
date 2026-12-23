@@ -123,3 +123,15 @@ func TestTheCRDAdmitsEveryTypeAndShowsTheCondition(t *testing.T) {
 		t.Error("status.stateSince is not in the schema: an apiserver would prune it")
 	}
 }
+
+func TestTheConditionSaysHowManyGroupsHaveNoIncident(t *testing.T) {
+	a := specAlert(home, metricOpens, nil)
+	if got := a.OpensIncidents(home, time.Time{}, nil); strings.Contains(got.Message, "beyond") {
+		t.Errorf("no group is left out: %q", got.Message)
+	}
+	a.Status.GroupsTruncated = 150
+	got := a.OpensIncidents(home, time.Time{}, nil)
+	if !strings.Contains(got.Message, "150 groups beyond the first 50 have no incident") {
+		t.Errorf("message %q", got.Message)
+	}
+}

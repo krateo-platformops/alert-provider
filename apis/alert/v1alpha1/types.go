@@ -2,6 +2,7 @@ package v1alpha1
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"time"
 
@@ -540,6 +541,9 @@ func (mg *Alert) OpensIncidents(home string, now time.Time, windows []Maintenanc
 		c.Message = "A firing opens an incident for each group that is in ALERT (one for an ungrouped Alert), with the rule, the group and its value as the evidence: it has no rows."
 		if mg.Namespace != home {
 			c.Message = "A firing opens an incident in " + mg.Namespace + " for each group that is in ALERT, with the rule, the group and its value as the evidence, and only from that namespace."
+		}
+		if n := mg.Status.GroupsTruncated; n > 0 {
+			c.Message += fmt.Sprintf(" %d groups beyond the first %d have no incident.", n, MaxGroups)
 		}
 	default:
 		c.Status, c.Reason = metav1.ConditionTrue, ReasonCountsRecords

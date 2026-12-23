@@ -314,3 +314,16 @@ func TestMoreGroupsThanStatusListsIsSaidWithBothNumbers(t *testing.T) {
 	}
 	t.Fatalf("the log lacks %q:\n%s", want, strings.Join(c.log.lines, "\n"))
 }
+
+// A group that leaves the listed ones and comes back is not pushed out and in as a new incident; one
+// that newly gets in opens its own.
+func TestGroupsEnteringAndLeavingTheListedOnesOpenOneIncidentEach(t *testing.T) {
+	c := newCaseNoAgent(t)
+	a, b, d := claim("a", "x"), claim("b", "y"), claim("c", "z")
+	c.fireAgg(aggAlert(0, a, b))
+	eq(t, "first pass", c.kube.count(), 2)
+	c.fireAgg(aggAlert(0, b, d))
+	eq(t, "d enters", c.kube.count(), 3)
+	c.fireAgg(aggAlert(0, a, b))
+	eq(t, "a comes back", c.kube.count(), 3)
+}
