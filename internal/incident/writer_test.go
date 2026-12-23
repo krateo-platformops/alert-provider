@@ -155,6 +155,8 @@ func st(obj map[string]any) map[string]any { return obj["status"].(map[string]an
 type logLines struct {
 	mu    sync.Mutex
 	lines []string
+	// errors are the messages written at the error level (they are in lines too).
+	errors []string
 }
 
 func (l *logLines) Info(msg string, _ ...any) {
@@ -162,9 +164,14 @@ func (l *logLines) Info(msg string, _ ...any) {
 	defer l.mu.Unlock()
 	l.lines = append(l.lines, msg)
 }
-func (l *logLines) Debug(string, ...any)             {}
-func (l *logLines) Warn(string, ...any)              {}
-func (l *logLines) Error(error, string, ...any)      {}
+func (l *logLines) Debug(string, ...any) {}
+func (l *logLines) Warn(string, ...any)  {}
+func (l *logLines) Error(_ error, msg string, _ ...any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.lines = append(l.lines, msg)
+	l.errors = append(l.errors, msg)
+}
 func (l *logLines) WithValues(...any) logging.Logger { return l }
 func (l *logLines) WithName(string) logging.Logger   { return l }
 

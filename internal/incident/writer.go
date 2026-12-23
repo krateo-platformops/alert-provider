@@ -237,6 +237,10 @@ type Writer struct {
 	// close); readBackNote is the last read-back error the log said, so it is said once.
 	firstPending bool
 	readBackNote string
+	// recent holds the closes after the first (see trackClose), read back by checkRecent, which
+	// one reader at a time (checkMu) does.
+	recent  []*firstClose
+	checkMu sync.Mutex
 	// noEvidenceSaid holds the incidents whose missing evidence the log has said once.
 	noEvidenceSaid map[string]bool
 	// refused holds, per incident, the version at which the API refused a close for good (403, 422: an

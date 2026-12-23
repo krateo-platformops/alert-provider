@@ -187,12 +187,28 @@ type firstClose struct {
 	// repeated once a day while the state lasts, because logs are kept for 7 days and the
 	// standstill shows nowhere else.
 	notedAt time.Time
+	// checkedAt is when a remembered close was last read back (see checkRecent).
+	checkedAt time.Time
 }
 
-// ResolutionWrongText is the log line, fixed and the same in docs/overview.md, that says the
-// first incident closed as recovered did not come back with resolution.by alert-recovered, after
-// which this process closes no more: at most one incident has a wrong history.
-const ResolutionWrongText = "[incident] ERROR incidents are no longer closed as recovered: the first one closed carries a resolution.by other than " + ClosedAlertRecovered + ", so incident-provider does not record the reason (set closedReason.writers there, then restart alert-provider); incidents closed so far: 1"
+// ResolutionWrongText is the log line, fixed and the same in docs/overview.md, that says an incident
+// closed as recovered did not come back with resolution.by alert-recovered, after which this process
+// closes no more. It is written at the error level, with the incident and the value as fields, at
+// the pass that reads the wrong value, not at some later one.
+const ResolutionWrongText = "[incident] ERROR incidents are no longer closed as recovered: an incident closed as recovered carries a resolution.by other than " + ClosedAlertRecovered + ", so incident-provider does not record the reason (set closedReason.writers there, then restart alert-provider)"
+
+// recentLimit is how many closes the process remembers to read back (the oldest drops out), and
+// recentKeep how long one is remembered when its resolution never shows. An entry younger than
+// recentEvery is read in every pass, an older one at most that often.
+const (
+	recentLimit = 32
+	recentKeep  = 24 * time.Hour
+	recentEvery = time.Minute
+)
+
+// gateRecheck is how soon an alert whose incidents could close, but whose pass was held back by the
+// first place of the process, is listed again: the next pass, not recoveredRecheck later.
+const gateRecheck = 20 * time.Second
 
 // resolutionNoteAfter is how long the first close may show no resolution before the log says so, once.
 // An EMPTY resolution.by is never a reason to switch closing off: incident-provider may hold an
@@ -319,9 +335,118 @@ func (w *Writer) mayCloseMore(ctx context.Context) (ok, first bool) {
 	}
 	w.mu.Unlock()
 	if switchOff {
-		w.log.Info(ResolutionWrongText)
+		w.wrongHistory(prior.ns, prior.name, by)
 	}
 	return false, false
+}
+
+// wrongHistory logs, at the error level, that an incident closed as recovered carries another
+// resolution.by; the caller has switched closing off.
+func (w *Writer) wrongHistory(ns, name, by string) {
+	w.log.Error(errors.New("resolution.by is not "+ClosedAlertRecovered), ResolutionWrongText,
+		"incident", ns+"/"+name, "resolutionBy", pyfmt.Cut(by, 40))
+}
+
+// trackClose remembers a close that is not the first of the process, to be read back (see
+// checkRecent): the history of one right incident lets several alerts close in parallel, but it
+// does not stop anybody looking at what the later ones recorded.
+func (w *Writer) trackClose(ns, name string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closeOff {
+		return
+	}
+	w.recent = append(w.recent, &firstClose{ns: ns, name: name, at: w.now()})
+	if len(w.recent) > recentLimit {
+		w.recent = slices.Clone(w.recent[len(w.recent)-recentLimit:])
+	}
+}
+
+// dropRecent forgets one remembered close.
+func (w *Writer) dropRecent(e *firstClose) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.recent = slices.DeleteFunc(w.recent, func(x *firstClose) bool { return x == e })
+}
+
+// checkRecent reads back the remembered closes: with alert-recovered one is forgotten, an incident
+// that is gone is forgotten (it decides nothing), an empty resolution waits (and is said once after
+// resolutionNoteAfter), and another VALUE switches closing off at once, for every alert, with the
+// error line. It does not depend on any alert's quiet mark, so the line comes with the first pass
+// after the resolution is written, not ten minutes later.
+func (w *Writer) checkRecent(ctx context.Context) {
+	w.checkMu.Lock()
+	defer w.checkMu.Unlock()
+	w.mu.Lock()
+	if w.closeOff || len(w.recent) == 0 {
+		w.mu.Unlock()
+		return
+	}
+	list := slices.Clone(w.recent)
+	w.mu.Unlock()
+	for _, e := range list {
+		now := w.now()
+		w.mu.Lock()
+		age, last := now.Sub(e.at), e.checkedAt
+		w.mu.Unlock()
+		if age >= recentKeep {
+			w.dropRecent(e)
+			continue
+		}
+		if age >= recentEvery && !last.IsZero() && now.Sub(last) < recentEvery {
+			continue
+		}
+		obj, err := w.kube.Get(ctx, e.ns, e.name)
+		w.mu.Lock()
+		e.checkedAt = now
+		w.mu.Unlock()
+		if err != nil {
+			if code(err) == 404 {
+				w.dropRecent(e)
+			}
+			continue // another read error waits: the next pass reads again
+		}
+		res, _ := status(obj)["resolution"].(map[string]any)
+		switch by := str(res, "by"); by {
+		case ClosedAlertRecovered:
+			w.dropRecent(e)
+		case "":
+			w.mu.Lock()
+			say := age >= resolutionNoteAfter && e.notedAt.IsZero()
+			if say {
+				e.notedAt = now
+			}
+			w.mu.Unlock()
+			if say {
+				w.log.Info(fmt.Sprintf("[incident] %s/%s: an incident closed as recovered still has no resolution.by after %s; incident-provider may hold the close", e.ns, e.name, resolutionNoteAfter))
+			}
+		default:
+			w.mu.Lock()
+			off := !w.closeOff
+			w.closeOff = true
+			w.mu.Unlock()
+			w.dropRecent(e)
+			if off {
+				w.wrongHistory(e.ns, e.name, by)
+			}
+			return
+		}
+	}
+}
+
+// readBackFirst reads the first close of the process back in every pass, quiet alert or not, so a
+// wrong value is seen in the pass after it is written. It takes no place: one that mayCloseMore
+// reserves on the way (the first incident gone) is given back.
+func (w *Writer) readBackFirst(ctx context.Context) {
+	w.mu.Lock()
+	has := w.firstClose != nil && !w.closeOff && !w.closeVerified && !w.firstPending
+	w.mu.Unlock()
+	if !has {
+		return
+	}
+	if ok, first := w.mayCloseMore(ctx); ok && first {
+		w.releaseFirst()
+	}
 }
 
 // freeFirst gives the first close's place up, but only while w.firstClose is still prior and nothing
@@ -439,6 +564,11 @@ func (w *Writer) CloseRecovered(ctx context.Context, r Recovered) int {
 	key := ns + "/" + r.Name
 	log := logging.WithContext(w.log, ctx)
 
+	// What the closes of this process recorded is read in every pass, whatever this alert's quiet
+	// mark says: a wrong value switches closing off for all alerts at once.
+	w.readBackFirst(ctx)
+	w.checkRecent(ctx)
+
 	w.mu.Lock()
 	gen, quiet := w.fired[key], false
 	if q, ok := w.quiet[key]; ok && q.gen == gen && (q.forever || w.now().Before(q.until)) {
@@ -532,6 +662,15 @@ func (w *Writer) CloseRecovered(ctx context.Context, r Recovered) int {
 	}
 	ok, first := w.mayCloseMore(ctx)
 	if !ok {
+		// Held back by the first place (or its read-back): this alert still has what to close, so it
+		// is not "nothing to do" for recoveredRecheck. It is listed again at the next pass, unless
+		// closing is off for good.
+		w.mu.Lock()
+		if q, has := w.quiet[key]; has && q.gen == gen && !w.closeOff {
+			q.until, q.forever = w.now().Add(gateRecheck), false
+			w.quiet[key] = q
+		}
+		w.mu.Unlock()
 		return 0
 	}
 	// The first place, if this pass holds it, goes back unless a close lands (see below).
@@ -607,6 +746,17 @@ func (w *Writer) CloseRecovered(ctx context.Context, r Recovered) int {
 		}
 		closed++
 		log.Info(fmt.Sprintf("[incident] %s/%s: closed, alert %s has been OK since %s", ns, name, r.Name, pyfmt.Isoformat(r.Since)))
+		if !first {
+			// Verified by an earlier history: this close is read back too, now and in later passes.
+			w.trackClose(ns, name)
+			w.checkRecent(ctx)
+			w.mu.Lock()
+			off := w.closeOff
+			w.mu.Unlock()
+			if off {
+				break
+			}
+		}
 		// The first one closed is read back before another is: if its history does not say
 		// alert-recovered, at most this one has a wrong history. Its place was reserved above, so no
 		// other alert closed first meanwhile.
