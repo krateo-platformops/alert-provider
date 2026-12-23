@@ -239,9 +239,9 @@ type Writer struct {
 	readBackNote string
 	// noEvidenceSaid holds the incidents whose missing evidence the log has said once.
 	noEvidenceSaid map[string]bool
-	// refused holds, per incident, the resourceVersion at which the API refused a close for good
-	// (403, 422: an admission policy): no attempt is made again until the version changes.
-	refused map[string]string
+	// refused holds, per incident, the version at which the API refused a close for good (403, 422: an
+	// admission policy): no attempt is made again until the version changes or refusedFor has passed.
+	refused map[string]refusal
 }
 
 // verdict is a comparison the model answered: the incidents it weighed, the records it saw, and
@@ -283,7 +283,7 @@ func newWriter(cfg Config, kube Kube,
 		quiet:          map[string]quietMark{},
 		closing:        map[string]bool{},
 		noEvidenceSaid: map[string]bool{},
-		refused:        map[string]string{},
+		refused:        map[string]refusal{},
 		verdicts:       map[string]verdict{}}
 }
 

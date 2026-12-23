@@ -515,30 +515,6 @@ func TestRecoveredGoesOnOnceTheFirstHistoryIsRight(t *testing.T) {
 	eq(t, "once verified, all at once", c.w.CloseRecovered(context.Background(), recoveredOf()), 2)
 }
 
-// While the first incident has no resolution yet (incident-provider writes it a moment after the
-// close), nothing more is closed; after two minutes with none it counts as not recorded.
-func TestRecoveredWaitsForTheFirstResolutionThenGivesUp(t *testing.T) {
-	c, _ := recoveredCase(t)
-	cur := t0
-	c.w.now = func() time.Time { return cur }
-	c.kube.noController = true
-	c.seedOpen("i-1", nil)
-	c.seedOpen("i-2", nil)
-	eq(t, "first", c.w.CloseRecovered(context.Background(), recoveredOf()), 1)
-	cur = t0.Add(time.Minute)
-	c.w.quiet = map[string]quietMark{}
-	eq(t, "waiting", c.w.CloseRecovered(context.Background(), recoveredOf()), 0)
-	if c.w.closeOff {
-		t.Fatal("closing was switched off before the wait ended")
-	}
-	cur = t0.Add(resolutionWait + time.Minute)
-	c.w.quiet = map[string]quietMark{}
-	eq(t, "given up", c.w.CloseRecovered(context.Background(), recoveredOf()), 0)
-	if !c.w.closeOff {
-		t.Error("closing stayed on after the first resolution never came")
-	}
-}
-
 // incident-provider writes the resolution a moment after the close: the second incident closes only
 // once it is there, and not before.
 // MUTATION: closing the second incident while the first has no resolution fails this.
@@ -567,25 +543,6 @@ func TestRecoveredClosesTheSecondOnlyAfterTheResolutionAppears(t *testing.T) {
 	eq(t, "the second closes afterwards", c.w.CloseRecovered(context.Background(), recoveredOf()), 1)
 	if c.w.closeOff {
 		t.Error("closing was switched off though the resolution was right")
-	}
-}
-
-// A resolution that never appears is treated like a wrong one: the incident stays open, the error is
-// logged, and nothing more is closed.
-func TestRecoveredNeverSeeingTheResolutionStopsWithTheError(t *testing.T) {
-	c, _ := recoveredCase(t)
-	cur := t0
-	c.w.now = func() time.Time { return cur }
-	c.kube.noController = true
-	c.seedOpen("i-1", nil)
-	c.seedOpen("i-2", nil)
-	eq(t, "first", c.w.CloseRecovered(context.Background(), recoveredOf()), 1)
-	cur = t0.Add(resolutionWait + time.Second)
-	c.w.quiet = map[string]quietMark{}
-	eq(t, "after the deadline", c.w.CloseRecovered(context.Background(), recoveredOf()), 0)
-	eq(t, "the second stays open", statusOf(c.kube.get(ns, "i-2"))["state"], "Open")
-	if !strings.Contains(strings.Join(c.log.lines, "\n"), ResolutionWrongText) {
-		t.Errorf("the error is not logged: %v", c.log.lines)
 	}
 }
 
