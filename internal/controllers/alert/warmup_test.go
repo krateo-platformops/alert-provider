@@ -333,3 +333,44 @@ func TestTheWarmupEndRequeuesTheAlert(t *testing.T) {
 		eq(t, c.name+" at "+c.when.Format("15:04:05"), res.RequeueAfter, c.want)
 	}
 }
+
+// A pass that asks to come back at once is not put off to the end of the warm-up. The first pass of
+// a deletion and a write that met a conflict both ask for it; controller-runtime reads RequeueAfter
+// before Requeue, so any RequeueAfter here would win.
+func TestTheWarmupEndNeverDelaysAnImmediateRequeue(t *testing.T) {
+	now := clockOn(10, 0, 0)
+	h := warm(t, &now, absenceCR(absent))
+	h.pass(1)
+	now = clockOn(10, 5, 0)
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: absent}}
+	run := func(inner reconcile.Result) reconcile.Result {
+		t.Helper()
+		w := &warmupEdge{kube: h.kube, inner: reconcile.Func(func(context.Context, reconcile.Request) (reconcile.Result, error) {
+			return inner, nil
+		})}
+		res, err := w.Reconcile(context.Background(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+	if got := run(reconcile.Result{}); got.RequeueAfter <= 0 {
+		t.Fatal("control: the Alert is not warming up, so this test proves nothing")
+	}
+	atOnce := reconcile.Result{Requeue: true} //nolint:staticcheck // SA1019: what provider-runtime returns.
+	eq(t, "a live Alert, at once", run(atOnce), atOnce)
+
+	// Being deleted, its finalizer still on it: nothing is added, whatever the inner pass returned.
+	a := h.get(absent)
+	if len(a.Finalizers) == 0 {
+		t.Fatal("control: the Alert has no finalizer, so the delete below would remove it at once")
+	}
+	if err := h.kube.Delete(context.Background(), a); err != nil {
+		t.Fatal(err)
+	}
+	if h.get(absent).DeletionTimestamp == nil {
+		t.Fatal("control: the Alert is not being deleted")
+	}
+	eq(t, "a deleted Alert, at once", run(atOnce), atOnce)
+	eq(t, "a deleted Alert, done", run(reconcile.Result{}), reconcile.Result{})
+}
