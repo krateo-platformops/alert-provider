@@ -159,6 +159,11 @@ const warmupSlack = time.Second
 // the condition changes at the edge and not up to a poll interval after it. It reads the Alert
 // from the manager's cache, writes nothing, and leaves every other result as the inner
 // reconciler returned it.
+//
+// A pass that asks to come back at once keeps that: controller-runtime reads RequeueAfter before
+// Requeue, so a RequeueAfter set here would put the next pass off to the end of the warm-up. A
+// deletion is two passes, the second removes the finalizer, so an Alert deleted while it warmed up
+// stayed until then. An Alert being deleted has no edge to wait for either.
 type warmupEdge struct {
 	inner reconcile.Reconciler
 	kube  client.Reader
@@ -166,11 +171,11 @@ type warmupEdge struct {
 
 func (w *warmupEdge) Reconcile(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
 	res, err := w.inner.Reconcile(ctx, req)
-	if err != nil {
+	if err != nil || res.Requeue { //nolint:staticcheck // SA1019: provider-runtime asks for its rate-limited requeue with it.
 		return res, err
 	}
 	var a v1alpha1.Alert
-	if w.kube.Get(ctx, req.NamespacedName, &a) != nil {
+	if w.kube.Get(ctx, req.NamespacedName, &a) != nil || meta.WasDeleted(&a) {
 		return res, nil
 	}
 	if until, ok := a.WarmingUntil(); ok {
