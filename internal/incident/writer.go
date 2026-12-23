@@ -125,6 +125,11 @@ type Alert struct {
 	// Unconfined says the incident this firing opens is a tenant's and the agent cannot confine
 	// its analysis: it opens with ConditionAnalysisUnavailable and no analysis. Set by Fire.
 	Unconfined bool
+	// Aggregated is set on the firing of an alert that compares an aggregated value and has
+	// spec.opensIncident: no rows, one incident per group (see FireAggregated).
+	Aggregated *Aggregated
+	// group is the group one pass of FireAggregated works on; nil for every other firing.
+	group *groupSel
 }
 
 // HumanOnly is status.error on an incident no model analyses: it says why it has no scripts.
@@ -593,6 +598,24 @@ func (w *Writer) pick(ctx context.Context, alert Alert, ns string, items []map[s
 		}
 		return nil, nil, nil
 	}
+	if alert.group != nil {
+		// An aggregated alert has no rows to compare, and items are only this group's: the newest
+		// open incident that is not stale covers the firing, whatever its state (one still
+		// Analyzing has no analysis to compare either). The stale ones are what a new incident
+		// supersedes. A Resolved one within the grace covers a firing that comes back.
+		var stale []string
+		for _, i := range open {
+			if w.stale(i, at) {
+				stale = append(stale, str(metadata(i), "name"))
+				continue
+			}
+			return i, stale, nil
+		}
+		if latest := newest(items); latest != nil && resolvedWithin(latest, at, grace) {
+			return latest, stale, nil
+		}
+		return nil, stale, nil
+	}
 	var noVerdict error
 	var candidates []map[string]any
 	var stale []string
@@ -794,7 +817,13 @@ func (w *Writer) recordCover(ctx context.Context, ns string, incident map[string
 func (w *Writer) openOrCover(ctx context.Context, ns string, alert Alert, prompt string, at time.Time,
 	grace time.Duration, rows func() ([]compare.Row, error)) (map[string]any, int, error) {
 	now := pyfmt.Isoformat(at)
-	items, err := w.alertIncidents(ctx, ns, alert.Name)
+	var items []map[string]any
+	var err error
+	if alert.group != nil {
+		items, err = w.kube.List(ctx, ns, groupSelector(alert.Name, alert.group.hash))
+	} else {
+		items, err = w.alertIncidents(ctx, ns, alert.Name)
+	}
 	if err != nil {
 		return nil, 0, err
 	}
@@ -817,8 +846,18 @@ func (w *Writer) openOrCover(ctx context.Context, ns string, alert Alert, prompt
 	for k, v := range alert.References {
 		labels[k] = v
 	}
-	meta := map[string]any{"name": name, "namespace": ns, "labels": labels}
 	ann := map[string]any{}
+	if alert.group != nil {
+		for k, v := range alert.group.labels() {
+			labels[k] = v
+		}
+		for k, v := range alert.group.annotations() {
+			ann[k] = v
+		}
+		// Two incidents of the same alert and group opened in the same second would share a name.
+		name = IncidentName(alert.Name+"-"+alert.group.hash[:min(len(alert.group.hash), 6)], at)
+	}
+	meta := map[string]any{"name": name, "namespace": ns, "labels": labels}
 	if len(stale) > 0 {
 		ann[AnnotationSupersedesStale] = strings.Join(stale[:min(len(stale), maxSupersedes)], ",")
 	}

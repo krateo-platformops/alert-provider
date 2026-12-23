@@ -110,7 +110,7 @@ func Setup(mgr ctrl.Manager, o Options) error {
 	}
 
 	events := prevent.NewAPIRecorder(recorder)
-	f := &firings{home: o.Namespace, interval: o.Controller.PollInterval, fire: o.Writer.Fire, ctx: o.FiringContext,
+	f := &firings{home: o.Namespace, interval: o.Controller.PollInterval, fire: o.Writer.Fire, fireAggregated: o.Writer.FireAggregated, ctx: o.FiringContext,
 		recoveredAfter: o.Writer.RecoveredAfter(), recovered: func(ctx context.Context, r incident.Recovered) { o.Writer.CloseRecovered(ctx, r) },
 		hdx: o.HyperDX, log: log, last: map[types.UID]time.Time{}, run: func(f func()) { go f() }, events: events}
 	c := &connector{
@@ -1062,6 +1062,9 @@ type firings struct {
 	home     string // the home namespace: the one whose incidents are analysed unconfined
 	interval time.Duration
 	fire     func(context.Context, incident.Alert, incident.Records)
+	// fireAggregated hands the firing of an aggregated Alert with spec.opensIncident to the writer:
+	// no rows, one incident per group in ALERT. nil opens nothing.
+	fireAggregated func(context.Context, incident.Alert)
 	// recovered closes the incidents of an Alert that has been OK for recoveredAfter (see recover);
 	// nil, or a zero recoveredAfter, closes nothing.
 	recovered      func(context.Context, incident.Recovered)
@@ -1138,12 +1141,37 @@ func (f *firings) start(ctx context.Context, a *v1alpha1.Alert, source map[strin
 		Threshold: pyfmt.NumberStr(threshold(a.Spec)), ThresholdType: a.Spec.ThresholdType, Description: a.Spec.Description,
 		Runbook: a.Spec.Runbook, Source: a.Spec.Source,
 	}, Severity: a.Spec.Severity}
+	if a.Aggregated() {
+		// Opted in (the condition is True only then): no rows, so no comparison and no records
+		// query; each group in ALERT is its own incident.
+		if f.fireAggregated == nil {
+			return
+		}
+		alert.Aggregated = aggregatedFiring(a)
+		fireCtx := tracing.Detach(f.ctx, ctx)
+		f.run(func() { f.fireAggregated(fireCtx, alert) })
+		return
+	}
 	hdx, sourceID, group := f.hdx(), hyperdx.ID(source), compare.GroupOf(a.Spec.Source)
 	records := func(ctx context.Context, where string, seconds int) ([]compare.Row, error) {
 		return hdx.RecordCounts(ctx, sourceID, where, seconds, group)
 	}
 	fireCtx := tracing.Detach(f.ctx, ctx)
 	f.run(func() { f.fire(fireCtx, alert, records) })
+}
+
+// aggregatedFiring is what an aggregated Alert's firing carries: its rule and the groups status
+// lists as ALERT (the previous pass's, judged one interval late).
+func aggregatedFiring(a *v1alpha1.Alert) *incident.Aggregated {
+	ag := &incident.Aggregated{Aggregation: a.Spec.Aggregation, GroupBy: a.Spec.GroupBy, Windows: a.Windows(),
+		ThresholdMax: string(a.Spec.ThresholdMax), Truncated: int(a.Status.GroupsTruncated)}
+	if a.Spec.MetricRef != nil {
+		ag.Metric = a.Spec.MetricRef.Name
+	}
+	for _, g := range a.Status.Groups {
+		ag.Groups = append(ag.Groups, incident.Group{Key: g.Group, Value: string(g.Value), Since: g.Since})
+	}
+	return ag
 }
 
 // liveState is the state the HyperDX alert reports, "" when it reports none: an absent state key

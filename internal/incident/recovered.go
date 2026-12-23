@@ -126,6 +126,12 @@ var severityRank = map[string]int{"Critical": 3, "High": 2, "Medium": 1, "Low": 
 // severity, when it has one, is known too and counts for the highest: nothing Critical anywhere.
 func recoverable(incident map[string]any, alertSeverity string) bool {
 	labels, _ := metadata(incident)["labels"].(map[string]any)
+	// An incident of one group of an aggregated alert is never closed here: the alert is OK when no
+	// group breaches, and that includes a group that is gone (a claim deleted), which is not a
+	// recovery. A person closes it.
+	if _, grouped := labels[LabelGroup]; grouped {
+		return false
+	}
 	top := -1
 	for _, s := range []string{str(status(incident), "severity"), str(labels, LabelSeverity)} {
 		r, known := severityRank[s]

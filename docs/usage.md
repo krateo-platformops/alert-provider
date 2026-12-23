@@ -123,7 +123,8 @@ spec:
 - The window is `interval`, at most `1d`: HyperDX evaluates an alert over its interval, so a
   budget over a longer period is expressed per day.
 - The count rules under `threshold` do not apply: a metric's value can be anything.
-- A metric firing opens no Incident (incidents read log records); its `status.state` is `ALERT`
+- A metric firing opens no Incident unless `spec.opensIncident` is set (see
+  [A metric that opens incidents](#a-metric-that-opens-incidents)); its `status.state` is `ALERT`
   and HyperDX notifies through the webhook. Its `status.type` is `Metric`, and its
   `OpensIncidents` condition is `False` with reason `AggregatedValue`.
 - `groupBy` evaluates one series per group, e.g. per container, so a healthy series cannot mask
@@ -131,6 +132,49 @@ spec:
   that are ALERT are listed in `status.groups` (see [the readiness example](../examples/alerts/README.md#alerting-per-container)).
   It groups a gauge, or a sum with any aggregation but `increase`. Grouped `increase` and grouped
   histograms are refused for now (see [Grouped alerts](overview.md#grouped-alerts)).
+
+## A metric that opens incidents
+
+An Alert that compares an aggregated value (a metric, or a value read from log rows) opens no
+incident by default: there are no rows to compare or to root-cause. For a condition that needs a
+person (a disk filling, a volume almost full, a relay that drops records), set
+`spec.opensIncident: true`:
+
+```yaml
+spec:
+  metricRef: {name: volume-used-percent}
+  aggregation: min
+  groupBy: [k8s.namespace.name, k8s.persistentvolumeclaim.name]
+  interval: 15m
+  threshold: 90
+  thresholdType: above
+  opensIncident: true
+  runbook: |
+    Which claim is it, what writes to it, can it be expanded?
+```
+
+- The field is false by default and only for an Alert that compares an aggregated value; the CRD
+  refuses it on one that counts rows (those always open incidents). `OpensIncidents` is then `True`
+  with reason `AggregatedEvidence`, and `Paused` and `MaintenanceWindow` apply as for any alert.
+- One incident per Alert **and group** (`groupBy`; one for an ungrouped Alert). The incident carries the
+  label `observability.krateo.io/alert-group`, the first 16 hex digits of a SHA-256 of the group (a label
+  value holds 63 characters), and the readable group, `key=value, key=value`, in the annotation
+  `observability.krateo.io/group`. The group is read from `status.groups` (see
+  [Grouped alerts](overview.md#grouped-alerts)), which lists at most 50 groups and is one interval late.
+- A second claim that fills opens its own incident; the first never hides it. An open incident of
+  the group that is not stale (`incidentCoverWindow`) covers the firing; one that nobody has
+  covered for the window is stale and a new one supersedes it. One a person closed does not
+  cover: the next firing opens a new incident.
+- A group that disappears (a claim deleted) is not a recovery and closes nothing. Incidents of a
+  group are never closed by `recoveredAfter`; a person closes them.
+- At most 20 new incidents open per Alert and pass. A pass that has more groups in ALERT logs
+  `[incident] alert <ns>/<name>: N groups in ALERT, K new incidents opened in this pass, the limit is
+  20: M groups wait for the next pass` and the rest follow in the next passes: 200 claims do not
+  become 200 incidents at once. A grouped Alert in ALERT while `status.groups` is still empty (the
+  first pass) opens nothing and retries.
+- The incident has no rows. Its prompt names the rule (the aggregation, the metric, the window, the
+  threshold), the group and its latest value and when it started, then the runbook. Without an
+  analysis agent, the incident opens for a person and the runbook is the guide.
 
 ## A silent analysis is bounded
 

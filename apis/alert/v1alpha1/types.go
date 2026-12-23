@@ -83,7 +83,11 @@ const (
 
 	ReasonCountsRecords   prv1.ConditionReason = "CountsRecords"
 	ReasonAggregatedValue prv1.ConditionReason = "AggregatedValue"
-	ReasonPaused          prv1.ConditionReason = "Paused"
+
+	// ReasonAggregatedEvidence: the Alert compares an aggregated value and spec.opensIncident is
+	// set, so a firing opens an incident per group whose evidence is the rule and the group's value.
+	ReasonAggregatedEvidence prv1.ConditionReason = "AggregatedEvidence"
+	ReasonPaused             prv1.ConditionReason = "Paused"
 	// ReasonMaintenanceWindow: a MaintenanceWindow explains the firing, see Alert.OpensIncidents.
 	ReasonMaintenanceWindow prv1.ConditionReason = "MaintenanceWindow"
 	// ReasonWarmingUp: an absence alert (Alert.Absence) has not yet had one full evaluation span
@@ -246,6 +250,16 @@ type AlertSpec struct {
 	// +kubebuilder:validation:Enum=Suppress;Ignore
 	// +optional
 	MaintenancePolicy string `json:"maintenancePolicy,omitempty"`
+
+	// OpensIncident makes an Alert that compares an aggregated value (a metric, or a value read
+	// from log rows) open incidents, one per group (spec.groupBy; one for an ungrouped Alert),
+	// with its rule, the group and its value as the evidence in place of rows. False, and when
+	// unset, keeps the behaviour of every aggregated Alert before it existed: the firing is only
+	// the ALERT state on the Alert and the HyperDX notification (OpensIncidents reason
+	// AggregatedValue). Refused at admission on an Alert with no aggregation, because a counting
+	// Alert always opens incidents.
+	// +optional
+	OpensIncident bool `json:"opensIncident,omitempty"`
 }
 
 // MaxGroups caps status.groups: the groups past it are counted in status.groupsTruncated.
@@ -505,9 +519,9 @@ func (mg *Alert) AlertType() string {
 func (mg *Alert) OpensIncidents(home string, now time.Time, windows []MaintenanceWindow) prv1.Condition {
 	c := prv1.Condition{Type: TypeOpensIncidents, Status: metav1.ConditionFalse, LastTransitionTime: metav1.Now()}
 	switch {
-	case mg.Aggregated():
+	case mg.Aggregated() && !mg.Spec.OpensIncident:
 		c.Reason = ReasonAggregatedValue
-		c.Message = "It compares an aggregated value; only an alert that counts log lines or spans opens incidents."
+		c.Message = "It compares an aggregated value; only an alert that counts log lines or spans opens incidents, unless spec.opensIncident is set."
 	case mg.Paused():
 		c.Reason = ReasonPaused
 		c.Message = "Paused (" + AnnotationPaused + "): its firings are skipped until the annotation is removed."
@@ -521,6 +535,12 @@ func (mg *Alert) OpensIncidents(home string, now time.Time, windows []Maintenanc
 			"until one full evaluation span (interval x consecutiveWindows) plus one more interval has passed since it was first synced, " +
 			"so that HyperDX has judged a window that began after the sync; " +
 			"a firing meanwhile is still shown in status.state"
+	case mg.Aggregated():
+		c.Status, c.Reason = metav1.ConditionTrue, ReasonAggregatedEvidence
+		c.Message = "A firing opens an incident for each group that is in ALERT (one for an ungrouped Alert), with the rule, the group and its value as the evidence: it has no rows."
+		if mg.Namespace != home {
+			c.Message = "A firing opens an incident in " + mg.Namespace + " for each group that is in ALERT, with the rule, the group and its value as the evidence, and only from that namespace."
+		}
 	default:
 		c.Status, c.Reason = metav1.ConditionTrue, ReasonCountsRecords
 		records := "log lines"

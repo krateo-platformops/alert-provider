@@ -221,6 +221,19 @@ func TestEnvtestTheMaintenanceWindowAgainstARealAPIServer(t *testing.T) {
 	if a.Spec.MaintenancePolicy != v1alpha1.MaintenanceIgnore {
 		t.Errorf("maintenancePolicy %q was not kept", a.Spec.MaintenancePolicy)
 	}
+	// opensIncident: only for an Alert that compares an aggregated value, and a sparse spec still
+	// admits it (the rule uses has()).
+	if err := direct.Create(ctx, &v1alpha1.Alert{ObjectMeta: metav1.ObjectMeta{Name: "opens-count", Namespace: "default"},
+		Spec: v1alpha1.AlertSpec{Where: "x", Interval: "5m", Threshold: "1", OpensIncident: true}}); err == nil || !strings.Contains(err.Error(), "opensIncident") {
+		t.Errorf("opensIncident on an Alert that counts rows: %v", err)
+	}
+	opens := &v1alpha1.Alert{ObjectMeta: metav1.ObjectMeta{Name: "opens-metric", Namespace: "default"},
+		Spec: v1alpha1.AlertSpec{MetricRef: &v1alpha1.MetricRef{Name: "m"}, Aggregation: v1alpha1.AggregationMin, Interval: "5m", Threshold: "1", OpensIncident: true}}
+	if err := direct.Create(ctx, opens); err != nil {
+		t.Errorf("opensIncident on a metric Alert: %v", err)
+	} else if !opens.Spec.OpensIncident {
+		t.Error("opensIncident was not kept")
+	}
 	b := &v1alpha1.Alert{ObjectMeta: metav1.ObjectMeta{Name: "b", Namespace: "default"}, Spec: v1alpha1.AlertSpec{Where: "x", Interval: "5m", Threshold: "1"}}
 	if err := direct.Create(ctx, b); err != nil {
 		t.Fatal(err)

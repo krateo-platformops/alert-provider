@@ -27,6 +27,8 @@ var (
 	logValue   = AlertSpec{Value: "toFloat64OrZero(Body)", Aggregation: AggregationSum}
 	traceValue = AlertSpec{Source: SourceTraces, Where: "ServiceName = 'snowplow'", Value: "Duration / 1e6", Aggregation: AggregationP95}
 	paused     = map[string]string{AnnotationPaused: "true"}
+	// metricOpens is a metric Alert whose firings open incidents, one per group.
+	metricOpens = AlertSpec{MetricRef: &MetricRef{Name: "volume-used-percent"}, Aggregation: AggregationMin, OpensIncident: true}
 )
 
 func TestTheTypeFollowsTheSpec(t *testing.T) {
@@ -66,6 +68,12 @@ func TestOpensIncidentsNamesTheFirstReasonThatHolds(t *testing.T) {
 		{"tenant log count says its analysis is confined", "team-a", logCount, nil, metav1.ConditionTrue, ReasonCountsRecords, "only from that namespace"},
 		{"paused tenant metric", "team-a", metric, paused, metav1.ConditionFalse, ReasonAggregatedValue, "aggregated value"},
 		{"paused tenant log count", "team-a", logCount, paused, metav1.ConditionFalse, ReasonPaused, "krateo.io/paused"},
+		{"metric that opens incidents", home, metricOpens, nil, metav1.ConditionTrue, ReasonAggregatedEvidence, "for each group"},
+		{"log value that opens incidents", home, AlertSpec{Value: "toFloat64OrZero(Body)", Aggregation: AggregationSum, OpensIncident: true}, nil, metav1.ConditionTrue, ReasonAggregatedEvidence, "no rows"},
+		{"paused metric that opens incidents", home, metricOpens, paused, metav1.ConditionFalse, ReasonPaused, "krateo.io/paused"},
+		{"tenant metric that opens incidents", "team-a", metricOpens, nil, metav1.ConditionTrue, ReasonAggregatedEvidence, "in team-a"},
+		{"opensIncident false is as before", home, AlertSpec{MetricRef: metric.MetricRef, Aggregation: AggregationMin, OpensIncident: false}, nil, metav1.ConditionFalse, ReasonAggregatedValue, "spec.opensIncident"},
+		{"a count with the field set is as before", home, AlertSpec{Where: "x", OpensIncident: true}, nil, metav1.ConditionTrue, ReasonCountsRecords, "from the log lines"},
 		{"not paused by another value", home, logCount, map[string]string{AnnotationPaused: "false"}, metav1.ConditionTrue, ReasonCountsRecords, ""},
 	} {
 		got := specAlert(c.namespace, c.spec, c.annotations).OpensIncidents(home, time.Time{}, nil)
