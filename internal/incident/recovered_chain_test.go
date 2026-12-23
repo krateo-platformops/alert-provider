@@ -120,7 +120,7 @@ func TestRecoveredSeveralAtOnceAreClosedWithinTwoPasses(t *testing.T) {
 	got += pass() // pass 3
 	eq(t, "the other two within the next two passes", got, 2)
 	for _, n := range names {
-		eq(t, n+" closed", stateOf(c, n+"-i"), "Closed")
+		eq(t, n+" closed (one patch)", len(c.kube.objectPatches(n+"-i")), 1)
 	}
 }
 
@@ -131,13 +131,14 @@ func TestRecoveredWrongFirstCloseIsSeenInTheNextPass(t *testing.T) {
 	c, _ := recoveredCase(t)
 	cur := t0
 	c.w.now = func() time.Time { return cur }
-	c.kube.recordsReason = false
+	c.kube.noController = true // the resolution is written a moment after the close
 	for _, n := range []string{"a", "b", "c"} {
 		c.seedOpenFor(n, n+"-i")
 	}
 	for _, n := range []string{"a", "b", "c"} {
 		c.w.CloseRecovered(context.Background(), rec(n))
 	}
+	c.writeResolution("a-i", "user")
 	eq(t, "no error line yet", c.errorLines(), 0)
 	cur = cur.Add(time.Minute)
 	c.w.CloseRecovered(context.Background(), rec("b"))
