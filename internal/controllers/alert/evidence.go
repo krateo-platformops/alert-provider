@@ -113,6 +113,15 @@ func newEvidenceQuery(read bucketReader, a *v1alpha1.Alert, source map[string]an
 // the newest complete piece before at less evidenceLag has data. A piece with none, a read that
 // fails and a timeout are an error that says which: the incident stays open.
 func (q *evidenceQuery) check(ctx context.Context, from, at time.Time) error {
+	return q.checkSince(ctx, from, at, time.Time{})
+}
+
+// checkSince is check, and when since is not zero (the instant the Alert turned OK) it also needs at
+// least ONE complete piece that begins at or after since to have data, whatever the recovery time is:
+// a recoveredAfter shorter than one piece plus the lag would otherwise be judged only on pieces from
+// before the recovery, which a collector that stopped meanwhile still fills. A short recoveredAfter
+// then simply waits about one piece and the lag longer.
+func (q *evidenceQuery) checkSince(ctx context.Context, from, at, since time.Time) error {
 	if q == nil || q.read == nil || q.source == nil {
 		return fmt.Errorf("no source to read the evidence from")
 	}
@@ -134,12 +143,20 @@ func (q *evidenceQuery) check(ctx context.Context, from, at time.Time) error {
 	if q.metric {
 		what = "points of " + q.sel.MetricName
 	}
+	after := since.IsZero()
 	for i := 0; i < n; i++ {
 		s := start.Add(time.Duration(i) * q.piece)
 		b, ok := have[s]
 		if !ok || !b.Has || (!q.metric && b.Value <= 0) {
 			return fmt.Errorf("no %s from %s to %s", what, s.Format(time.RFC3339), s.Add(q.piece).Format(time.RFC3339))
 		}
+		if !s.Before(since) {
+			after = true
+		}
+	}
+	if !after {
+		return fmt.Errorf("no complete %s piece has begun since the alert turned OK at %s yet (the newest judged one began %s)",
+			q.piece, since.UTC().Format(time.RFC3339), start.Add(time.Duration(n-1)*q.piece).Format(time.RFC3339))
 	}
 	return nil
 }

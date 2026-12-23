@@ -49,6 +49,11 @@ const LimitText = "[incident] alert %s: %d groups in ALERT, %d new incidents ope
 // no group yet (they are judged one interval late): nothing opens, the next pass retries.
 const NoGroupsText = "[incident] alert %s: in ALERT, but status.groups lists no group yet (they are judged one interval late); the next pass retries"
 
+// TruncatedText is the log line, fixed, for an alert in ALERT with more groups than status.groups lists:
+// the alert, the groups in ALERT, the ones listed, the ones left out, and the limit (v1alpha1.MaxGroups).
+// A group left out gets no incident: at most that many groups of an alert do.
+const TruncatedText = "[incident] alert %s: %d groups in ALERT, status.groups lists %d: %d groups get no incident (at most %d groups of an alert do)"
+
 // FiringGroup is one group of an aggregated alert that is in ALERT.
 type FiringGroup struct {
 	// Key is the group's value of each groupBy key; nil for an alert with no groupBy.
@@ -286,7 +291,7 @@ func (w *Writer) FireAggregated(ctx context.Context, alert Alert) {
 		log.Info(fmt.Sprintf(LimitText, key, len(groups), opened, limit, waiting))
 	}
 	if ag.Truncated > 0 {
-		log.Info(fmt.Sprintf("[incident] alert %s: %d groups past the %d status.groups lists are not handled", key, ag.Truncated, len(groups)))
+		log.Info(fmt.Sprintf(TruncatedText, key, len(groups)+ag.Truncated, len(groups), ag.Truncated, len(groups)))
 	}
 }
 

@@ -281,3 +281,36 @@ func TestTheRestFollowsInTheNextPassesWithoutDuplicates(t *testing.T) {
 	}
 	eq(t, "distinct groups", len(seen), 45)
 }
+
+// Never two open incidents for the same alert and group, also after the cover window: the open one
+// covers however long ago it was last covered, and is stamped.
+func TestAnOpenGroupIncidentCoversAfterTheCoverWindow(t *testing.T) {
+	c := newCaseNoAgent(t)
+	c.w.cfg.CoverWindow = 24 * time.Hour
+	t0 := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	now := t0
+	c.w.now = func() time.Time { return now }
+	g := claim("a", "data-0")
+	c.fireAgg(aggAlert(0, g))
+	eq(t, "incidents", c.kube.count(), 1)
+	now = t0.Add(3 * 24 * time.Hour) // quiet for three days, longer than the window
+	c.fireAgg(aggAlert(0, g))
+	eq(t, "incidents after the window", c.kube.count(), 1)
+	inc := c.kube.only(ns)
+	eq(t, "covered at", annotations(inc)[AnnotationLastCoveredAt], now.Format(time.RFC3339))
+	eq(t, "superseded nothing", annotations(inc)[AnnotationSupersedesStale], nil)
+}
+
+func TestMoreGroupsThanStatusListsIsSaidWithBothNumbers(t *testing.T) {
+	c := newCaseNoAgent(t)
+	a := aggAlert(0, claim("a", "data-0"))
+	a.Aggregated.Truncated = 7
+	c.fireAgg(a)
+	want := fmt.Sprintf(TruncatedText, ns+"/"+alertName, 8, 1, 7, 1)
+	for _, l := range c.log.lines {
+		if l == want {
+			return
+		}
+	}
+	t.Fatalf("the log lacks %q:\n%s", want, strings.Join(c.log.lines, "\n"))
+}

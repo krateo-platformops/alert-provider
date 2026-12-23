@@ -161,10 +161,15 @@ spec:
   value holds 63 characters), and the readable group, `key=value, key=value`, in the annotation
   `observability.krateo.io/group`. The group is read from `status.groups` (see
   [Grouped alerts](overview.md#grouped-alerts)), which lists at most 50 groups and is one interval late.
-- A second claim that fills opens its own incident; the first never hides it. An open incident of
-  the group that is not stale (`incidentCoverWindow`) covers the firing; one that nobody has
-  covered for the window is stale and a new one supersedes it. One a person closed does not
-  cover: the next firing opens a new incident.
+  **At most 50 groups of an alert get an incident**: when more are in ALERT, each pass logs
+  `[incident] alert <ns>/<name>: N groups in ALERT, status.groups lists 50: M groups get no incident
+  (at most 50 groups of an alert do)`.
+- A second claim that fills opens its own incident; the first never hides it. The open incident of a
+  group always covers a new firing of it, however long ago it was last covered: the cover window
+  (`incidentCoverWindow`, default 24h) does NOT apply to group incidents, because nothing here closes
+  them, and a new incident beside an open one would give two open incidents for the same alert and
+  group. So there is never more than one open incident per alert and group; the cover time is
+  stamped on it at each firing. One a person closed does not cover: the next firing opens a new one.
 - A group that disappears (a claim deleted) is not a recovery and closes nothing. Incidents of a
   group are never closed by `recoveredAfter`; a person closes them.
 - At most 20 new incidents open per Alert and pass. A pass that has more groups in ALERT logs

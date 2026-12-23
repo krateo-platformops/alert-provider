@@ -600,21 +600,19 @@ func (w *Writer) pick(ctx context.Context, alert Alert, ns string, items []map[s
 	}
 	if alert.group != nil {
 		// An aggregated alert has no rows to compare, and items are only this group's: the newest
-		// open incident that is not stale covers the firing, whatever its state (one still
-		// Analyzing has no analysis to compare either). The stale ones are what a new incident
-		// supersedes. A Resolved one within the grace covers a firing that comes back.
-		var stale []string
-		for _, i := range open {
-			if w.stale(i, at) {
-				stale = append(stale, str(metadata(i), "name"))
-				continue
-			}
-			return i, stale, nil
+		// open incident covers the firing, whatever its state (one still Analyzing has no analysis to
+		// compare either) and however long ago it was last covered. Group incidents are never closed
+		// by this provider, so a stale one that did not cover would leave TWO open incidents for the
+		// same alert and group; one open incident per alert and group is the rule, and the cover
+		// window (see stale) does not apply to them. A Resolved one within the grace covers a
+		// firing that comes back.
+		if len(open) > 0 {
+			return open[0], nil, nil
 		}
 		if latest := newest(items); latest != nil && resolvedWithin(latest, at, grace) {
-			return latest, stale, nil
+			return latest, nil, nil
 		}
-		return nil, stale, nil
+		return nil, nil, nil
 	}
 	var noVerdict error
 	var candidates []map[string]any

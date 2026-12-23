@@ -494,6 +494,7 @@ An incident closes only when ALL of these hold; any other is left as it is:
 - Data arrived. An alert that reads OK may be one nobody is measuring: when collection stops, an
   `above` rule reads the empty window as 0. So, only once there is an incident that could close,
   the provider asks HyperDX whether every piece of the judged window and the recovery time has data.
+  Whatever `recoveredAfter` says, at least ONE complete piece that begins at or after `stateSince` must have data before anything closes (a collector that stopped just after the alert turned OK still fills the pieces from before it), so a `recoveredAfter` shorter than a piece plus the two-minute lag simply takes about that long.
   The window begins at the LATER of one evaluation span (interval times `consecutiveWindows`)
   before `stateSince` rounded down to the interval (HyperDX judges aligned windows), and two spans before the recovery time (`recoveredAfter` at most) ending now:
   an alert OK for three days is judged at its last evaluation over the span before it, which can

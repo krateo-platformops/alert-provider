@@ -316,3 +316,28 @@ func TestAMetricAlertWithEvidenceWhereIsRefused(t *testing.T) {
 	}
 	eq(t, "nothing pushed", len(h.api.All("alerts")), 0)
 }
+
+// A short recoveredAfter must not be judged only on pieces from before the recovery: the Alert turned
+// OK at 12:06, the pass is at 12:08:30, the newest complete piece is 12:00-12:05 (it holds rows from
+// before a collector stopped at 12:03). Nothing closes until a piece that begins at or after 12:06
+// has data; with the platform's 1h the same moment reads differently, since the recovery began long ago.
+func TestEvidenceNeedsAPieceAfterTheRecovery(t *testing.T) {
+	a := logAlert()
+	a.Spec.Interval = "5m"
+	end := time.Date(2026, 12, 22, 12, 5, 0, 0, time.UTC)
+	at := time.Date(2026, 12, 22, 12, 8, 30, 0, time.UTC)
+	f := &fakeBuckets{buckets: pieces(end.Add(-time.Hour), end, 5*time.Minute, 3)}
+	q := newEvidenceQuery(f, a, map[string]any{"id": "s"}, hyperdx.CountSelect(""))
+	since := time.Date(2026, 12, 22, 12, 6, 0, 0, time.UTC)
+	if err := q.checkSince(context.Background(), end.Add(-time.Hour), at, since); err == nil || !strings.Contains(err.Error(), "no complete") {
+		t.Fatalf("recovered 2.5 minutes ago, pieces only from before it: %v", err)
+	}
+	// the same pieces, an Alert that has been OK since 11:00: the 12:00 piece begins after it
+	if err := q.checkSince(context.Background(), end.Add(-time.Hour), at, time.Date(2026, 12, 22, 11, 0, 0, 0, time.UTC)); err != nil {
+		t.Fatalf("OK for over an hour: %v", err)
+	}
+	// and without a since (the older callers) nothing changes
+	if err := q.check(context.Background(), end.Add(-time.Hour), at); err != nil {
+		t.Fatal(err)
+	}
+}
