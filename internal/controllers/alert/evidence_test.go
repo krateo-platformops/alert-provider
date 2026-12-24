@@ -368,7 +368,7 @@ func timeline(t *testing.T, since, after time.Duration, dataAt func(time.Duratio
 	return -1
 }
 
-// acmp's condition with the real recoveredAfter 1h, and the short one, with the test clock.
+// The recovery condition with the real recoveredAfter 1h, and the short one, with the test clock.
 func TestEvidenceTimelines(t *testing.T) {
 	const h, m = time.Hour, time.Minute
 	// the collector stops at 0 and the alert reads OK from 10 min (an empty window); three hours of
