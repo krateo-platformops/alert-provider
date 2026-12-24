@@ -165,7 +165,10 @@ spec:
                   enum: [avg, max, min, sum, p95, increase]
                   description: >
                     How the points over the interval become the value compared with the threshold:
-                    the metric's (metricRef), or value's per log row. 'increase' is a counter's (a
+                    the metric's (metricRef), or value's per log row. For a gauge, each series counts
+                    with its last sample in the interval and avg, max, min, sum and p95 combine the
+                    series that share a group; a peak or a dip inside one interval is not seen.
+                    'increase' is a counter's (a
                     sum metric's) increase over the interval, with counter resets clamped so a
                     restart neither spikes nor goes negative; it is metric-only and refused on any
                     other metric type.

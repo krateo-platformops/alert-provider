@@ -157,7 +157,7 @@ lets a healthy one mask an unhealthy one (`max` of a readiness gauge is 1 while 
 - `spec.consecutiveWindows` (1 to 60, 1 when omitted) is pushed as HyperDX's
   `numConsecutiveWindows`, on any Alert; HyperDX counts it per group.
 
-HyperDX's semantics, as of 2.35.0:
+HyperDX's semantics, read in the source of 2.35.0 and measured again on 2.46.0 (24 December, 140 of 140 silent cells gave no row):
 
 - A gauge's value in one interval is each series' last sample in it; `aggregation` then combines the
   series that share a group. With a key that identifies one series (a container), `max` and `min`
@@ -199,6 +199,7 @@ One `Alert` CR is one HyperDX alert and its own incidents, keyed on the CR's nam
   notification and `{{eventId}}` a hash of the alert, channel and group; HyperDX escapes body and
   title into the JSON string. The reconciler updates an existing webhook whose body differs in
   place (PUT, same id), so an install converges without recreating any alert.
+- HyperDX sends to private addresses only when the host is on `WEBHOOK_HOSTNAME_ALLOWLIST`; without it the notification to this provider is refused (a WEBHOOK_ERROR on the alert and an ERROR history row after a firing). The provider reads the polled state, never HyperDX's history rows, so no firing is lost, but the log line below does not appear.
 - The provider only logs a notification, one line, e.g. `[webhook] '🚨 sre-pod-not-ready' ALERT
   group="k8s.namespace.name:<ns>, k8s.pod.name:<pod>, k8s.container.name:<c>" eventId=<hash>: the
   reconciler evaluates it on its next pass` (each `<key>:<value>`, the key being the tile's alias). Of
@@ -674,6 +675,18 @@ holds the downtime, a firing is the downtime's.
   above 1, which evaluates over several, can open an incident a little early. A long-interval Alert
   with a window every night never opens one, by design. Undeclared downtime is not detected and is
   never suppressed.
+
+## Alerts HyperDX cannot evaluate
+
+HyperDX evaluates an Alert by querying ClickHouse. When the query fails it does not touch the alert's state: the state stays what it was, the failure is recorded as `executionErrors` on the alert (type, time, message) and as an ERROR history row, and the failed windows are evaluated again once the database answers. So an Alert that reads OK during such an outage may not have been looked at, and nothing that is itself a HyperDX alert over ClickHouse rows can say so.
+
+The provider reads the type and the time of those errors in the list it already fetches each pass (never the message, which quotes the database's text):
+
+- The condition `Evaluating` on every Alert is False, reason `QueryFailing`, while there is a QUERY_ERROR or QUERY_TIMEOUT newer than two of the Alert's intervals (at least 5 minutes). It is True otherwise. It is Unknown, reason `NotReported`, when the response carries no `executionErrors` field at all (an older HyperDX): nothing is known, the Alert is not counted as failing, and a recovery is not blocked by it. It is Unknown, reason `HyperDXUnreachable`, when the pass could not reach HyperDX (network, timeout, a 5xx): then no Alert can read its own errors, so such an Alert counts as unevaluated for the incident below. A rate-limit refusal (the pass is deferred and the last reading stays) and a refused call (a 4xx, a refused access key) are not counted; the refused key has no message of its own beyond the pass's error.
+- A recovery (`recoveredAfter`) needs `Evaluating` not False, so a blind time cannot close an incident.
+- When more than half of the Alerts seen, and at least `config.notEvaluatingMinAlerts`, are False for `config.notEvaluatingAfter`, on a first pass and a later one that long after it, the provider opens one incident, `hyperdx-not-evaluating` (label `observability.krateo.io/platform`, severity Critical, analysed by a person: the agent would need ClickHouse too). It is written from Kubernetes alone. Its `spec.alertRef` is required and incident-provider closes an incident whose Alert does not exist after its alert-gone grace, so it names one of the Alerts that read as not evaluated (a real one); it carries no `observability.krateo.io/alert` label, which the writer reads as "this Alert's own incident". If it is closed from outside while most Alerts are still blind, the next pass opens it again. One that was created without its status (the write failed) gets the status on the next pass. It closes by itself after two passes, at least half a poll interval apart, with most Alerts evaluated; after a restart those passes count once `config.notEvaluatingMinAlerts` Alerts have been seen again, or a full poll interval has passed since the start. An Alert that a declared maintenance window explains is not counted as failing but stays in the total, so a majority has to be unexplained. The delay is longer than a planned update that restarts the database; `"0"` turns the incident off and keeps the condition. A restart of the provider forgets how long it has been blind and waits again; it finds an open incident by its label, so it never opens a second, and closes it once most Alerts are evaluated.
+- Measured (HyperDX 2.46.0, a test): with the database stopped for 5 minutes the alerts kept their OK state, each recorded one QUERY_TIMEOUT about 2.5 minutes after the stop and one about every 2 minutes after that, and the list was empty again within 25 seconds of the database answering; so the five-minute window covers the gap between two retries, and `Evaluating` goes back to True without waiting.
+- Not covered: a HyperDX whose scheduler stopped with no error recorded. Nothing in the list says when an alert was last evaluated, so that case needs a canary Alert and a way to read its history; it is left open.
 
 ## Alert status
 

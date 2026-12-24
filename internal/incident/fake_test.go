@@ -36,6 +36,8 @@ type fakeKube struct {
 	// fail, when set, fails every call; failPatch every object patch.
 	fail      error
 	failPatch error
+	// failStatus fails every status patch (Create and the other calls work).
+	failStatus error
 	// lostAnswer, when set, is returned by the next object patch AFTER it was applied (the call
 	// reached the apiserver and the answer was lost); it is cleared by use.
 	lostAnswer error
@@ -234,6 +236,9 @@ func (f *fakeKube) PatchStatus(_ context.Context, ns, name string, patch map[str
 	f.record("PATCH", ns, name, patch)
 	if f.fail != nil {
 		return f.fail
+	}
+	if f.failStatus != nil {
+		return f.failStatus
 	}
 	obj, ok := f.incidents[ns+"/"+name]
 	if !ok {

@@ -166,6 +166,20 @@
           "description": "Go duration (e.g. 30m, 2h) that bounds one analysis call. A call past it is cancelled and is a transient failure (\"timed out after <d>\"), retried analysisRetries times; then the incident is closed as a failed analysis and the slot is freed. \"0\" disables the bound.",
           "default": "30m"
         },
+        "notEvaluatingAfter": {
+          "type": "string",
+          "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$",
+          "title": "Platform incident delay",
+          "description": "Go duration (at least 5m, \"0\" = off) most Alerts must read as not evaluated (HyperDX's last database query for them failed) before the platform incident hyperdx-not-evaluating opens. Longer than a planned update that restarts the database.",
+          "default": "15m"
+        },
+        "notEvaluatingMinAlerts": {
+          "type": "integer",
+          "minimum": 1,
+          "title": "Platform incident: fewest Alerts",
+          "description": "The platform incident needs more than half of the Alerts it has seen, and at least this many.",
+          "default": 3
+        },
         "authnUrl": {
           "type": "string",
           "title": "authn base URL (intra-service auth)",
