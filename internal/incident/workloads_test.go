@@ -17,17 +17,6 @@ func (c *writerCase) seededAbout(name, cause, workloads string) {
 	}
 }
 
-func (c *writerCase) logged(part string) bool {
-	c.log.mu.Lock()
-	defer c.log.mu.Unlock()
-	for _, l := range c.log.lines {
-		if strings.Contains(l, part) {
-			return true
-		}
-	}
-	return false
-}
-
 // The incident a firing opens says which workloads its records are about, in the order of the records.
 func TestTheOpeningFiringStampsTheWorkloads(t *testing.T) {
 	c := newCase(t)
