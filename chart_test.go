@@ -287,3 +287,30 @@ func TestTheDeploymentRecreatesRatherThanRolls(t *testing.T) {
 		t.Fatalf("replicas = %v, want 1", dep.Spec.Replicas)
 	}
 }
+
+// The platform incident's two knobs reach the Deployment at their defaults and as set.
+// MUTATION: dropping NOT_EVALUATING_AFTER from the Deployment, or changing a default, fails this.
+func TestThePlatformIncidentKnobsReachTheDeployment(t *testing.T) {
+	for _, c := range []struct {
+		set  []string
+		want map[string]string
+	}{
+		{nil, map[string]string{"NOT_EVALUATING_AFTER": "15m", "NOT_EVALUATING_MIN_ALERTS": "3"}},
+		{[]string{"--set", "config.notEvaluatingAfter=30m,config.notEvaluatingMinAlerts=5"},
+			map[string]string{"NOT_EVALUATING_AFTER": "30m", "NOT_EVALUATING_MIN_ALERTS": "5"}},
+		{[]string{"--set-string", "config.notEvaluatingAfter=0"}, map[string]string{"NOT_EVALUATING_AFTER": "0", "NOT_EVALUATING_MIN_ALERTS": "3"}},
+	} {
+		dep, _ := render(t, c.set...)
+		got := map[string]string{}
+		for _, e := range dep.Spec.Template.Spec.Containers[0].Env {
+			if _, ok := c.want[e.Name]; ok {
+				got[e.Name] = e.Value
+			}
+		}
+		for k, v := range c.want {
+			if got[k] != v {
+				t.Errorf("%v: %s = %q, want %q", c.set, k, got[k], v)
+			}
+		}
+	}
+}

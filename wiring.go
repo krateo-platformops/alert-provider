@@ -36,6 +36,8 @@ type controllerSet struct {
 	// answer). Without it no window is read, every Alert says so, and a watcher restarts the
 	// process when the kind appears.
 	Windows bool
+	// Evaluating are the rules of the platform incident (NOT_EVALUATING_AFTER); After zero leaves only the condition.
+	Evaluating alert.EvaluatingOptions
 	// KindCheck is how often the watcher asks again for the kind while it is not served.
 	KindCheck time.Duration
 	Log       logging.Logger
@@ -75,6 +77,7 @@ func setupControllers(ctx context.Context, mgr ctrl.Manager, c controllerSet) er
 			Writer:        c.Writer,
 			FiringContext: ctx,
 			Windows:       c.Windows,
+			Evaluating:    c.Evaluating,
 		}); err != nil {
 			return fmt.Errorf("cannot set up the Alert controller: %w", err)
 		}

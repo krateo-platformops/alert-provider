@@ -675,6 +675,17 @@ holds the downtime, a firing is the downtime's.
   with a window every night never opens one, by design. Undeclared downtime is not detected and is
   never suppressed.
 
+## Alerts HyperDX cannot evaluate
+
+HyperDX evaluates an Alert by querying ClickHouse. When the query fails it does not touch the alert's state: the state stays what it was, the failure is recorded as `executionErrors` on the alert (type, time, message) and as an ERROR history row, and the failed windows are evaluated again once the database answers. So an Alert that reads OK during such an outage may not have been looked at, and nothing that is itself a HyperDX alert over ClickHouse rows can say so.
+
+The provider reads the type and the time of those errors in the list it already fetches each pass (never the message, which quotes the database's text):
+
+- The condition `Evaluating` on every Alert is False, reason `QueryFailing`, while there is a QUERY_ERROR or QUERY_TIMEOUT newer than two of the Alert's intervals (at least 5 minutes). It is True otherwise, also for a HyperDX that sends no `executionErrors`.
+- A recovery (`recoveredAfter`) needs `Evaluating` not False, so a blind time cannot close an incident.
+- When more than half of the Alerts seen, and at least `config.notEvaluatingMinAlerts`, are False for `config.notEvaluatingAfter`, on a first pass and a later one that long after it, the provider opens one incident, `hyperdx-not-evaluating` (label `observability.krateo.io/platform`, severity Critical, analysed by a person: the agent would need ClickHouse too). It is written from Kubernetes alone. It closes by itself after two passes, at least half a poll interval apart, with most Alerts evaluated. An Alert that a declared maintenance window explains is not counted as failing but stays in the total, so a majority has to be unexplained. The delay is longer than a planned update that restarts the database; `"0"` turns the incident off and keeps the condition. A restart of the provider forgets how long it has been blind and waits again; it finds an open incident by its label, so it never opens a second, and closes it once most Alerts are evaluated.
+- Not covered: a HyperDX whose scheduler stopped with no error recorded. Nothing in the list says when an alert was last evaluated, so that case needs a canary Alert and a way to read its history; it is left open.
+
 ## Alert status
 
 The reconciler mirrors the HyperDX alert's `state` onto `status.state` every cycle, and writes

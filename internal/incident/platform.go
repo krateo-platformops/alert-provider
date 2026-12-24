@@ -1,0 +1,108 @@
+package incident
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/krateo-platformops/provider-runtime/pkg/logging"
+
+	"github.com/krateo-platformops/alert-provider/internal/pyfmt"
+)
+
+// The platform incident says that the Alerts are not being evaluated: HyperDX cannot run its queries, so nothing is
+// watched while it lasts. It is written from Kubernetes alone (no ClickHouse, no HyperDX call) and no model analyses
+// it: the analysis agent would need ClickHouse as well. There is one at a time: it is found by its label, so a restart
+// of the provider adopts the open one instead of opening a second.
+const (
+	// LabelPlatform marks the platform incident; its value is PlatformNotEvaluating.
+	LabelPlatform = "observability.krateo.io/platform"
+	// PlatformNotEvaluating is LabelPlatform's value, and the name of the Incident and of its alertRef.
+	PlatformNotEvaluating = "hyperdx-not-evaluating"
+
+	platformPrompt = "HyperDX is not evaluating the Alerts: most of them report that their last evaluation failed on a database query, " +
+		"so nothing is watched while this lasts. Check the telemetry database and HyperDX. This incident closes by itself once the " +
+		"Alerts have been evaluated again on two passes. No analysis runs for it."
+)
+
+// Platform opens and closes the platform incident in one namespace.
+type Platform struct {
+	Namespace string
+	Kube      Kube
+	Log       logging.Logger
+	// Now is the clock; time.Now when nil.
+	Now func() time.Time
+}
+
+func (p *Platform) now() time.Time {
+	if p.Now != nil {
+		return p.Now().UTC()
+	}
+	return time.Now().UTC()
+}
+
+// Find returns the platform incident that is not over, or nil.
+func (p *Platform) Find(ctx context.Context) (map[string]any, error) {
+	items, err := p.Kube.List(ctx, p.Namespace, LabelPlatform+"="+PlatformNotEvaluating)
+	if err != nil {
+		return nil, err
+	}
+	for _, it := range items {
+		if !ended(it) {
+			return it, nil
+		}
+	}
+	return nil, nil
+}
+
+// Open opens the incident unless one is open. It reports whether it opened one. The first is named PlatformNotEvaluating;
+// when that name is taken by an incident that is over, the new one carries the time as well.
+func (p *Platform) Open(ctx context.Context) (bool, error) {
+	open, err := p.Find(ctx)
+	if err != nil || open != nil {
+		return false, err
+	}
+	at := p.now()
+	name := PlatformNotEvaluating
+	if _, err := p.Kube.Get(ctx, p.Namespace, name); err == nil {
+		name = PlatformNotEvaluating + "-" + at.Format("20060102-150405")
+	} else if code(err) != 404 {
+		return false, err
+	}
+	now := pyfmt.Isoformat(at)
+	_, err = p.Kube.Create(ctx, map[string]any{
+		"apiVersion": IncidentGVK.GroupVersion().String(), "kind": IncidentGVK.Kind,
+		"metadata": map[string]any{"name": name, "namespace": p.Namespace, "labels": map[string]any{
+			LabelAlert: PlatformNotEvaluating, LabelPlatform: PlatformNotEvaluating, LabelAnalysis: AnalysisHuman, LabelSeverity: "Critical"}},
+		"spec": map[string]any{"alertRef": map[string]any{"name": PlatformNotEvaluating, "namespace": p.Namespace}, "trigger": "alert",
+			"prompt": platformPrompt, "triggeredAt": now}})
+	if code(err) == 409 {
+		return false, nil // created at the same moment by another pass
+	}
+	if err != nil {
+		return false, err
+	}
+	if err := p.Kube.PatchStatus(ctx, p.Namespace, name, map[string]any{"status": map[string]any{
+		"state": "Open", "error": HumanOnly, "completedAt": now, "severity": "Critical"}}); err != nil {
+		return true, err
+	}
+	p.Log.Info(fmt.Sprintf("[platform] %s/%s: opened, most Alerts are not being evaluated", p.Namespace, name))
+	return true, nil
+}
+
+// Close closes the open platform incident, in one patch with the reason, as the writer closes a recovered one. It reports
+// whether it closed one.
+func (p *Platform) Close(ctx context.Context) (bool, error) {
+	open, err := p.Find(ctx)
+	if err != nil || open == nil {
+		return false, err
+	}
+	name := str(metadata(open), "name")
+	if err := p.Kube.Patch(ctx, p.Namespace, name, map[string]any{
+		"metadata": map[string]any{"annotations": map[string]any{AnnotationClosedReason: ClosedAlertRecovered}},
+		"spec":     map[string]any{"closed": true}}); err != nil {
+		return false, err
+	}
+	p.Log.Info(fmt.Sprintf("[platform] %s/%s: closed, the Alerts are being evaluated again", p.Namespace, name))
+	return true, nil
+}

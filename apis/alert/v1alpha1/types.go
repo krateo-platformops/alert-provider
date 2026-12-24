@@ -139,6 +139,16 @@ const (
 	ReasonHyperDXVersionUnread prv1.ConditionReason = "HyperDXVersionUnknown"
 )
 
+// TypeEvaluating is the condition on every Alert that says whether HyperDX is evaluating it: False, reason QueryFailing,
+// when HyperDX recorded a failed database query for it within two of its intervals (at least 5 minutes), True otherwise.
+// A failed query leaves the alert's state as it was, so an Alert that reads OK may simply not have been looked at.
+const (
+	TypeEvaluating prv1.ConditionType = "Evaluating"
+
+	ReasonEvaluated    prv1.ConditionReason = "Evaluated"
+	ReasonQueryFailing prv1.ConditionReason = "QueryFailing"
+)
+
 // MetricRef names the Metric an Alert aggregates. It carries only a name, resolved in the Alert's
 // own namespace, so it cannot reach another tenant's Metric.
 type MetricRef struct {

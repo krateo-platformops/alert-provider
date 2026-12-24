@@ -81,6 +81,9 @@ type Options struct {
 	// the declared windows, and a window's creation, end or deletion reconciles them. Without it
 	// no window is read, as in a cluster whose CRD chart predates the kind.
 	Windows bool
+	// Evaluating are the rules of the platform incident (evaluating.go): zero After or no Platform leaves only the
+	// Evaluating condition of each Alert.
+	Evaluating EvaluatingOptions
 }
 
 // MaxThrottle is the longest a HyperDX rate-limit refusal holds the Alerts back: a Retry-After
@@ -124,6 +127,7 @@ func Setup(mgr ctrl.Manager, o Options) error {
 		firings:  f,
 		windows:  windowSource{kube: mgr.GetClient(), served: o.Windows},
 		log:      log,
+		eval:     newEvaluating(o.Evaluating, o.Controller.PollInterval, log),
 	}
 	r := newReconciler(mgr, c, o.Controller.PollInterval,
 		reconciler.WithLogger(log),
@@ -317,6 +321,8 @@ type connector struct {
 	firings  *firings
 	windows  windowSource
 	log      logging.Logger
+	// eval counts the Alerts HyperDX could not evaluate; nil judges nothing.
+	eval *evaluating
 
 	// winErr is the failure of the last read of the windows, as last logged.
 	winMu  sync.Mutex
@@ -378,7 +384,7 @@ func (c *connector) Connect(ctx context.Context, mg resource.Managed) (reconcile
 	}
 	hdx := c.hdx()
 	hdx.OnWrite, hdx.ThrottleDefault = c.alerts.invalidate, c.interval
-	e := &external{home: c.home, kube: c.kube, hdx: hdx, alerts: c.alerts, firings: c.firings, log: c.log.WithValues("alert", a.Namespace+"/"+a.Name)}
+	e := &external{home: c.home, kube: c.kube, hdx: hdx, alerts: c.alerts, firings: c.firings, eval: c.eval, log: c.log.WithValues("alert", a.Namespace+"/"+a.Name)}
 	if meta.WasDeleted(a) {
 		return e, nil // removing the HyperDX objects needs neither
 	}
@@ -466,6 +472,7 @@ type external struct {
 	alerts    *alertsList
 	throttled error // Connect's calls were refused for the rate limit
 	firings   *firings
+	eval      *evaluating
 	// maint is the windows and the instant this pass judges at.
 	maint maintenance
 	// log is bound to no context: each line binds the ctx of the span it runs in
@@ -886,6 +893,11 @@ func (e *external) observe(ctx context.Context, mg resource.Managed) (reconciler
 	}
 	a.Status.State = st
 	a.SetConditions(prv1.Available())
+	// Whether HyperDX could run this Alert's query. A failed one leaves the state as it was, so an OK read here may be old;
+	// the platform incident counts the Alerts that say so, except those a declared maintenance window explains.
+	kind, failing := queryFailure(alert, e.maint.at, recentWindow(a))
+	a.SetConditions(evaluatingCondition(kind))
+	e.eval.note(ctx, a.UID, failing && a.OpensIncidents(e.home, e.maint.at, e.maint.windows).Reason != v1alpha1.ReasonMaintenanceWindow, e.maint.at)
 
 	// The tile first: it decides what is evaluated, so pushing a threshold against a stale query
 	// would briefly evaluate the new bound over the old one. A log alert compares its `where`; a
@@ -1145,6 +1157,7 @@ func (e *external) Delete(ctx context.Context, mg resource.Managed) error {
 	}
 	a.Status.HyperdxAlertID, a.Status.HyperdxDashboardID = "", ""
 	e.firings.forget(a.UID)
+	e.eval.forget(a.UID)
 	logging.WithContext(e.log, ctx).Info(fmt.Sprintf("[reconciler] finalized Alert %s (removed HyperDX alert+dashboard)", hyperdxName(e.home, a)))
 	return nil
 }
@@ -1330,6 +1343,10 @@ func liveState(alert map[string]any) string {
 // A read that failed never gets here: Observe returns before.
 func (f *firings) recover(ctx context.Context, a *v1alpha1.Alert, live string, m maintenance, ev *evidenceQuery, digest string) {
 	if f.recovered == nil || f.recoveredAfter <= 0 || live != "OK" || a.Status.State != "OK" || m.unread != "" {
+		return
+	}
+	// A state HyperDX could not refresh is no recovery: the OK may be the one from before its queries failed.
+	if notEvaluating(a) {
 		return
 	}
 	// OK is no proof of recovery for most alerts: only one that declares it (AnnotationOKMeansRecovered) is closed.

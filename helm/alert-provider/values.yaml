@@ -79,6 +79,13 @@ config:
   # agent keeps its incident Analyzing and its slot until the provider restarts. This is not
   # A2A's idle read timeout, which ends a stream that goes quiet.
   analysisTimeout: 30m
+  # The platform incident "hyperdx-not-evaluating": opened from Kubernetes alone (no ClickHouse, no analysis) when MOST Alerts
+  # (more than half, at least notEvaluatingMinAlerts) say that HyperDX's last database query for them failed, on a first pass and
+  # on a later one at least this long after it (a Go duration, at least 5m; "0" turns the incident off and leaves each Alert's
+  # Evaluating condition). The default is longer than a planned update that restarts the database. Closes by itself after two
+  # passes with most Alerts evaluated again. An Alert a declared maintenance window explains is not counted as failing.
+  notEvaluatingAfter: 15m
+  notEvaluatingMinAlerts: 3
   # Intra-service auth (Option A). Base URL of the authn service. When set, the handler exchanges its
   # projected SA token (audience "authn") at <authnUrl>/serviceaccount/login for a Krateo JWT and
   # presents it on the A2A calls (the RCA and the comparisons), so the gated agents accept them; a

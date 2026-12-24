@@ -34,6 +34,7 @@ import (
 	"github.com/krateo-platformops/alert-provider/apis/alert/v1alpha1"
 	"github.com/krateo-platformops/alert-provider/internal/bootstrap"
 	"github.com/krateo-platformops/alert-provider/internal/compare"
+	"github.com/krateo-platformops/alert-provider/internal/controllers/alert"
 	"github.com/krateo-platformops/alert-provider/internal/hyperdx"
 	"github.com/krateo-platformops/alert-provider/internal/incident"
 	"github.com/krateo-platformops/alert-provider/internal/tracing"
@@ -224,7 +225,9 @@ func run(log logging.Logger) error {
 
 	set := controllerSet{Namespace: namespace, Interval: interval, WebhookName: getenv("WEBHOOK_NAME", "krateo-alert-provider"),
 		WebhookTarget: getenv("WEBHOOK_TARGET_URL", "http://krateo-alert-provider.krateo-system.svc:8080/webhook"),
-		DefaultAlerts: getenv("DEFAULT_ALERTS_JSON", ""), Writer: writer, Windows: windows, KindCheck: interval, Log: log}
+		DefaultAlerts: getenv("DEFAULT_ALERTS_JSON", ""), Writer: writer, Windows: windows, KindCheck: interval, Log: log,
+		Evaluating: alert.EvaluatingOptions{After: envDuration("NOT_EVALUATING_AFTER", "15m"), MinAlerts: envInt("NOT_EVALUATING_MIN_ALERTS", 3, 1),
+			Platform: &incident.Platform{Namespace: namespace, Kube: incident.NewKube(mgr.GetAPIReader(), mgr.GetClient()), Log: log}}}
 	reconcilerEnabled := strings.ToLower(getenv("RECONCILER_ENABLED", "true")) == "true"
 	switch {
 	case !reconcilerEnabled:
