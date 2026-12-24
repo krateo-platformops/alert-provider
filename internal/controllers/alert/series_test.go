@@ -153,14 +153,21 @@ func TestAMarkedMetricAlertHandsTheWriterItsSeriesProof(t *testing.T) {
 	at := clockAt(12, 0, 0)
 	since := at.Add(-61 * time.Minute)
 	for _, row := range []struct {
-		name  string
-		mod   func(a *v1alpha1.Alert)
-		want  string // Unproven
-		since bool
+		name   string
+		mod    func(a *v1alpha1.Alert)
+		want   string // Unproven
+		since  bool
+		digest string // this pass's digest; "d" is the one the record was made under
 	}{
-		{"proven", nil, "", true},
-		{"old CRD: no tracked-since", func(a *v1alpha1.Alert) { a.Status.SeriesTrackedSince = nil }, "keeps no record", false},
-		{"full", func(a *v1alpha1.Alert) { a.Status.AlertedSeriesFull = true }, "more series breached", false},
+		{"proven", nil, "", true, "d"},
+		{"old CRD: no tracked-since", func(a *v1alpha1.Alert) { a.Status.SeriesTrackedSince = nil }, "keeps no record", false, "d"},
+		{"zero tracked-since", func(a *v1alpha1.Alert) { z := metaTime(time.Time{}); a.Status.SeriesTrackedSince = &z }, "keeps no record", false, "d"},
+		{"full", func(a *v1alpha1.Alert) { a.Status.AlertedSeriesFull = true }, "more series breached", false, "d"},
+		// The meaning changed and track has not run in this pass (a failed read or a failed status write
+		// in the pass that pushed it): the proof itself refuses.
+		{"the meaning changed and no pass tracked it yet", nil, "meaning changed", false, "another"},
+		{"this pass has no select to compare (tileSource nil)", nil, "no select to compare", false, ""},
+		{"the record carries no digest", func(a *v1alpha1.Alert) { a.Status.SeriesSpecDigest = "" }, "no digest", false, "d"},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			var got []incident.Recovered
@@ -172,10 +179,11 @@ func TestAMarkedMetricAlertHandsTheWriterItsSeriesProof(t *testing.T) {
 			ts := metaTime(at.Add(-3 * time.Hour))
 			a.Status.SeriesTrackedSince = &ts
 			a.Status.AlertedSeries = []v1alpha1.AlertedSeries{{Group: seriesGroup("a"), LastBreachAt: ts}}
+			a.Status.SeriesSpecDigest = "d"
 			if row.mod != nil {
 				row.mod(a)
 			}
-			f.recover(ctx, a, "OK", maintenance{at: at}, nil)
+			f.recover(ctx, a, "OK", maintenance{at: at}, nil, row.digest)
 			eq(t, "handed over", len(got), 1)
 			p := got[0].Series
 			if p == nil || got[0].NoOpen == nil {
@@ -193,7 +201,7 @@ func TestAMarkedMetricAlertHandsTheWriterItsSeriesProof(t *testing.T) {
 	// an Alert that is not a metric Alert hands none: its group incidents stay with a person
 	var got []incident.Recovered
 	f := recoveredFirings(time.Hour, &got)
-	f.recover(ctx, recoveredAlert(since, "OK"), "OK", maintenance{at: at}, nil)
+	f.recover(ctx, recoveredAlert(since, "OK"), "OK", maintenance{at: at}, nil, "d")
 	eq(t, "handed over", len(got), 1)
 	if got[0].Series != nil {
 		t.Error("a log alert hands a series proof")
@@ -341,6 +349,7 @@ func TestAChangedMeaningDropsTheRecordAndStartsTheAgeAgain(t *testing.T) {
 		{"the labels (where) changed", func(a *v1alpha1.Alert, e *external) { e.sel.Where = "ResourceAttributes['k'] = 'other'" }, false},
 		{"the metricRef changed", func(a *v1alpha1.Alert, e *external) { a.Spec.MetricRef = &v1alpha1.MetricRef{Name: "other"} }, false},
 		{"the metric the Metric names changed", func(a *v1alpha1.Alert, e *external) { e.sel.MetricName = "k8s.volume.other" }, false},
+		{"the comparator flipped (above to below)", func(a *v1alpha1.Alert, e *external) { a.Spec.ThresholdType = "below" }, false},
 		{"the aggregation changed", func(a *v1alpha1.Alert, e *external) { e.sel.AggFn = "max" }, false},
 		{"the source changed", func(a *v1alpha1.Alert, e *external) { e.tileSource = map[string]any{"id": "another"} }, false},
 		{"a status that has a record and no digest", func(a *v1alpha1.Alert, e *external) { a.Status.SeriesSpecDigest = "" }, false},
@@ -366,7 +375,7 @@ func TestAChangedMeaningDropsTheRecordAndStartsTheAgeAgain(t *testing.T) {
 			eq(t, "full cleared", a.Status.AlertedSeriesFull, false)
 			eq(t, "the age starts again, so older incidents stay for a person", a.Status.SeriesTrackedSince.Time, later.Truncate(time.Second))
 			// the proof the writer gets carries the new age: an incident older than it is not closed
-			p := seriesProof(a)
+			p := seriesProof(a, e.specDigest(a))
 			eq(t, "proof age", p.TrackedSince, later.Truncate(time.Second))
 		})
 	}
@@ -377,8 +386,37 @@ func TestAZeroTrackedSinceIsAnUnprovenRecord(t *testing.T) {
 	a := trackedAlert("OK")
 	zero := metaTime(time.Time{})
 	a.Status.SeriesTrackedSince = &zero
-	p := seriesProof(a)
+	p := seriesProof(a, "d")
 	if p.Unproven == "" || !p.TrackedSince.IsZero() {
 		t.Errorf("a zero seriesTrackedSince vouched for the record: %+v", p)
+	}
+}
+
+// The same change, with the pass that pushed it not reaching track: the next pass sees no drift
+// (the digest is already the new one in memory but the status still holds the old record), and the
+// proof compares by itself. Here the status holds the old digest and the pass computes the new one.
+func TestTheProofRefusesAnOldRecordUnderANewSpecWithoutTrack(t *testing.T) {
+	start := time.Date(2026, 12, 22, 9, 0, 0, 0, time.UTC)
+	a := trackedAlert("ALERT")
+	e := digestExternal("ResourceAttributes['k'] = 'v'", "ns", "pvc")
+	trackedAt(t, a, e, start)
+	a.Status.State, a.Status.Groups = "OK", nil
+	// unchanged spec: proven
+	p := seriesProof(a, e.specDigest(a))
+	if p.Unproven != "" {
+		t.Fatalf("control: an unchanged spec is unproven: %q", p.Unproven)
+	}
+	// groupBy dropped, track never runs
+	a.Spec.GroupBy = nil
+	e.sel.GroupBy = nil
+	p = seriesProof(a, e.specDigest(a))
+	if !strings.Contains(p.Unproven, "meaning changed") {
+		t.Errorf("a changed groupBy was vouched for: %+v", p)
+	}
+	// no select in this pass
+	e.tileSource = nil
+	p = seriesProof(a, e.specDigest(a))
+	if !strings.Contains(p.Unproven, "no select to compare") {
+		t.Errorf("a pass with no select vouched for the record: %+v", p)
 	}
 }

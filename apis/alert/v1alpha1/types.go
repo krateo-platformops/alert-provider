@@ -375,9 +375,9 @@ type AlertStatus struct {
 
 	// SeriesSpecDigest is a digest of everything that decides which series the Alert has and what a
 	// point of one means: its source and metric, the aggregation, the labels (where), the value
-	// expression and the groupBy keys in order. When it changes the record above is dropped and
+	// expression, the groupBy keys in order and the comparator. When it changes the record above is dropped and
 	// SeriesTrackedSince starts again, so no older incident is closed on a record made under another
-	// meaning. Not in it: the threshold, comparator and interval, which decide when a series
+	// meaning. Not in it: the threshold and the interval, which decide when a series
 	// breaches, not which series exist (a recorded series did breach, and still has to report).
 	SeriesSpecDigest string `json:"seriesSpecDigest,omitempty"`
 

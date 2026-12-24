@@ -934,7 +934,7 @@ func (e *external) observe(ctx context.Context, mg resource.Managed) (reconciler
 	e.firings.start(ctx, a, e.rows, st, e.maint)
 	// An Alert that this pass will push to is not judged: its OK is the one from before the push.
 	if e.plan.deleteShared == "" && !e.plan.where && len(e.plan.drift) == 0 {
-		e.firings.recover(ctx, a, liveState(alert), e.maint, e.evidence(a))
+		e.firings.recover(ctx, a, liveState(alert), e.maint, e.evidence(a), e.specDigest(a))
 	}
 	if e.plan.deleteShared != "" || e.plan.where || len(e.plan.drift) > 0 {
 		return reconciler.ExternalObservation{ResourceExists: true, ResourceUpToDate: false, Diff: e.plan.String()}, nil
@@ -1328,7 +1328,7 @@ func liveState(alert map[string]any) string {
 //     is not a recovery.
 //
 // A read that failed never gets here: Observe returns before.
-func (f *firings) recover(ctx context.Context, a *v1alpha1.Alert, live string, m maintenance, ev *evidenceQuery) {
+func (f *firings) recover(ctx context.Context, a *v1alpha1.Alert, live string, m maintenance, ev *evidenceQuery, digest string) {
 	if f.recovered == nil || f.recoveredAfter <= 0 || live != "OK" || a.Status.State != "OK" || m.unread != "" {
 		return
 	}
@@ -1364,7 +1364,7 @@ func (f *firings) recover(ctx context.Context, a *v1alpha1.Alert, live string, m
 		}}
 	if tracksSeries(a) {
 		uid := a.UID
-		r.Series, r.NoOpen = seriesProof(a), func() { f.markNoOpen(uid) }
+		r.Series, r.NoOpen = seriesProof(a, digest), func() { f.markNoOpen(uid) }
 	}
 	runCtx := tracing.Detach(f.ctx, ctx)
 	f.run(func() { f.recovered(runCtx, r) })

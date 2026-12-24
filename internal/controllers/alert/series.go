@@ -145,13 +145,24 @@ func trackedOf(a *v1alpha1.Alert) []trackedSeries {
 }
 
 // seriesProof is what the writer needs to judge the series of a metric Alert's incidents.
-func seriesProof(a *v1alpha1.Alert) *incident.Series {
+//
+// digest is the digest of this pass (specDigest). The proof itself compares it with the one the
+// record was made under, so the guard does not hang on the order of the calls in a pass: whether the
+// track step ran before this judgement or not, a record made under another meaning (or one that
+// cannot be compared) vouches for nothing.
+func seriesProof(a *v1alpha1.Alert, digest string) *incident.Series {
 	p := &incident.Series{}
 	switch {
 	case a.Status.SeriesTrackedSince == nil || a.Status.SeriesTrackedSince.IsZero():
 		p.Unproven = "the Alert's status keeps no record of its series (the Alert CRD of this cluster predates it)"
 	case a.Status.AlertedSeriesFull:
 		p.Unproven = fmt.Sprintf("more series breached than the %d the record holds", v1alpha1.MaxGroups)
+	case digest == "":
+		p.Unproven = "this pass has no select to compare the record's meaning with"
+	case a.Status.SeriesSpecDigest == "":
+		p.Unproven = "the record carries no digest of the meaning it was made under"
+	case a.Status.SeriesSpecDigest != digest:
+		p.Unproven = "the alert's meaning changed since its series were recorded"
 	default:
 		p.TrackedSince = a.Status.SeriesTrackedSince.Time
 		p.Recorded = map[string]bool{}
@@ -179,18 +190,20 @@ func closedBecause(a *v1alpha1.Alert, ev *evidenceQuery, from, at, since time.Ti
 
 // specDigest is the digest of what decides which series the Alert has and what a point of one
 // means: the source, the select the tile aggregates (metric, aggregation, labels, value
-// expression, formula, groupBy keys in order) and the Alert's own groupBy and metricRef. "" when
+// expression, formula, groupBy keys in order), the Alert's own groupBy and metricRef, and its
+// comparator (above or below turns what "OK" means around). Not the threshold or the interval. "" when
 // the pass has no select to read (then the record is neither kept as proven nor dropped here).
 func (e *external) specDigest(a *v1alpha1.Alert) string {
 	if e.tileSource == nil {
 		return ""
 	}
 	b, err := json.Marshal(struct {
-		Source  string
-		Select  hyperdx.Select
-		GroupBy []string
-		Metric  *v1alpha1.MetricRef
-	}{hyperdx.ID(e.tileSource), e.sel, a.Spec.GroupBy, a.Spec.MetricRef})
+		Source     string
+		Select     hyperdx.Select
+		GroupBy    []string
+		Metric     *v1alpha1.MetricRef
+		Comparator string
+	}{hyperdx.ID(e.tileSource), e.sel, a.Spec.GroupBy, a.Spec.MetricRef, a.Spec.ThresholdType})
 	if err != nil {
 		return ""
 	}
