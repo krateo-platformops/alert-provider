@@ -121,3 +121,120 @@ func TestReadyStandsWhenTheTileReadFailsAfterIt(t *testing.T) {
 	}
 	eq(t, "reason", c.Reason, prv1.ReasonAvailable)
 }
+
+// An Alert that has never been Ready says Ready=False, Creating from its first reconcile on, whatever the pass then does:
+// HyperDX rate-limits it (about 70 Alerts are created at once on a fresh install), or fails before the alert is created.
+// An Alert that already is Ready is not flipped by a deferral or a 429.
+
+// firstPass loads the Alert as the runtime hands it to a first pass (no Ready condition) and runs Connect and Observe on it.
+func (h *harness) firstPass(name string) (*v1alpha1.Alert, passErrors) {
+	h.t.Helper()
+	a := &v1alpha1.Alert{}
+	if err := h.kube.Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, a); err != nil {
+		h.t.Fatal(err)
+	}
+	ext, cerr := h.conn.Connect(ctx, a)
+	if cerr != nil {
+		return a, passErrors{connect: cerr}
+	}
+	_, oerr := ext.Observe(ctx, a)
+	return a, passErrors{observe: oerr}
+}
+
+// passErrors are what Connect and Observe returned.
+type passErrors struct{ connect, observe error }
+
+func TestANeverReadyAlertSaysCreatingWhenHyperDXRateLimitsTheFirstPass(t *testing.T) {
+	h := newHarness(t, alertCR("first", "SeverityText = 'error'", v1alpha1.AlertStatus{}))
+	h.api.Fail = func(method, kind, _ string) int { return http.StatusTooManyRequests }
+	a, errs := h.firstPass("first")
+	if errs.connect != nil || errs.observe != nil {
+		t.Fatalf("a deferral is no error: %+v", errs)
+	}
+	c := a.GetCondition(prv1.TypeReady)
+	eq(t, "status", c.Status, metav1.ConditionFalse)
+	eq(t, "reason", c.Reason, prv1.ReasonCreating)
+}
+
+func TestANeverReadyAlertSaysCreatingWhenConnectFails(t *testing.T) {
+	h := newHarness(t, alertCR("firstc", "SeverityText = 'error'", v1alpha1.AlertStatus{}))
+	h.api.Fail = func(method, kind, _ string) int { return http.StatusBadGateway }
+	a, errs := h.firstPass("firstc")
+	if errs.connect == nil || !reconciler.IsReadyAssessed(errs.connect) {
+		t.Fatalf("want a ReadyAssessed error from Connect, got %v", errs.connect)
+	}
+	eq(t, "reason", a.GetCondition(prv1.TypeReady).Reason, prv1.ReasonCreating)
+}
+
+func TestANeverReadyAlertSaysCreatingWhenObserveFailsBeforeTheAlertIsCreated(t *testing.T) {
+	h := newHarness(t, alertCR("firsto", "SeverityText = 'error'", v1alpha1.AlertStatus{}))
+	h.api.Fail = func(method, kind, _ string) int {
+		if method == http.MethodGet && kind == "alerts" {
+			return http.StatusBadGateway
+		}
+		return 0
+	}
+	a, errs := h.firstPass("firsto")
+	if errs.connect != nil {
+		t.Fatalf("connect: %v", errs.connect)
+	}
+	if errs.observe == nil || !reconciler.IsReadyAssessed(errs.observe) {
+		t.Fatalf("want a ReadyAssessed error from Observe, got %v", errs.observe)
+	}
+	eq(t, "reason", a.GetCondition(prv1.TypeReady).Reason, prv1.ReasonCreating)
+}
+
+// MUTATION: setting Creating whatever Ready is flips this Alert to False.
+func TestAnAlertThatIsReadyIsNotFlippedByARateLimit(t *testing.T) {
+	h := newHarness(t, alertCR("ready", "SeverityText = 'error'", v1alpha1.AlertStatus{}))
+	h.pass(2)
+	h.api.Fail = func(method, kind, _ string) int { return http.StatusTooManyRequests }
+	a := &v1alpha1.Alert{}
+	if err := h.kube.Get(ctx, types.NamespacedName{Namespace: ns, Name: "ready"}, a); err != nil {
+		t.Fatal(err)
+	}
+	a.SetConditions(prv1.Available())
+	if neverSynced(a) {
+		t.Fatal("the Alert was never synced")
+	}
+	ext, err := h.conn.Connect(ctx, a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ext.Observe(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	eq(t, "status", a.GetCondition(prv1.TypeReady).Status, metav1.ConditionTrue)
+	eq(t, "reason", a.GetCondition(prv1.TypeReady).Reason, prv1.ReasonAvailable)
+	// the same for an error that is not a rate limit: no Creating is written over a synced Alert's Ready
+	h.api.Fail = func(method, kind, _ string) int { return http.StatusBadGateway }
+	a.SetConditions(prv1.Available())
+	if ext, err = h.conn.Connect(ctx, a); err == nil {
+		_, err = ext.Observe(ctx, a)
+	}
+	if reconciler.IsReadyAssessed(err) {
+		t.Errorf("an error on a synced Alert was marked ReadyAssessed: %v", err)
+	}
+	eq(t, "reason", a.GetCondition(prv1.TypeReady).Reason, prv1.ReasonAvailable)
+}
+
+// A synced Alert that reads NotObserved after an earlier error is not called Creating: it was Ready once.
+func TestASyncedAlertThatReadsNotObservedIsNotCalledCreating(t *testing.T) {
+	a := alertCR("synced-unknown", "SeverityText = 'error'", v1alpha1.AlertStatus{HyperdxAlertID: "id-1"})
+	markCreating(a)
+	eq(t, "condition", a.GetCondition(prv1.TypeReady).Reason == prv1.ReasonCreating, false)
+}
+
+// Deletion is not touched: an Alert being deleted says Deleting, never Creating.
+func TestDeletionIsNotMarkedCreating(t *testing.T) {
+	a := alertCR("going", "SeverityText = 'error'", v1alpha1.AlertStatus{})
+	now := metav1.Now()
+	a.DeletionTimestamp = &now
+	markCreating(a)
+	eq(t, "no condition", a.GetCondition(prv1.TypeReady).Reason == prv1.ReasonCreating, false)
+	e := &external{home: ns}
+	if _, err := e.observe(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	eq(t, "reason", a.GetCondition(prv1.TypeReady).Reason, prv1.ReasonDeleting)
+}
