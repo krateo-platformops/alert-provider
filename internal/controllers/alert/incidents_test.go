@@ -102,7 +102,12 @@ func TestEveryAlertSaysWhetherItOpensIncidentsAndTheGateAgrees(t *testing.T) {
 // A refused Alert evaluates nothing, but still says what it is: the refusal is about its
 // threshold or its Metric, not its type.
 func TestARefusedAlertStillCarriesItsTypeAndCondition(t *testing.T) {
+	// A missing Metric is refused once the wait for it has passed (see waitForMetric).
+	now := clockOn(10, 0, 0)
+	setClock(t, &now)
 	h := newHarness(t, metricAlertCR(budget, "no-such-metric", v1alpha1.AggregationIncrease, nil))
+	h.reconcileRuntime(budget)
+	now = now.Add(MetricWait)
 	h.reconcileRuntime(budget)
 	a := h.get(budget)
 	eq(t, "phase", a.Status.Phase, v1alpha1.PhaseInvalid)
