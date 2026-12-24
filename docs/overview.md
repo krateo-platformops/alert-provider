@@ -157,7 +157,7 @@ lets a healthy one mask an unhealthy one (`max` of a readiness gauge is 1 while 
 - `spec.consecutiveWindows` (1 to 60, 1 when omitted) is pushed as HyperDX's
   `numConsecutiveWindows`, on any Alert; HyperDX counts it per group.
 
-HyperDX's semantics, as of 2.35.0:
+HyperDX's semantics, read in the source of 2.35.0 and measured again on 2.46.0 (24 December, 140 of 140 silent cells gave no row):
 
 - A gauge's value in one interval is each series' last sample in it; `aggregation` then combines the
   series that share a group. With a key that identifies one series (a container), `max` and `min`

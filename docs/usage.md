@@ -114,7 +114,11 @@ spec:
 ```
 
 - `aggregation` is how the points over `interval` become the compared value: `avg`, `max`, `min`,
-  `sum`, `p95`, or `increase`. `increase` is a counter's (`type: sum`) increase over the window,
+  `sum`, `p95`, or `increase`. For a gauge, each series counts with its LAST sample in the interval,
+  and the aggregation combines the series that share a group: `max` is the highest of the series'
+  last samples, not the highest sample in the interval, so a peak or a dip inside one interval is
+  not seen (a guard against a single odd sample is `consecutiveWindows`, which asks for several
+  intervals in a row). `increase` is a counter's (`type: sum`) increase over the window,
   with counter resets clamped, so a restarted process neither spikes nor goes negative; it is
   refused on any other type.
 - `labels` are ANDed attribute matches; keys are attribute names, values are quoted for you.
