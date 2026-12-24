@@ -275,7 +275,7 @@ func NewWriter(cfg Config, kube Kube, a2a *A2A, comparer *Comparer, log logging.
 
 func newWriter(cfg Config, kube Kube,
 	analyze func(ctx context.Context, prompt, contextID string) (string, []report.ToolResult, error),
-	cmp func(ctx context.Context, prompt string, names []string) (string, string, error),
+	cmp func(ctx context.Context, prompt string, names []string) (compare.Answer, error),
 	log logging.Logger) *Writer {
 	if cfg.MaxConcurrentAnalyses < 1 {
 		cfg.MaxConcurrentAnalyses = 1

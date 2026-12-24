@@ -8,7 +8,7 @@ import (
 
 // AnnotationWorkloads, on an incident a firing opened, lists the workloads whose records opened it, as
 // "<namespace>/<name>", comma separated, at most MaxWorkloads: the workload the incident is about. The comparison shows it
-// beside the root cause, and Vet holds a "same" answer to it. An incident without it (opened by an older version) is not
+// beside the root cause, and Decide holds a "same" answer to it. An incident without it (opened by an older version) is not
 // held to anything.
 const AnnotationWorkloads = "observability.krateo.io/workloads"
 

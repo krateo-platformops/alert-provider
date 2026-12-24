@@ -211,7 +211,7 @@ func Incidents(incidents []map[string]any) string {
 }
 
 // Instruction ends every prompt. It says "same" is the same workload in the same namespace, and what else can make it
-// one: the incident's own root cause naming a cause that is shared, quoted. Vet holds the answer to it.
+// one: the incident's own root cause naming a cause that is shared, quoted. Decide holds the answer to it.
 const Instruction = "Answer with only a JSON object: " +
 	`{"match": <incident number>, "reason": "<one sentence>", "shared_cause": <phrase or null>}. ` +
 	`"match" is the newest incident whose root cause produces any of these records, or null when none of them does. ` +
