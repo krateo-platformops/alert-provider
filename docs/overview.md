@@ -320,6 +320,7 @@ state but `Resolved` and `Closed`. For each firing, the incident writer (`intern
    firing: no RCA, and no status write. The firing stamps its time in the incident's
    `observability.krateo.io/last-covered-at` annotation, at most once per 1/24 of
    `config.incidentCoverWindow`, so an incident whose alert keeps firing is not rewritten every
+   pass. The same write adds `observability.krateo.io/covered-firings`, `{"total": N, "last": [{"alert", "at"}]}`: how many firings the incident covered in all (the covers since the previous write are counted in; a restart can lose a few) and the last ten with the Alert's name and the time. An incident carries `observability.krateo.io/alert-rule` from the firing that opened it: a digest of the Alert's `where`, threshold, comparator and source (a change of description, display name, severity or interval does not change it). An open incident whose digest differs from the Alert's now is not weighed and covers nothing; the firing opens a new incident, which names the newest such one in `observability.krateo.io/related-to`. An incident without the digest (opened by an older version) is never judged different and never gets one afterwards: nobody knows the rule of that time.
    pass. An incident is stale when it neither opened nor covered a firing within
    `config.incidentCoverWindow` (24h): an incident nobody moves on would otherwise take every later
    firing of its alert, and a new problem would get no RCA. A stale incident is left as it is;
@@ -616,10 +617,10 @@ it. That is the normal lifecycle of a new firing, not the automatic reanalysis c
   ModelConfig `config.compareModelConfig` (default `gemini-flash`): provider OpenAI at its
   `baseUrl` (behind the agentgateway, its `/llm/v1` route, keyed by the service JWT under
   `apiKeyPassthrough`), or provider Gemini with its `apiKeySecret`. It times out after
-  `COMPARE_TIMEOUT` (60 s).
+  `COMPARE_TIMEOUT` (`config.compareTimeoutSeconds`, 60 s; about 180 for an own model).
 - The system prompt is two sentences. The user message holds the alert, its current records and
-  the `config.maxCompareCandidates` (50) newest open analyzed incidents, newest first, each as its root cause and its
-  precondition, apply and verify scripts. It leaves out `spec.runbook`: whether an incident's
+  the `config.maxCompareCandidates` (10) newest open analyzed incidents, newest first, each as its root cause only
+  (the scripts are not sent: with ten open incidents the call took 39 s without them and 141 s with them, measured on an own model). It leaves out `spec.runbook`: whether an incident's
   root cause produces the records is decided by the records and the incidents, and guidance on
   how to respond says nothing about which incident caused them.
 - The records are the alert's `where` rows over one `spec.interval`, from HyperDX's

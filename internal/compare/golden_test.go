@@ -1,6 +1,8 @@
 package compare
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/krateo-platformops/alert-provider/internal/golden"
@@ -28,7 +30,37 @@ func alertOf(cr map[string]any) Alert {
 	return a
 }
 
+// withoutScripts is the golden prompt (written by the Python controller this provider replaced) with the one thing 0.2.114
+// changed taken out of it: each incident's script blocks, as they were formatted then (script name, a bash fence, the text cut
+// at 1500 characters, the closing fence). Nothing else of the golden text is touched, so the test below still holds the rest
+// of the prompt to the Python text, byte for byte.
+func withoutScripts(t *testing.T, prompt string, incidents []map[string]any) string {
+	t.Helper()
+	for _, inc := range incidents {
+		st, _ := inc["status"].(map[string]any)
+		how, _ := st["howToFix"].(map[string]any)
+		for _, sc := range []string{"precondition", "apply", "verify"} {
+			text, _ := how[sc].(string)
+			if pyfmt.Strip(text) == "" {
+				continue
+			}
+			block := "\n" + fmt.Sprintf("%s:\n```bash\n%s\n```", sc, cut(text, 1500))
+			if !strings.Contains(prompt, block) {
+				t.Fatalf("the golden prompt does not hold the %s block of an incident:\n%s", sc, block)
+			}
+			prompt = strings.Replace(prompt, block, "", 1)
+		}
+	}
+	return prompt
+}
+
+// The golden file is the record of the move from Python to Go; no Python code compares incidents any more. The expected text
+// is the golden one without the script blocks (see withoutScripts): the difference between the old and the new prompt is
+// exactly those blocks.
+// MUTATION: putting a script, or any other text, back or taking more out fails the cases that carry scripts and the check
+// that the difference is non-empty.
 func TestPromptMatchesPython(t *testing.T) {
+	withScripts := 0
 	for i, c := range golden.Load(t, "testdata/prompt.json.gz") {
 		var incidents []map[string]any
 		for _, inc := range c["incidents"].([]any) {
@@ -40,9 +72,16 @@ func TestPromptMatchesPython(t *testing.T) {
 			n, _ := pair[1].(interface{ Int64() (int64, error) }).Int64()
 			rows = append(rows, Row{Record: pair[0].(string), Count: int(n)})
 		}
-		if got := Prompt(alertOf(c["alert"].(map[string]any)), incidents, rows); got != c["prompt"] {
-			t.Errorf("case %d:\n got %q\nwant %q", i, got, c["prompt"])
+		want := withoutScripts(t, c["prompt"].(string), incidents)
+		if want != c["prompt"] {
+			withScripts++
 		}
+		if got := Prompt(alertOf(c["alert"].(map[string]any)), incidents, rows); got != want {
+			t.Errorf("case %d:\n got %q\nwant %q", i, got, want)
+		}
+	}
+	if withScripts == 0 {
+		t.Error("no golden case carries a script block: the removal is not exercised")
 	}
 }
 

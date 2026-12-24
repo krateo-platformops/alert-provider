@@ -121,6 +121,8 @@ func (c *writerCase) recordsOf(_ context.Context, where string, seconds int) ([]
 
 type fireOpt struct {
 	alert, ns, where, interval string
+	// threshold, thresholdType and source default to "1", "" (above) and "" (logs).
+	threshold, thresholdType, source string
 }
 
 func (c *writerCase) fire(o fireOpt) {
@@ -133,8 +135,12 @@ func (c *writerCase) fire(o fireOpt) {
 	if o.where == "" {
 		o.where = "Body LIKE '%x%'"
 	}
+	if o.threshold == "" {
+		o.threshold = "1"
+	}
 	c.w.Fire(context.Background(), Alert{Namespace: o.ns, Alert: compare.Alert{
-		Name: o.alert, DisplayName: "CompositionDefinition not ready", Where: o.where, Interval: o.interval, Threshold: "1"}},
+		Name: o.alert, DisplayName: "CompositionDefinition not ready", Where: o.where, Interval: o.interval, Threshold: o.threshold,
+		ThresholdType: o.thresholdType, Source: o.source}},
 		c.recordsOf)
 }
 

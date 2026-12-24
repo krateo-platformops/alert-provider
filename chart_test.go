@@ -314,3 +314,29 @@ func TestThePlatformIncidentKnobsReachTheDeployment(t *testing.T) {
 		}
 	}
 }
+
+// The comparison's two knobs reach the Deployment at their defaults and as set: the call's time is a value per installation.
+// MUTATION: a fixed COMPARE_TIMEOUT, or the old default of 50 candidates, fails this.
+func TestTheComparisonKnobsReachTheDeployment(t *testing.T) {
+	for _, c := range []struct {
+		set  []string
+		want map[string]string
+	}{
+		{nil, map[string]string{"COMPARE_TIMEOUT": "60", "MAX_COMPARE_CANDIDATES": "10"}},
+		{[]string{"--set", "config.compareTimeoutSeconds=180,config.maxCompareCandidates=5"},
+			map[string]string{"COMPARE_TIMEOUT": "180", "MAX_COMPARE_CANDIDATES": "5"}},
+	} {
+		dep, _ := render(t, c.set...)
+		got := map[string]string{}
+		for _, e := range dep.Spec.Template.Spec.Containers[0].Env {
+			if _, ok := c.want[e.Name]; ok {
+				got[e.Name] = e.Value
+			}
+		}
+		for k, v := range c.want {
+			if got[k] != v {
+				t.Errorf("%v: %s = %q, want %q", c.set, k, got[k], v)
+			}
+		}
+	}
+}

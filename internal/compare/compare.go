@@ -26,16 +26,14 @@ import (
 
 const (
 	// DefaultMaxCandidates is how many of the newest open incidents one comparison weighs; older
-	// ones never take a firing through the comparison.
-	DefaultMaxCandidates = 50
+	// ones never take a firing through the comparison. Measured on an own model (24 December, 56
+	// calls): with ten open incidents the call took 39 s without scripts and 141 s with them.
+	DefaultMaxCandidates = 10
 	maxRows              = 20 // record groups quoted, the most frequent first
 	rowChars             = 300
 	descriptionChars     = 1000
-	scriptChars          = 1500
 	reasonChars          = 300
 )
-
-var scripts = []string{"precondition", "apply", "verify"}
 
 // RowGroup is one HyperDX groupBy expression: a line per distinct record, naming its object. A k8s
 // event names its involvedObject, reason and message; any other log only its service and pod, so
@@ -175,14 +173,8 @@ func incidentBlock(number int, incident map[string]any) string {
 		fmt.Sprintf("### Incident %d (%s, opened %s)", number, get(st, "state", "?"), get(meta, "creationTimestamp", "?")),
 		"Root cause: " + cut(cause, descriptionChars),
 	}
-	how, _ := st["howToFix"].(map[string]any)
-	for _, sc := range scripts {
-		text, _ := how[sc].(string)
-		if pyfmt.Strip(text) == "" {
-			continue
-		}
-		lines = append(lines, fmt.Sprintf("%s:\n```bash\n%s\n```", sc, cut(text, scriptChars)))
-	}
+	// The scripts stay out: whether an incident's root cause produces the records is decided by the
+	// cause, and each script added most of the call's time (see DefaultMaxCandidates).
 	return strings.Join(lines, "\n")
 }
 
