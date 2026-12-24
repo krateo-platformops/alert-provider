@@ -109,7 +109,7 @@ func TestAnAlertOKForLongEnoughIsHandedToTheWriter(t *testing.T) {
 			if c.m != nil {
 				c.m(&m)
 			}
-			f.recover(ctx, a, c.live, m, nil)
+			f.recover(ctx, a, c.live, m, nil, "")
 			if (len(got) == 1) != c.want || len(got) > 1 {
 				t.Fatalf("handed over %d times, want %v", len(got), c.want)
 			}

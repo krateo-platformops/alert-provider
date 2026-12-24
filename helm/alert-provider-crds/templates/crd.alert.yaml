@@ -337,7 +337,10 @@ spec:
                     value read from log rows) open incidents: one per group in ALERT (spec.groupBy;
                     one for an ungrouped Alert), with the rule, the group and its value as the
                     evidence, since it has no rows. A group that is gone is not a recovery and
-                    closes nothing; such an incident is closed by a person. Not defaulted: false, and
+                    closes nothing. Without the annotation observability.krateo.io/ok-means-recovered
+                    an incident of it is closed by a person; with it, config.recoveredAfter closes
+                    them once every series that breached has data again (status.alertedSeries).
+                    Not defaulted: false, and
                     unset, keep the earlier behaviour (the firing is the ALERT state and the HyperDX
                     notification only; OpensIncidents reason AggregatedValue). An older CRD prunes
                     the field and the Alert behaves as before.
@@ -546,3 +549,54 @@ spec:
                 groupsTruncated:
                   type: integer
                   description: ALERT series left out of groups past its 50 entries.
+                value:
+                  type: number
+                  description: >
+                    The compared value of an ungrouped Alert that compares an aggregated value, in the
+                    last completed interval, while it is ALERT; the evidence in its incident's prompt.
+                    A grouped Alert has the value of each group in groups.
+                alertedSeries:
+                  type: array
+                  description: >
+                    Only on a metric Alert that carries observability.krateo.io/ok-means-recovered:
+                    "true". The series that breached and have not been given up: an incident of the
+                    Alert closes only when every one of them has data again, in every piece of the
+                    recovery time. The groups of a grouped Alert, or its own series (an empty group)
+                    when it is not grouped. At most 50, sorted. The list is dropped when the Alert has
+                    no open incident and reads OK, so a series that stopped reporting keeps an incident
+                    open until a person closes it.
+                  items:
+                    type: object
+                    required: [lastBreachAt]
+                    properties:
+                      group:
+                        type: object
+                        additionalProperties:
+                          type: string
+                        description: The series' value of each groupBy key.
+                      lastBreachAt:
+                        type: string
+                        format: date-time
+                        description: >
+                          When the series was last found breaching, to within the evidence piece (5 or
+                          15 minutes).
+                alertedSeriesFull:
+                  type: boolean
+                  description: >
+                    More series breached than alertedSeries holds. The provider then closes none of
+                    the Alert's incidents: not every series that breached can be checked.
+                seriesTrackedSince:
+                  type: string
+                  format: date-time
+                  description: >
+                    When the provider began to track the series of this Alert. An incident opened
+                    before it is not closed by the provider. An older CRD prunes this field and the
+                    two above: the provider then closes nothing on a record it cannot keep.
+                seriesSpecDigest:
+                  type: string
+                  description: >
+                    A digest of everything that decides which series the Alert has and what a point of
+                    one means (source and metric, aggregation, labels, value expression, groupBy keys in
+                    order, comparator; the threshold only on a below or below_or_equal Alert, where it is
+                    part of the evaluated formula; never the interval). When it changes, alertedSeries is
+                    dropped and seriesTrackedSince starts again: incidents opened before are left for a person.

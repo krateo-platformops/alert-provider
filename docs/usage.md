@@ -170,8 +170,26 @@ spec:
   them, and a new incident beside an open one would give two open incidents for the same alert and
   group. So there is never more than one open incident per alert and group; the cover time is
   stamped on it at each firing. One a person closed does not cover: the next firing opens a new one.
-- A group that disappears (a claim deleted) is not a recovery and closes nothing. Incidents of a
-  group are never closed by `recoveredAfter`; a person closes them.
+- A group that disappears (a claim deleted) is not a recovery and closes nothing. Without the
+  marker `observability.krateo.io/ok-means-recovered: "true"` on the Alert, a person closes the
+  incidents of its groups. With the marker, `recoveredAfter` closes them by itself, all of the
+  Alert's incidents in one pass (a process reads its very first close back before it closes another), and only when the Alert has been OK for that time AND every series
+  that breached (listed in `status.alertedSeries`, with when each last breached) has data again,
+  with the Alert's labels and group, in every piece of the recovery time and in at least one complete
+  piece after its last breach. A series that stopped reporting keeps them open. Nothing is closed
+  when the record cannot vouch for it: an Alert CRD that predates `status.alertedSeries` (the fields
+  are pruned), an incident opened before `status.seriesTrackedSince`, more than 50 series that
+  breached (`status.alertedSeriesFull`), or an incident whose series is not in the record (its status
+  write was lost). One such incident holds back all the others of its Alert. Never a `Critical` incident. Each close carries the
+  annotation `observability.krateo.io/closed-because`, one sentence of times and counts, and the log
+  says once per incident why one stays open. The record is dropped when the Alert has no open
+  incident and reads OK. A changed meaning of the Alert (its metric, source, labels, aggregation or
+  `groupBy`) drops the record and starts `status.seriesTrackedSince` again, so the incidents open
+  before stay for a person; a changed interval or text does not, and neither does a changed threshold, except on a `below` or `below_or_equal` Alert, whose threshold is part of its evaluated formula (the formula is in the digest). A comparator that flips above and below does start it again, since it turns "OK" around. After the threshold of an `above` Alert is raised, a series between the old and the new threshold counts as OK, and its incident can close. Switching the shortfall setting, or a provider version that builds the query differently, starts every Alert's record again once; the incidents open at that moment stay for a person. The judgement compares the digest itself, so a change the pass that pushed it did not get to record is refused too.
+
+  **Limit, planned for 0.2.113:** an Alert whose series is gone for good (a claim deleted) or whose
+  list is full keeps ALL of its group incidents open until a person closes them: the provider never
+  gives a series up, and one incident it cannot vouch for holds back the others.
 - At most 20 new incidents open per Alert and pass. A pass that has more groups in ALERT logs
   `[incident] alert <ns>/<name>: N groups in ALERT, K new incidents opened in this pass, the limit is
   20: M groups wait for the next pass` and the rest follow in the next passes: 200 claims do not

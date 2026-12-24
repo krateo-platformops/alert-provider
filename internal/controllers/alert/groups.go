@@ -132,6 +132,8 @@ func number(f float64) json.Number { return json.Number(strconv.FormatFloat(f, '
 func (e *external) groups(ctx context.Context, a *v1alpha1.Alert) error {
 	if !a.Grouped() {
 		a.Status.Groups, a.Status.GroupsTruncated = nil, 0
+		e.value(ctx, a)
+		e.track(a)
 		return nil
 	}
 	name := a.Spec.Interval
@@ -149,5 +151,38 @@ func (e *external) groups(ctx context.Context, a *v1alpha1.Alert) error {
 		return failed(a, fmt.Errorf("status.groups: %w", err))
 	}
 	a.Status.Groups, a.Status.GroupsTruncated = Groups(a.Spec, a.Status.Groups, buckets, start, interval, n)
+	a.Status.Value = ""
+	e.track(a)
 	return nil
+}
+
+// value is status.value of an ungrouped Alert that compares an aggregated value: its one series'
+// value in the last completed interval, while it is ALERT, from the same select and window as
+// status.groups. A failed read leaves it as it was: the value only completes a prompt, and never
+// fails the pass.
+func (e *external) value(ctx context.Context, a *v1alpha1.Alert) {
+	if !a.IsMetric() || !a.Aggregated() || a.Status.State != "ALERT" {
+		a.Status.Value = ""
+		return
+	}
+	name := a.Spec.Interval
+	if name == "" {
+		name = "5m"
+	}
+	interval, ok := intervals[name]
+	if !ok {
+		return
+	}
+	n := a.Windows()
+	start, end := Window(clock(), interval, n)
+	buckets, err := e.hdx.GroupBuckets(ctx, e.tileSource, e.sel, name, start, end)
+	if err != nil {
+		return
+	}
+	one, _ := Groups(a.Spec, nil, buckets, start, interval, n)
+	if len(one) == 1 {
+		a.Status.Value = one[0].Value
+	} else {
+		a.Status.Value = ""
+	}
 }

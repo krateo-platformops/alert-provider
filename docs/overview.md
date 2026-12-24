@@ -494,7 +494,7 @@ An incident closes only when ALL of these hold; any other is left as it is:
 - Data arrived. An alert that reads OK may be one nobody is measuring: when collection stops, an
   `above` rule reads the empty window as 0. So, only once there is an incident that could close,
   the provider asks HyperDX whether every piece of the judged window and the recovery time has data.
-  Only an Alert that carries `observability.krateo.io/ok-means-recovered: "true"` is looked at: its owner says that OK means the fault is over. Without it (or with another value) nothing closes, whatever the state and the time.
+  Only an Alert that carries `observability.krateo.io/ok-means-recovered: "true"` is looked at: its owner says that OK means the fault is over. Without it (or with another value) nothing closes, whatever the state and the time. The incidents of the groups of a metric Alert that opens incidents (`spec.opensIncident`) close only with it too, and only on the record of its series (`status.alertedSeries`): see usage, A metric that opens incidents.
   Whatever `recoveredAfter` says, at least ONE complete piece that begins at or after `stateSince` must have data before anything closes (a collector that stopped just after the alert turned OK still fills the pieces from before it), so a `recoveredAfter` shorter than a piece plus the two-minute lag simply takes about that long.
   The window begins at the LATER of one evaluation span (interval times `consecutiveWindows`)
   before `stateSince` rounded down to the interval (HyperDX judges aligned windows), and two spans before the recovery time (`recoveredAfter` at most) ending now:

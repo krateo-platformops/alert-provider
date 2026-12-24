@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
@@ -108,8 +109,24 @@ func GroupKey(g map[string]string) string {
 	return hex.EncodeToString(sum[:8])
 }
 
+// plainText makes a value safe to put in a prompt between backticks and in an annotation: a control
+// character (a newline, an escape) becomes a space and a backtick an apostrophe. Some group values
+// come from objects people name or label, and the prompt is read by a model.
+func plainText(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r == '`':
+			return '\''
+		case unicode.IsControl(r):
+			return ' '
+		}
+		return r
+	}, s)
+}
+
 // GroupText is the group as `key=value, key=value`, in the order of keys (spec.groupBy) and the
-// keys it does not name after them, sorted; clipped. "" for no group.
+// keys it does not name after them, sorted; clipped, with control characters and backticks replaced
+// (plainText). "" for no group.
 func GroupText(g map[string]string, keys []string) string {
 	if len(g) == 0 {
 		return ""
@@ -132,7 +149,7 @@ func GroupText(g map[string]string, keys []string) string {
 	for _, k := range rest {
 		parts = append(parts, k+"="+g[k])
 	}
-	return pyfmt.Cut(strings.Join(parts, ", "), maxGroupText)
+	return pyfmt.Cut(plainText(strings.Join(parts, ", ")), maxGroupText)
 }
 
 // BuildAggregatedPrompt is the RCA prompt of an aggregated alert's incident: no rows, so its entry
@@ -192,8 +209,8 @@ func AggregatedRule(a Alert) string {
 // FireAggregated is one evaluation of an aggregated alert in ALERT whose spec.opensIncident is set:
 // for each group in ALERT, an incident of that group covers the firing, or a new one opens, without
 // a comparison (there are no rows). At most MaxNew new incidents open per pass; the rest wait.
-// Analyses run off this call. Nothing is ever closed here: an incident of a group that is gone is
-// not a recovery, and a person closes it (see recoverable).
+// Analyses run off this call. Nothing is closed here: an incident of a group that is gone is not a
+// recovery, and a person closes it unless its alert records its series (see Recovered.Series).
 func (w *Writer) FireAggregated(ctx context.Context, alert Alert) {
 	ctx, span := tracing.Start(ctx, spanFire, trace.WithAttributes(alertAttrs(alert.Namespace, alert.Name)...))
 	defer span.End()
@@ -216,7 +233,11 @@ func (w *Writer) FireAggregated(ctx context.Context, alert Alert) {
 	key := ns + "/" + alert.Name
 	groups := ag.Groups
 	if len(ag.GroupBy) == 0 {
+		// One series, the alert's own: its value, when a pass has read it, is the one entry.
 		groups = []FiringGroup{{}}
+		if len(ag.Groups) > 0 {
+			groups = []FiringGroup{{Value: ag.Groups[0].Value, Since: ag.Groups[0].Since}}
+		}
 	}
 	if len(groups) == 0 {
 		log.Info(fmt.Sprintf(NoGroupsText, key))

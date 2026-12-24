@@ -69,6 +69,13 @@ func TestTheCRDCarriesEveryField(t *testing.T) {
 	if got, want := keys(groups.Items.Schema.Properties), jsonFields(reflect.TypeOf(AlertGroup{})); !reflect.DeepEqual(got, want) {
 		t.Errorf("status.groups[]: CRD %v, types %v", got, want)
 	}
+	series := props["status"].Properties["alertedSeries"]
+	if series.Items == nil || series.Items.Schema == nil {
+		t.Fatal("status.alertedSeries has no item schema")
+	}
+	if got, want := keys(series.Items.Schema.Properties), jsonFields(reflect.TypeOf(AlertedSeries{})); !reflect.DeepEqual(got, want) {
+		t.Errorf("status.alertedSeries[]: CRD %v, types %v", got, want)
+	}
 }
 
 // TestTheMetricCRDCarriesEveryField holds the hand-written Metric CRD to its type.
