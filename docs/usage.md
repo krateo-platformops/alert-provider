@@ -178,8 +178,9 @@ spec:
   with the Alert's labels and group, in every piece of the recovery time and in at least one complete
   piece after its last breach. A series that stopped reporting keeps them open. Nothing is closed
   when the record cannot vouch for it: an Alert CRD that predates `status.alertedSeries` (the fields
-  are pruned), an incident opened before `status.seriesTrackedSince`, or more than 50 series that
-  breached (`status.alertedSeriesFull`). Never a `Critical` incident. Each close carries the
+  are pruned), an incident opened before `status.seriesTrackedSince`, more than 50 series that
+  breached (`status.alertedSeriesFull`), or an incident whose series is not in the record (its status
+  write was lost). One such incident holds back all the others of its Alert. Never a `Critical` incident. Each close carries the
   annotation `observability.krateo.io/closed-because`, one sentence of times and counts, and the log
   says once per incident why one stays open. The record is dropped when the Alert has no open
   incident and reads OK.

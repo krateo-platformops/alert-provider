@@ -171,6 +171,7 @@ func TestAMarkedMetricAlertHandsTheWriterItsSeriesProof(t *testing.T) {
 			a.Spec.GroupBy = []string{"ns", "pvc"}
 			ts := metaTime(at.Add(-3 * time.Hour))
 			a.Status.SeriesTrackedSince = &ts
+			a.Status.AlertedSeries = []v1alpha1.AlertedSeries{{Group: claimGroup("a"), LastBreachAt: ts}}
 			if row.mod != nil {
 				row.mod(a)
 			}
@@ -184,6 +185,9 @@ func TestAMarkedMetricAlertHandsTheWriterItsSeriesProof(t *testing.T) {
 				t.Errorf("unproven %q, want %q", p.Unproven, row.want)
 			}
 			eq(t, "tracked since", !p.TrackedSince.IsZero(), row.since)
+			if row.since {
+				eq(t, "recorded", p.Recorded, map[string]bool{incident.GroupKey(claimGroup("a")): true})
+			}
 		})
 	}
 	// an Alert that is not a metric Alert hands none: its group incidents stay with a person

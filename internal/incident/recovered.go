@@ -60,6 +60,11 @@ type Series struct {
 	// Unproven, when not empty, says why the record cannot vouch for the Alert (the CRD keeps none, or
 	// more series breached than it holds): nothing is closed, and the log says why once per incident.
 	Unproven string
+	// Recorded are the groups of the record, as GroupKey hashes (GroupAll for an Alert that is not
+	// grouped), as the incidents' label carries them. An incident whose group is not in it was
+	// opened for a series the record never saw (the status write failed, a restart came between,
+	// the list was dropped as a firing came in): nothing vouches for that series.
+	Recorded map[string]bool
 }
 
 // AnnotationClosedBecause, on an incident this provider closed as recovered, says why it did: when
@@ -78,6 +83,9 @@ func (s *Series) blocks(incident map[string]any) string {
 	}
 	if created, ok := timestamp(metadata(incident)["creationTimestamp"]); !ok || created.Before(s.TrackedSince) {
 		return "the incident was opened before the series of its alert were recorded"
+	}
+	if g, _ := labelsOf(incident)[LabelGroup].(string); !s.Recorded[g] {
+		return "its series is not in the alert's record"
 	}
 	return ""
 }
@@ -663,6 +671,20 @@ func (w *Writer) CloseRecovered(ctx context.Context, r Recovered) int {
 			r.NoOpen()
 		}
 	}
+	// The close is all or none for the group incidents of one Alert: the proof is the Alert's, so one
+	// of them that the record cannot vouch for holds back the others.
+	groupHold, groupWhy := false, ""
+	if r.Series != nil {
+		for _, i := range items {
+			if _, grouped := labelsOf(i)[LabelGroup]; !grouped || !noAnalysis(i) || touched(i) || !recoverable(i, r.Severity, true) {
+				continue
+			}
+			if why := r.Series.blocks(i); why != "" {
+				groupHold, groupWhy = true, why
+				break
+			}
+		}
+	}
 	var candidates, leftovers []map[string]any
 	possible := false
 	for _, i := range items {
@@ -676,7 +698,8 @@ func (w *Writer) CloseRecovered(ctx context.Context, r Recovered) int {
 		}
 		name := ns + "/" + str(metadata(i), "name")
 		if _, grouped := labelsOf(i)[LabelGroup]; grouped && r.Series != nil {
-			if why := r.Series.blocks(i); why != "" {
+			if groupHold {
+				why := groupWhy
 				w.mu.Lock()
 				said := w.noEvidenceSaid[name+"|series"]
 				w.noEvidenceSaid[name+"|series"] = true

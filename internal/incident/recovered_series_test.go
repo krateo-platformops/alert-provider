@@ -28,7 +28,7 @@ func (c *writerCase) seedGroup(name, hash, created string) {
 // 61 minutes, with the sentence of why.
 func seriesRecovered() Recovered {
 	r := recoveredOf()
-	r.Series = &Series{TrackedSince: t0.Add(-3 * time.Hour)}
+	r.Series = &Series{TrackedSince: t0.Add(-3 * time.Hour), Recorded: map[string]bool{"h1": true, "h2": true}}
 	r.Because = "The alert read OK from 2026-12-22T10:59:00Z; every 5m0s piece of the last 60 minutes held data, for each of the 2 series that breached."
 	return r
 }
@@ -81,8 +81,16 @@ func TestEveryReasonThatBlocksTheGroupsFromClosing(t *testing.T) {
 			mod:  func(r *Recovered) { r.Series = &Series{Unproven: "more series breached than the 50 the record holds"} },
 			said: "more series breached than the 50"},
 		{name: "an incident older than the record", closes: 0, create: "2026-12-22T08:00:00Z",
-			mod:  func(r *Recovered) { r.Series = &Series{TrackedSince: t0.Add(-1 * time.Hour)} },
+			mod: func(r *Recovered) {
+				r.Series = &Series{TrackedSince: t0.Add(-1 * time.Hour), Recorded: map[string]bool{"h1": true, "h2": true}}
+			},
 			said: "opened before the series of its alert were recorded"},
+		{name: "an incident whose series is not in the record (status write lost)", closes: 0,
+			mod:  func(r *Recovered) { r.Series.Recorded = map[string]bool{"h1": true} },
+			said: "its series is not in the alert's record"},
+		{name: "an empty record with open incidents", closes: 0,
+			mod:  func(r *Recovered) { r.Series.Recorded = map[string]bool{} },
+			said: "its series is not in the alert's record"},
 		{name: "a series that vanished (no data for it)", closes: 0,
 			mod: func(r *Recovered) {
 				r.Evidence = func(context.Context) error { return errors.New("series 2 of 2 has no points") }
@@ -211,4 +219,32 @@ func TestAnUngroupedAggregatedPromptCarriesTheValue(t *testing.T) {
 	if strings.Contains(prompt, "Its value is") {
 		t.Errorf("the prompt invents a value:\n%s", prompt)
 	}
+}
+
+// All or none: one group incident the record cannot vouch for holds back the others of the Alert,
+// whichever reason it is blocked by, and the ones that are not blocked close once it is gone.
+// MUTATION: judging each incident alone closes g-2 while g-1 stays.
+func TestOneBlockedGroupIncidentHoldsBackTheOthers(t *testing.T) {
+	c, _ := recoveredCase(t)
+	c.seedGroup("g-1", "h1", "2026-12-22T08:00:00Z") // older than the record
+	c.seedGroup("g-2", "h2", openedAfterTracking)
+	r := seriesRecovered()
+	eq(t, "closed", c.w.CloseRecovered(context.Background(), r), 0)
+	eq(t, "g-2 patches", closedCount(c, "g-2"), 0)
+	// the same with the unrecorded group
+	c, _ = recoveredCase(t)
+	c.seedGroup("g-1", "h1", openedAfterTracking)
+	c.seedGroup("g-2", "h2", openedAfterTracking)
+	r.Series.Recorded = map[string]bool{"h2": true}
+	eq(t, "closed", c.w.CloseRecovered(context.Background(), r), 0)
+	eq(t, "g-2 patches", closedCount(c, "g-2"), 0)
+}
+
+// An ungrouped Alert's one incident carries GroupAll, which its record holds as the empty group.
+func TestAnUngroupedAlertsIncidentClosesOnItsOwnRecord(t *testing.T) {
+	c, _ := recoveredCase(t)
+	c.seedGroup("g-1", GroupAll, openedAfterTracking)
+	r := seriesRecovered()
+	r.Series.Recorded = map[string]bool{GroupKey(nil): true}
+	eq(t, "closed", c.w.CloseRecovered(context.Background(), r), 1)
 }

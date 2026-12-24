@@ -142,6 +142,10 @@ func seriesProof(a *v1alpha1.Alert) *incident.Series {
 		p.Unproven = fmt.Sprintf("more series breached than the %d the record holds", v1alpha1.MaxGroups)
 	default:
 		p.TrackedSince = a.Status.SeriesTrackedSince.Time
+		p.Recorded = map[string]bool{}
+		for _, s := range a.Status.AlertedSeries {
+			p.Recorded[incident.GroupKey(s.Group)] = true
+		}
 	}
 	return p
 }
