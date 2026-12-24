@@ -597,5 +597,6 @@ spec:
                   description: >
                     A digest of everything that decides which series the Alert has and what a point of
                     one means (source and metric, aggregation, labels, value expression, groupBy keys in
-                    order, comparator). When it changes, alertedSeries is dropped and seriesTrackedSince starts
-                    again: incidents opened before are left for a person.
+                    order, comparator; the threshold only on a below or below_or_equal Alert, where it is
+                    part of the evaluated formula; never the interval). When it changes, alertedSeries is
+                    dropped and seriesTrackedSince starts again: incidents opened before are left for a person.

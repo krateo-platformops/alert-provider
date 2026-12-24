@@ -191,7 +191,8 @@ func closedBecause(a *v1alpha1.Alert, ev *evidenceQuery, from, at, since time.Ti
 // specDigest is the digest of what decides which series the Alert has and what a point of one
 // means: the source, the select the tile aggregates (metric, aggregation, labels, value
 // expression, formula, groupBy keys in order), the Alert's own groupBy and metricRef, and its
-// comparator (above or below turns what "OK" means around). Not the threshold or the interval. "" when
+// comparator (above or below turns what "OK" means around). Not the interval, and the threshold only
+// where the select carries it (a below or below_or_equal Alert's formula). "" when
 // the pass has no select to read (then the record is neither kept as proven nor dropped here).
 func (e *external) specDigest(a *v1alpha1.Alert) string {
 	if e.tileSource == nil {

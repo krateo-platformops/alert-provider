@@ -377,7 +377,8 @@ type AlertStatus struct {
 	// point of one means: its source and metric, the aggregation, the labels (where), the value
 	// expression, the groupBy keys in order and the comparator. When it changes the record above is dropped and
 	// SeriesTrackedSince starts again, so no older incident is closed on a record made under another
-	// meaning. Not in it: the threshold and the interval, which decide when a series
+	// meaning. Not in it: the interval, and the threshold except on a below or below_or_equal Alert
+	// (there it is part of the evaluated formula, which is in the digest). They decide when a series
 	// breaches, not which series exist (a recorded series did breach, and still has to report).
 	SeriesSpecDigest string `json:"seriesSpecDigest,omitempty"`
 

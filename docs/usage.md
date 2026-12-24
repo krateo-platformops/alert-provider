@@ -185,7 +185,7 @@ spec:
   says once per incident why one stays open. The record is dropped when the Alert has no open
   incident and reads OK. A changed meaning of the Alert (its metric, source, labels, aggregation or
   `groupBy`) drops the record and starts `status.seriesTrackedSince` again, so the incidents open
-  before stay for a person; a changed threshold, interval or text does not (a comparator that flips above and below does, since it turns "OK" around). Raising the threshold closes an incident once the data are OK under the new one. The judgement compares the digest itself, so a change the pass that pushed it did not get to record is refused too.
+  before stay for a person; a changed interval or text does not, and neither does a changed threshold, except on a `below` or `below_or_equal` Alert, whose threshold is part of its evaluated formula (the formula is in the digest). A comparator that flips above and below does start it again, since it turns "OK" around. After the threshold of an `above` Alert is raised, a series between the old and the new threshold counts as OK, and its incident can close. Switching the shortfall setting, or a provider version that builds the query differently, starts every Alert's record again once; the incidents open at that moment stay for a person. The judgement compares the digest itself, so a change the pass that pushed it did not get to record is refused too.
 
   **Limit, planned for 0.2.113:** an Alert whose series is gone for good (a claim deleted) or whose
   list is full keeps ALL of its group incidents open until a person closes them: the provider never
