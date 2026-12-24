@@ -1187,6 +1187,8 @@ func liveState(alert map[string]any) string {
 // recover hands an Alert that is back to normal to the incident writer, off the reconcile: the
 // writer closes the incidents of it that have no analysis (incident.Writer.CloseRecovered). The
 // Alert is judged here, from what the pass already read, so nothing else is asked of HyperDX:
+//   - the Alert declares that OK means recovered (observability.krateo.io/ok-means-recovered: "true");
+//     without it nothing is closed, whatever the state and the time;
 //   - the live state was read and is OK, and has been since status.stateSince, at least
 //     recoveredAfter ago; an empty or unparseable stateSince is not recovered, and neither is a
 //     PENDING or ALERT state (stateSince moves on every transition, so OK, ALERT, OK starts again);
@@ -1201,6 +1203,10 @@ func liveState(alert map[string]any) string {
 // A read that failed never gets here: Observe returns before.
 func (f *firings) recover(ctx context.Context, a *v1alpha1.Alert, live string, m maintenance, ev *evidenceQuery) {
 	if f.recovered == nil || f.recoveredAfter <= 0 || live != "OK" || a.Status.State != "OK" || m.unread != "" {
+		return
+	}
+	// OK is no proof of recovery for most alerts: only one that declares it (AnnotationOKMeansRecovered) is closed.
+	if !a.OKMeansRecovered() {
 		return
 	}
 	since, err := time.Parse(time.RFC3339, a.Status.StateSince)

@@ -475,6 +475,17 @@ func (mg *Alert) Aggregated() bool {
 	return mg.Spec.Aggregation != ""
 }
 
+// AnnotationOKMeansRecovered, "true" on an Alert, says that its OK means the fault is over: only
+// then may config.recoveredAfter close the incident of it. For most alerts it is not so (a row
+// written once at the fault, a row that thins out while the fault stands, a counter), so an Alert
+// without the annotation, or with any other value, is never closed by the provider.
+const AnnotationOKMeansRecovered = "observability.krateo.io/ok-means-recovered"
+
+// OKMeansRecovered says the Alert declared that reading OK is the end of the fault.
+func (mg *Alert) OKMeansRecovered() bool {
+	return mg.Annotations[AnnotationOKMeansRecovered] == "true"
+}
+
 // Paused says the Alert's firings are skipped.
 func (mg *Alert) Paused() bool {
 	return mg.Annotations[AnnotationPaused] == "true"

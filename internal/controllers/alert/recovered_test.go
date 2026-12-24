@@ -31,6 +31,7 @@ func recoveredAlert(since time.Time, state string) *v1alpha1.Alert {
 	a := alertCR("rec", "w", v1alpha1.AlertStatus{State: state, StateSince: since.Format(time.RFC3339)})
 	a.Spec.Interval = "5m"
 	a.Spec.Severity = "Low"
+	a.Annotations = map[string]string{v1alpha1.AnnotationOKMeansRecovered: "true"}
 	// pushed long ago: the OK it reads is the result of an evaluation
 	pushed := metav1.NewTime(since.Add(-24 * time.Hour))
 	a.Status.LastPushedAt = &pushed
@@ -51,6 +52,12 @@ func TestAnAlertOKForLongEnoughIsHandedToTheWriter(t *testing.T) {
 		want  bool
 	}{
 		{"control: OK for 61 minutes", "OK", nil, nil, time.Hour, true},
+		// the marker: only an Alert that declares OK means recovered is closed
+		{"no marker", "OK", func(a *v1alpha1.Alert) { a.Annotations = nil }, nil, time.Hour, false},
+		{"marker false", "OK", func(a *v1alpha1.Alert) { a.Annotations[v1alpha1.AnnotationOKMeansRecovered] = "false" }, nil, time.Hour, false},
+		{"marker with another value", "OK", func(a *v1alpha1.Alert) { a.Annotations[v1alpha1.AnnotationOKMeansRecovered] = "yes" }, nil, time.Hour, false},
+		{"marker with an empty value", "OK", func(a *v1alpha1.Alert) { a.Annotations[v1alpha1.AnnotationOKMeansRecovered] = "" }, nil, time.Hour, false},
+		{"another annotation only", "OK", func(a *v1alpha1.Alert) { a.Annotations = map[string]string{"x/y": "true"} }, nil, time.Hour, false},
 		{"exactly an hour", "OK", func(a *v1alpha1.Alert) { a.Status.StateSince = at.Add(-time.Hour).Format(time.RFC3339) }, nil, time.Hour, true},
 		{"59 minutes", "OK", func(a *v1alpha1.Alert) { a.Status.StateSince = at.Add(-59 * time.Minute).Format(time.RFC3339) }, nil, time.Hour, false},
 		{"switched off", "OK", nil, nil, 0, false},
@@ -64,8 +71,8 @@ func TestAnAlertOKForLongEnoughIsHandedToTheWriter(t *testing.T) {
 		{"no stateSince", "OK", func(a *v1alpha1.Alert) { a.Status.StateSince = "" }, nil, time.Hour, false},
 		{"an unreadable stateSince", "OK", func(a *v1alpha1.Alert) { a.Status.StateSince = "yesterday" }, nil, time.Hour, false},
 		// paused, in maintenance, or windows that could not be read
-		{"paused", "OK", func(a *v1alpha1.Alert) { a.Annotations = map[string]string{v1alpha1.AnnotationPaused: "true"} }, nil, time.Hour, false},
-		{"paused is not 'false'", "OK", func(a *v1alpha1.Alert) { a.Annotations = map[string]string{v1alpha1.AnnotationPaused: "false"} }, nil, time.Hour, true},
+		{"paused", "OK", func(a *v1alpha1.Alert) { a.Annotations[v1alpha1.AnnotationPaused] = "true" }, nil, time.Hour, false},
+		{"paused is not 'false'", "OK", func(a *v1alpha1.Alert) { a.Annotations[v1alpha1.AnnotationPaused] = "false" }, nil, time.Hour, true},
 		{"in a maintenance window", "OK", nil, func(m *maintenance) {
 			m.windows = []v1alpha1.MaintenanceWindow{*declared(nightly, at.Add(-3*time.Hour), nil, 10*time.Minute)}
 		}, time.Hour, false},
@@ -124,6 +131,7 @@ func TestFlappingStartsTheHourAgain(t *testing.T) {
 	a := alertCR("rec", "w", v1alpha1.AlertStatus{})
 	a.Spec.Interval = "5m"
 	a.Spec.Severity = "Low"
+	a.Annotations = map[string]string{v1alpha1.AnnotationOKMeansRecovered: "true"}
 	setClock(t, &now)
 	h := newHarness(t, a)
 	var got []incident.Recovered
@@ -162,6 +170,7 @@ func TestAnAlertWithNoStateIsNeverRecovered(t *testing.T) {
 	now := clockAt(12, 0, 0)
 	a := alertCR("rec", "w", v1alpha1.AlertStatus{})
 	a.Spec.Severity = "Low"
+	a.Annotations = map[string]string{v1alpha1.AnnotationOKMeansRecovered: "true"}
 	setClock(t, &now)
 	h := newHarness(t, a)
 	var got []incident.Recovered
