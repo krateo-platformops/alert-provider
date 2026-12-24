@@ -2,7 +2,11 @@ package alert
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"net"
+	"net/url"
 	"sync"
 	"time"
 
@@ -13,6 +17,7 @@ import (
 	"github.com/krateo-platformops/provider-runtime/pkg/logging"
 
 	"github.com/krateo-platformops/alert-provider/apis/alert/v1alpha1"
+	"github.com/krateo-platformops/alert-provider/internal/httpx"
 	"github.com/krateo-platformops/alert-provider/internal/incident"
 )
 
@@ -29,11 +34,12 @@ var queryFailureTypes = map[string]bool{"QUERY_ERROR": true, "QUERY_TIMEOUT": tr
 const MinEvaluatingWindow = 5 * time.Minute
 
 // queryFailure reads the live HyperDX alert's executionErrors: the type of the newest query failure stamped within recent
-// of at, and whether there is one. A missing field, an empty list and any other error type (a failed webhook) are not one.
-func queryFailure(live map[string]any, at time.Time, recent time.Duration) (string, bool) {
+// of at, whether there is one, and whether the response carries the field at all (reported). An empty list and any other
+// error type (a failed webhook) are not a failure; a response without the field says nothing either way (an older HyperDX).
+func queryFailure(live map[string]any, at time.Time, recent time.Duration) (kind string, failing, reported bool) {
+	_, reported = live["executionErrors"]
 	list, _ := live["executionErrors"].([]any)
 	var newest time.Time
-	kind := ""
 	for _, v := range list {
 		e, _ := v.(map[string]any)
 		typ, _ := e["type"].(string)
@@ -49,12 +55,17 @@ func queryFailure(live map[string]any, at time.Time, recent time.Duration) (stri
 			newest, kind = t, typ
 		}
 	}
-	return kind, kind != ""
+	return kind, kind != "", reported
 }
 
-// evaluatingCondition is the Evaluating condition for kind (the failure type, "" for none). Its message is fixed per kind,
-// with no age: it would change every pass and make a status write of each. The time is the condition's lastTransitionTime.
-func evaluatingCondition(kind string) prv1.Condition {
+// evaluatingCondition is the Evaluating condition for kind (the failure type, "" for none); reported is whether the response
+// carried executionErrors at all. Its message is fixed per kind, with no age: it would change every pass and make a status
+// write of each. The time is the condition's lastTransitionTime.
+func evaluatingCondition(kind string, reported bool) prv1.Condition {
+	if kind == "" && !reported {
+		return prv1.Condition{Type: v1alpha1.TypeEvaluating, Status: metav1.ConditionUnknown, LastTransitionTime: metav1.Now(),
+			Reason: v1alpha1.ReasonNotReported, Message: "This HyperDX does not report whether its evaluation of the Alert failed (no executionErrors field)."}
+	}
 	c := prv1.Condition{Type: v1alpha1.TypeEvaluating, Status: metav1.ConditionTrue, LastTransitionTime: metav1.Now(),
 		Reason: v1alpha1.ReasonEvaluated, Message: "HyperDX has recorded no failed query for this Alert in the last two intervals."}
 	if kind != "" {
@@ -63,6 +74,31 @@ func evaluatingCondition(kind string) prv1.Condition {
 			"and the failed windows are evaluated again when the database answers."
 	}
 	return c
+}
+
+// unreachableCondition is the Evaluating condition of a pass that could not reach HyperDX: nothing is known of the evaluation.
+func unreachableCondition() prv1.Condition {
+	return prv1.Condition{Type: v1alpha1.TypeEvaluating, Status: metav1.ConditionUnknown, LastTransitionTime: metav1.Now(),
+		Reason: v1alpha1.ReasonHyperDXUnreachable, Message: "HyperDX did not answer this pass (network, timeout or a server error), so whether it evaluates the Alert is not known."}
+}
+
+// hyperdxUnreachable says err is HyperDX not answering: the network, a timeout, a dropped connection or a 5xx. A rate-limit
+// refusal (the pass is deferred and the last reading stays) and any other refusal (a 4xx, a refused access key has its own
+// error) are not.
+func hyperdxUnreachable(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	if _, throttled := httpx.Throttled(err); throttled {
+		return false
+	}
+	if c := httpx.Code(err); c != 0 {
+		return c >= 500
+	}
+	var ne net.Error
+	var ue *url.Error
+	return errors.As(err, &ne) || errors.As(err, &ue) || errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
 }
 
 // notEvaluating reports an Alert whose Evaluating condition is False.
@@ -112,12 +148,21 @@ type evaluating struct {
 	lastGood   time.Time
 	checked    bool
 	lastErr    string
+	// start is the first pass this process judged; verified when the open incident was last looked for; ref the newest Alert
+	// that read as unevaluated.
+	start, verified time.Time
+	ref             alertRef
+	interval        time.Duration
 }
 
 type seenAlert struct {
 	failing bool
 	at      time.Time
 }
+
+// alertRef names the Alert the platform incident points at: incident-provider closes an incident whose Alert does not exist
+// after its alert-gone grace, so the reference must be a real Alert, one that is not being evaluated.
+type alertRef struct{ name, namespace string }
 
 func newEvaluating(opt EvaluatingOptions, interval time.Duration, log logging.Logger) *evaluating {
 	if opt.After > 0 && opt.After < MinEvaluatingWindow {
@@ -126,7 +171,7 @@ func newEvaluating(opt EvaluatingOptions, interval time.Duration, log logging.Lo
 	if opt.MinAlerts < 1 {
 		opt.MinAlerts = 3
 	}
-	return &evaluating{opt: opt, gap: interval / 2, ttl: 3*interval + MinEvaluatingWindow, log: log, seen: map[types.UID]seenAlert{}}
+	return &evaluating{opt: opt, interval: interval, gap: interval / 2, ttl: 3*interval + MinEvaluatingWindow, log: log, seen: map[types.UID]seenAlert{}}
 }
 
 // forget drops an Alert that was deleted.
@@ -142,14 +187,31 @@ func (t *evaluating) forget(uid types.UID) {
 // note records what a pass found for one Alert and acts on the whole. failing is whether it is unevaluated and not explained
 // by a declared maintenance window (a window that explains it is not counted as blind, but stays in the total, so a majority
 // has to be unexplained).
-func (t *evaluating) note(ctx context.Context, uid types.UID, failing bool, at time.Time) {
+func (t *evaluating) note(ctx context.Context, a *v1alpha1.Alert, failing bool, at time.Time) {
 	if t == nil || t.opt.After <= 0 || t.opt.Platform == nil {
 		return
 	}
 	t.adopt(ctx)
-	switch t.judge(uid, failing, at) {
+	if failing {
+		t.mu.Lock()
+		t.ref = alertRef{a.Name, a.Namespace}
+		t.mu.Unlock()
+	}
+	switch t.judge(a.UID, failing, at) {
+	case actVerify:
+		open, err := t.opt.Platform.Adopt(ctx)
+		if err != nil {
+			t.say("cannot look for the incident", err)
+			return
+		}
+		t.mu.Lock()
+		t.openNow = open
+		t.mu.Unlock()
 	case actOpen:
-		if _, err := t.opt.Platform.Open(ctx); err != nil {
+		t.mu.Lock()
+		ref := t.ref
+		t.mu.Unlock()
+		if _, err := t.opt.Platform.Open(ctx, ref.name, ref.namespace); err != nil {
 			t.say("cannot open the incident", err)
 			return
 		}
@@ -176,13 +238,13 @@ func (t *evaluating) adopt(ctx context.Context) {
 	if done {
 		return
 	}
-	open, err := t.opt.Platform.Find(ctx)
+	open, err := t.opt.Platform.Adopt(ctx)
 	if err != nil {
 		t.say("cannot look for the incident", err)
 		return
 	}
 	t.mu.Lock()
-	t.checked, t.openNow = true, open != nil
+	t.checked, t.openNow = true, open
 	t.mu.Unlock()
 }
 
@@ -203,6 +265,9 @@ const (
 	actNone act = iota
 	actOpen
 	actClose
+	// actVerify: the incident is believed open while the majority is still blind; look that it is (incident-provider may have
+	// closed it, or a person may have), and open it again when it is not.
+	actVerify
 )
 
 // judge updates the counts and says what to do. While the incident is not open, opening is retried on every pass that finds
@@ -212,6 +277,9 @@ func (t *evaluating) judge(uid types.UID, failing bool, at time.Time) act {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.seen[uid] = seenAlert{failing: failing, at: at}
+	if t.start.IsZero() {
+		t.start = at
+	}
 	total, bad := 0, 0
 	for id, s := range t.seen {
 		if at.Sub(s.at) > t.ttl {
@@ -232,10 +300,19 @@ func (t *evaluating) judge(uid types.UID, failing bool, at time.Time) act {
 		if !t.openNow && at.Sub(t.blindSince) >= t.opt.After {
 			return actOpen
 		}
+		if t.openNow && at.Sub(t.verified) >= t.interval {
+			t.verified = at
+			return actVerify
+		}
 		return actNone
 	}
 	t.blindSince = time.Time{}
 	if !t.openNow {
+		return actNone
+	}
+	// A restart into an open incident has seen only some of the Alerts yet: a good pass counts from MinAlerts seen, or once a
+	// full interval has passed since this process began (a platform with fewer Alerts can still close it).
+	if total < t.opt.MinAlerts && at.Sub(t.start) < t.interval {
 		return actNone
 	}
 	if t.lastGood.IsZero() || at.Sub(t.lastGood) >= t.gap {

@@ -374,6 +374,24 @@ func (c *connector) RateLimitKey(resource.Managed) (string, error) {
 	return c.key, nil
 }
 
+// noteEvaluation tells the platform incident's count whether this pass found the Alert unevaluated. An Alert a declared
+// maintenance window explains is not counted as unevaluated.
+func (e *external) noteEvaluation(ctx context.Context, a *v1alpha1.Alert, failing bool) {
+	failing = failing && a.OpensIncidents(e.home, e.maint.at, e.maint.windows).Reason != v1alpha1.ReasonMaintenanceWindow
+	e.eval.note(ctx, a, failing, e.maint.at)
+}
+
+// unreachable says on the Alert, and to the platform incident's count, that this pass could not reach HyperDX: nothing is
+// evaluated while it does not answer, and no Alert can say so itself. A rate-limit refusal and a refused call (a 4xx) are not
+// this.
+func (e *external) unreachable(ctx context.Context, a *v1alpha1.Alert, err error) {
+	if !hyperdxUnreachable(err) {
+		return
+	}
+	a.SetConditions(unreachableCondition())
+	e.noteEvaluation(ctx, a, true)
+}
+
 // Connect opens a pass: a new HyperDX client, so the pass reads the dashboards afresh, and the
 // HyperDX sources and shared webhook every alert uses. The client drops the shared alerts list on
 // every write it makes to the alerts or dashboards.
@@ -399,6 +417,7 @@ func (c *connector) Connect(ctx context.Context, mg resource.Managed) (reconcile
 		return e, nil
 	}
 	if err != nil {
+		e.unreachable(ctx, a, err)
 		return nil, err
 	}
 	e.sources, e.webhookID = sources, webhookID
@@ -815,6 +834,7 @@ func (e *external) observe(ctx context.Context, mg resource.Managed) (reconciler
 		return obs, nil
 	}
 	if err != nil {
+		e.unreachable(ctx, a, err)
 		return reconciler.ExternalObservation{}, failed(a, err)
 	}
 	if why != "" {
@@ -832,6 +852,7 @@ func (e *external) observe(ctx context.Context, mg resource.Managed) (reconciler
 		return obs, nil
 	}
 	if err != nil {
+		e.unreachable(ctx, a, err)
 		return reconciler.ExternalObservation{}, failed(a, err)
 	}
 	byID := map[string]map[string]any{}
@@ -895,9 +916,9 @@ func (e *external) observe(ctx context.Context, mg resource.Managed) (reconciler
 	a.SetConditions(prv1.Available())
 	// Whether HyperDX could run this Alert's query. A failed one leaves the state as it was, so an OK read here may be old;
 	// the platform incident counts the Alerts that say so, except those a declared maintenance window explains.
-	kind, failing := queryFailure(alert, e.maint.at, recentWindow(a))
-	a.SetConditions(evaluatingCondition(kind))
-	e.eval.note(ctx, a.UID, failing && a.OpensIncidents(e.home, e.maint.at, e.maint.windows).Reason != v1alpha1.ReasonMaintenanceWindow, e.maint.at)
+	kind, failing, reported := queryFailure(alert, e.maint.at, recentWindow(a))
+	a.SetConditions(evaluatingCondition(kind, reported))
+	e.noteEvaluation(ctx, a, failing)
 
 	// The tile first: it decides what is evaluated, so pushing a threshold against a stale query
 	// would briefly evaluate the new bound over the old one. A log alert compares its `where`; a

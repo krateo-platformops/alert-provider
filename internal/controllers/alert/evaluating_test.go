@@ -3,9 +3,13 @@ package alert
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net/url"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -17,6 +21,7 @@ import (
 	"github.com/krateo-platformops/provider-runtime/pkg/logging"
 
 	"github.com/krateo-platformops/alert-provider/apis/alert/v1alpha1"
+	"github.com/krateo-platformops/alert-provider/internal/httpx"
 	"github.com/krateo-platformops/alert-provider/internal/incident"
 )
 
@@ -37,7 +42,6 @@ func TestQueryFailureReadsTheTypeAndTheTimeOnly(t *testing.T) {
 		live map[string]any
 		kind string
 	}{
-		{"no field", map[string]any{}, ""},
 		{"null", map[string]any{"executionErrors": nil}, ""},
 		{"empty list", map[string]any{"executionErrors": []any{}}, ""},
 		{"a query error a minute ago", map[string]any{"executionErrors": []any{execError("QUERY_ERROR", now.Add(-time.Minute))}}, "QUERY_ERROR"},
@@ -52,11 +56,86 @@ func TestQueryFailureReadsTheTypeAndTheTimeOnly(t *testing.T) {
 			execError("QUERY_ERROR", now.Add(-5*time.Minute)), execError("QUERY_TIMEOUT", now.Add(-time.Minute))}}, "QUERY_TIMEOUT"},
 		{"not a list", map[string]any{"executionErrors": "QUERY_ERROR"}, ""},
 	} {
-		kind, failing := queryFailure(c.live, now, recent)
-		if kind != c.kind || failing != (c.kind != "") {
-			t.Errorf("%s: %q %v, want %q", c.name, kind, failing, c.kind)
+		kind, failing, reported := queryFailure(c.live, now, recent)
+		if kind != c.kind || failing != (c.kind != "") || !reported {
+			t.Errorf("%s: %q %v %v, want %q", c.name, kind, failing, reported, c.kind)
 		}
 	}
+	// a response without the field says nothing; an empty list says "no failure"
+	if kind, failing, reported := queryFailure(map[string]any{}, now, recent); kind != "" || failing || reported {
+		t.Errorf("no field: %q %v %v, want reported false", kind, failing, reported)
+	}
+	if _, _, reported := queryFailure(map[string]any{"executionErrors": []any{}}, now, recent); !reported {
+		t.Error("an empty list is a report of no failure")
+	}
+}
+
+// MUTATION: reading a missing field as True fails the first check; counting a refusal or the rate limit as unreachable fails
+// the rows of the refusals.
+func TestHyperDXUnreachableIsTheNetworkAndServerErrorsOnly(t *testing.T) {
+	status := func(code int, throttled bool) error {
+		return fmt.Errorf("pass: %w", &httpx.StatusError{Code: code, URL: "http://hdx/api", Throttled: throttled, RetryAfter: time.Minute})
+	}
+	for _, c := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"no error", nil, false},
+		{"a connection refused", fmt.Errorf("GET: %w", &url.Error{Op: "Get", URL: "http://hdx", Err: syscall.ECONNREFUSED}), true},
+		{"a timeout", fmt.Errorf("GET: %w", context.DeadlineExceeded), true},
+		{"a dropped connection", fmt.Errorf("GET: %w", io.ErrUnexpectedEOF), true},
+		{"a 500", status(500, false), true},
+		{"a 503", status(503, false), true},
+		{"a 504", status(504, false), true},
+		{"the rate limit keeps the last reading", status(429, true), false},
+		{"a refused access key", status(401, false), false},
+		{"a forbidden", status(403, false), false},
+		{"a refused payload", status(422, false), false},
+		{"a pass that was cancelled", context.Canceled, false},
+		{"another error of ours", errors.New("tile has no metric"), false},
+	} {
+		if got := hyperdxUnreachable(c.err); got != c.want {
+			t.Errorf("%s: %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// An Alert whose pass could not reach HyperDX says Unknown / HyperDXUnreachable and counts as unevaluated for the platform
+// incident, so the incident opens when HyperDX itself is down (no pass reaches the executionErrors then).
+func TestAnUnreachableHyperDXCountsAsUnevaluated(t *testing.T) {
+	k := newMemKube()
+	e := newTracker(k, 15*time.Minute)
+	ex := &external{home: ns, eval: e}
+	t0 := clockAt(12, 0, 0)
+	down := fmt.Errorf("GET: %w", &url.Error{Op: "Get", URL: "http://hdx", Err: syscall.ECONNREFUSED})
+	for m := 0; m <= 15; m++ {
+		ex.maint = maintenance{at: t0.Add(time.Duration(m) * time.Minute)}
+		for i := range 4 {
+			a := alertN(i)
+			ex.unreachable(ctx, a, down)
+			c, ok := condition(a)
+			if !ok || c.Status != metav1.ConditionUnknown || c.Reason != string(v1alpha1.ReasonHyperDXUnreachable) {
+				t.Fatalf("condition = %+v %v", c, ok)
+			}
+		}
+	}
+	eq(t, "opened", k.states(), []string{incident.PlatformNotEvaluating + ":Open"})
+	// control: a rate-limit refusal and a refused key are not counted, however long they last
+	k2 := newMemKube()
+	ex2 := &external{home: ns, eval: newTracker(k2, 15*time.Minute)}
+	for m := 0; m <= 40; m++ {
+		ex2.maint = maintenance{at: t0.Add(time.Duration(m) * time.Minute)}
+		for i := range 4 {
+			a := alertN(i)
+			ex2.unreachable(ctx, a, &httpx.StatusError{Code: 429, Throttled: true})
+			ex2.unreachable(ctx, a, &httpx.StatusError{Code: 401})
+			if _, ok := condition(a); ok {
+				t.Fatal("a refusal set the Evaluating condition")
+			}
+		}
+	}
+	eq(t, "nothing opened", len(k2.states()), 0)
 }
 
 func condition(a *v1alpha1.Alert) (metav1.Condition, bool) {
@@ -75,11 +154,17 @@ func TestEvaluatingConditionFollowsTheExecutionErrors(t *testing.T) {
 	setClock(t, &now)
 	h := newHarness(t, alertCR(k, "w", v1alpha1.AlertStatus{}))
 	h.pass(2)
+	id := h.status(k).HyperdxAlertID
+	// a response without executionErrors says nothing: Unknown, never True
+	if c, ok := condition(h.get(k)); !ok || c.Status != metav1.ConditionUnknown || c.Reason != string(v1alpha1.ReasonNotReported) {
+		t.Fatalf("no executionErrors in the response: %+v %v", c, ok)
+	}
+	h.api.Set("alerts", id, map[string]any{"executionErrors": []any{}})
+	h.pass(1)
 	c, ok := condition(h.get(k))
 	if !ok || c.Status != metav1.ConditionTrue || c.Reason != string(v1alpha1.ReasonEvaluated) {
 		t.Fatalf("a clean Alert: %+v %v", c, ok)
 	}
-	id := h.status(k).HyperdxAlertID
 	h.api.Set("alerts", id, map[string]any{"executionErrors": []any{execError("QUERY_TIMEOUT", now.Add(-2*time.Minute))}})
 	now = now.Add(time.Minute)
 	h.pass(1)
@@ -115,11 +200,13 @@ func TestRecoveryNeedsTheAlertEvaluated(t *testing.T) {
 		name string
 		kind string
 		want bool
-	}{{"evaluated", "", true}, {"its query is failing", "QUERY_ERROR", false}} {
+		rep  bool
+	}{{"evaluated", "", true, true}, {"its query is failing", "QUERY_ERROR", false, true},
+		{"an older HyperDX that reports nothing does not block it", "", true, false}} {
 		var got []incident.Recovered
 		f := recoveredFirings(time.Hour, &got)
 		a := recoveredAlert(since, "OK")
-		a.SetConditions(evaluatingCondition(c.kind))
+		a.SetConditions(evaluatingCondition(c.kind, c.rep))
 		f.recover(ctx, a, "OK", maintenance{at: at}, nil, "")
 		if (len(got) == 1) != c.want {
 			t.Errorf("%s: handed over %d, want %v", c.name, len(got), c.want)
@@ -134,6 +221,8 @@ type memKube struct {
 	mu    sync.Mutex
 	objs  map[string]map[string]any
 	order []string
+	// failStatus, when set, fails every status patch; closeExternally is what incident-provider does when the Alert is gone.
+	failStatus error
 }
 
 var gr = schema.GroupResource{Group: "observability.krateo.io", Resource: "incidents"}
@@ -190,6 +279,9 @@ func (m *memKube) Create(_ context.Context, obj map[string]any) (map[string]any,
 func (m *memKube) PatchStatus(_ context.Context, ns, name string, patch map[string]any) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.failStatus != nil {
+		return m.failStatus
+	}
 	o := m.objs[ns+"/"+name]
 	st, _ := o["status"].(map[string]any)
 	if st == nil {
@@ -238,8 +330,13 @@ func newTracker(k incident.Kube, after time.Duration) *evaluating {
 // round is one pass over every Alert: failing[i] is whether Alert i is unevaluated.
 func round(e *evaluating, at time.Time, failing ...bool) {
 	for i, f := range failing {
-		e.note(ctx, types.UID(fmt.Sprint("uid-", i)), f, at)
+		e.note(ctx, alertN(i), f, at)
 	}
+}
+
+// alertN is Alert number i of the tests of the tracker: uid-i, named alert-i.
+func alertN(i int) *v1alpha1.Alert {
+	return &v1alpha1.Alert{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprint("alert-", i), Namespace: ns, UID: types.UID(fmt.Sprint("uid-", i))}}
 }
 
 func TestThePlatformIncidentOpensForAMajorityAfterTheDelay(t *testing.T) {
@@ -363,5 +460,92 @@ func TestADeletedAlertIsForgotten(t *testing.T) {
 	}
 	var none *evaluating
 	none.forget("x") // no tracker: nothing to do
-	none.note(ctx, "x", true, clockAt(12, 0, 0))
+	none.note(ctx, alertN(0), true, clockAt(12, 0, 0))
+}
+
+// A restart into an open incident has seen only some of the Alerts when its first pass runs: a "good" pass there says nothing
+// about the rest, so it counts only from MinAlerts seen, or once a full interval has passed since the start.
+// MUTATION: counting good passes at any total closes the incident on the first rows.
+func TestAFewGoodAlertsAfterARestartDoNotCloseTheIncident(t *testing.T) {
+	k := newMemKube()
+	t0 := clockAt(12, 0, 0)
+	e := newTracker(k, 15*time.Minute)
+	for m := 0; m <= 15; m++ {
+		round(e, t0.Add(time.Duration(m)*time.Minute), true, true, true)
+	}
+	eq(t, "opened", len(k.states()), 1)
+	e2 := newTracker(k, 15*time.Minute) // restarted: its passes reach the Alerts one at a time
+	at := t0.Add(20 * time.Minute)
+	e2.note(ctx, alertN(0), false, at)
+	e2.note(ctx, alertN(0), false, at.Add(31*time.Second))
+	e2.note(ctx, alertN(1), false, at.Add(32*time.Second))
+	e2.note(ctx, alertN(1), false, at.Add(33*time.Second))
+	eq(t, "still open with 2 Alerts seen", k.states(), []string{incident.PlatformNotEvaluating + ":Open"})
+	// 3 seen: the passes count
+	e2.note(ctx, alertN(2), false, at.Add(34*time.Second))
+	e2.note(ctx, alertN(2), false, at.Add(time.Minute))
+	e2.note(ctx, alertN(2), false, at.Add(2*time.Minute))
+	eq(t, "closed from MinAlerts seen", k.states(), []string{incident.PlatformNotEvaluating + ":Closed"})
+	// a platform with fewer Alerts than MinAlerts closes it once a full interval has passed since the start
+	k3 := newMemKube()
+	e3 := newTracker(k3, 15*time.Minute)
+	for m := 0; m <= 15; m++ {
+		round(e3, t0.Add(time.Duration(m)*time.Minute), true, true, true)
+	}
+	e4 := newTracker(k3, 15*time.Minute)
+	for m := 0; m < 3; m++ {
+		round(e4, t0.Add(time.Duration(20+m)*time.Second), false, false)
+	}
+	eq(t, "open inside the first interval", k3.states(), []string{incident.PlatformNotEvaluating + ":Open"})
+	round(e4, t0.Add(20*time.Minute+2*time.Minute), false, false)
+	round(e4, t0.Add(20*time.Minute+3*time.Minute), false, false)
+	eq(t, "closed after the interval", k3.states(), []string{incident.PlatformNotEvaluating + ":Closed"})
+}
+
+// When the incident is closed from outside while most Alerts are still unevaluated (incident-provider's alert-gone close, a
+// person), it is opened again, not forgotten.
+func TestAnIncidentClosedFromOutsideIsOpenedAgain(t *testing.T) {
+	k := newMemKube()
+	t0 := clockAt(12, 0, 0)
+	e := newTracker(k, 15*time.Minute)
+	for m := 0; m <= 15; m++ {
+		round(e, t0.Add(time.Duration(m)*time.Minute), true, true, true)
+	}
+	eq(t, "opened", k.states(), []string{incident.PlatformNotEvaluating + ":Open"})
+	k.objs[ns+"/"+incident.PlatformNotEvaluating]["status"].(map[string]any)["state"] = "Closed"
+	for m := 16; m <= 20; m++ {
+		round(e, t0.Add(time.Duration(m)*time.Minute), true, true, true)
+	}
+	if st := k.states(); len(st) != 2 || !strings.HasPrefix(st[1], incident.PlatformNotEvaluating+"-") || !strings.HasSuffix(st[1], ":Open") {
+		t.Errorf("states = %v, want the closed one and a new open one", st)
+	}
+}
+
+// A declared maintenance window explains an unevaluated Alert: it is not counted as unevaluated, so an outage inside the window
+// opens nothing, and the same outage without the window opens the incident.
+// MUTATION: dropping the window check in noteEvaluation fails the second half.
+func TestAMaintenanceWindowKeepsTheAlertsOutOfTheCount(t *testing.T) {
+	t0 := clockAt(12, 0, 0)
+	for _, c := range []struct {
+		name    string
+		windows []v1alpha1.MaintenanceWindow
+		open    bool
+	}{
+		{"control: no window", nil, true},
+		{"a window that began three hours ago and has no end", []v1alpha1.MaintenanceWindow{*declared(nightly, t0.Add(-3*time.Hour), nil, 10*time.Minute)}, false},
+	} {
+		k := newMemKube()
+		ex := &external{home: ns, eval: newTracker(k, 15*time.Minute)}
+		for m := 0; m <= 30; m++ {
+			ex.maint = maintenance{at: t0.Add(time.Duration(m) * time.Minute), windows: c.windows}
+			for i := range 4 {
+				a := recoveredAlert(t0, "OK")
+				a.Name, a.UID = fmt.Sprint("alert-", i), types.UID(fmt.Sprint("uid-", i))
+				ex.noteEvaluation(ctx, a, true)
+			}
+		}
+		if got := len(k.states()) == 1; got != c.open {
+			t.Errorf("%s: opened %v (%v), want %v", c.name, got, k.states(), c.open)
+		}
+	}
 }

@@ -82,7 +82,7 @@ config:
   # The platform incident "hyperdx-not-evaluating": opened from Kubernetes alone (no ClickHouse, no analysis) when MOST Alerts
   # (more than half, at least notEvaluatingMinAlerts) say that HyperDX's last database query for them failed, on a first pass and
   # on a later one at least this long after it (a Go duration, at least 5m; "0" turns the incident off and leaves each Alert's
-  # Evaluating condition). The default is longer than a planned update that restarts the database. Closes by itself after two
+  # Evaluating condition). An Alert whose pass cannot reach HyperDX counts as unevaluated too. The default is longer than a planned update that restarts the database. Closes by itself after two
   # passes with most Alerts evaluated again. An Alert a declared maintenance window explains is not counted as failing.
   notEvaluatingAfter: 15m
   notEvaluatingMinAlerts: 3
