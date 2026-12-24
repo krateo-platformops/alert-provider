@@ -83,6 +83,9 @@ func TestReadyWhenTheTileIsRefused(t *testing.T) {
 	h := newHarness(t, metricAlertCR(budget, "no-such-metric", "increase", nil))
 	h.reconcileRuntime(budget)
 	now = now.Add(MetricWait)
+	// observeReady resets Ready to the NotObserved marker first (reconcilertest.AssertObserveSetsReady),
+	// which erases the wait's start; the refusal is made by a runtime pass, and observed after it.
+	h.reconcileRuntime(budget)
 	c, _ := h.observeReady(budget)
 	eq(t, "reason", c.Reason, plconditions.ReasonBlockedUntilSpecChange)
 	eq(t, "status", c.Status, metav1.ConditionFalse)
