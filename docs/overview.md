@@ -199,6 +199,7 @@ One `Alert` CR is one HyperDX alert and its own incidents, keyed on the CR's nam
   notification and `{{eventId}}` a hash of the alert, channel and group; HyperDX escapes body and
   title into the JSON string. The reconciler updates an existing webhook whose body differs in
   place (PUT, same id), so an install converges without recreating any alert.
+- HyperDX sends to private addresses only when the host is on `WEBHOOK_HOSTNAME_ALLOWLIST`; without it the notification to this provider is refused (a WEBHOOK_ERROR on the alert and an ERROR history row after a firing). The provider reads the polled state, never HyperDX's history rows, so no firing is lost, but the log line below does not appear.
 - The provider only logs a notification, one line, e.g. `[webhook] '🚨 sre-pod-not-ready' ALERT
   group="k8s.namespace.name:<ns>, k8s.pod.name:<pod>, k8s.container.name:<c>" eventId=<hash>: the
   reconciler evaluates it on its next pass` (each `<key>:<value>`, the key being the tile's alias). Of
