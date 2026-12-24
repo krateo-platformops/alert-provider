@@ -87,6 +87,12 @@ func TestALaterSeverityChangeLeavesTheOpenIncidentAlone(t *testing.T) {
 	wantSeverity(t, first, "Low")
 	name := first["metadata"].(map[string]any)["name"].(string)
 
+	// The comparison names the open incident as the cause of the new firings, so it covers them. Left
+	// at its default (no match) the test only passed while the three firings fell in the same second:
+	// a new incident of the same name is refused as already existing, which reads as "covered", and
+	// one second later a second incident was opened.
+	c.match = name
+
 	// The Alert became Critical, then lost its severity: firings it opens or covers leave the incident as it was.
 	writes := len(c.kube.statusWrites())
 	c.fireSeverity("Critical")

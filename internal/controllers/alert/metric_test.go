@@ -123,7 +123,12 @@ func TestAChangedAggregationIsPushedOntoTheTile(t *testing.T) {
 }
 
 func TestAMissingMetricIsRefused(t *testing.T) {
+	now := clockOn(10, 0, 0)
+	setClock(t, &now)
 	h := newHarness(t, metricAlertCR(budget, "nope", "increase", nil))
+	h.pass(2)
+	eq(t, "waiting first", h.status(budget).Phase, v1alpha1.PhasePending)
+	now = now.Add(MetricWait)
 	h.pass(2)
 	st := h.status(budget)
 	eq(t, "phase", st.Phase, "Invalid")

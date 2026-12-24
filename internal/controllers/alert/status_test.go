@@ -26,12 +26,16 @@ func (h *harness) reconcileRuntime(name string) {
 	}
 }
 
-// An Alert created in the same second as its Metric is refused on its first pass; the pass that
+// An Alert whose Metric never came in time is refused; the pass that
 // then creates its HyperDX alert must clear the refusal in the same status write, not leave a
 // healthy Alert carrying the old error until the next poll.
 func TestThePassThatCreatesTheAlertClearsTheRefusal(t *testing.T) {
+	now := clockOn(10, 0, 0)
+	setClock(t, &now)
 	h := newHarness(t, metricAlertCR(budget, "llm-cost-usd", "increase", nil))
 
+	h.reconcileRuntime(budget)
+	now = now.Add(MetricWait)
 	h.reconcileRuntime(budget)
 	st := h.status(budget)
 	eq(t, "refused phase", st.Phase, v1alpha1.PhaseInvalid)

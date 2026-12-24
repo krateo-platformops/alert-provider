@@ -149,6 +149,10 @@ func Setup(mgr ctrl.Manager, o Options) error {
 		b = b.Watches(&v1alpha1.MaintenanceWindow{}, handler.EnqueueRequestsFromMapFunc(allAlerts(mgr.GetClient())),
 			builder.WithPredicates(predicate.GenerationChangedPredicate{}))
 	}
+	// A Metric made, changed or deleted reconciles the Alerts that name it, so an Alert that waits for
+	// its Metric syncs when it arrives and does not wait for its next poll.
+	b = b.Watches(&v1alpha1.Metric{}, handler.EnqueueRequestsFromMapFunc(alertsOfMetric(mgr.GetClient())),
+		builder.WithPredicates(predicate.GenerationChangedPredicate{}))
 	return b.Complete(ratelimiter.New(name, &warmupEdge{inner: r, kube: mgr.GetClient()}, o.Controller.GlobalRateLimiter))
 }
 
@@ -178,6 +182,14 @@ func (w *warmupEdge) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	if w.kube.Get(ctx, req.NamespacedName, &a) != nil || meta.WasDeleted(&a) {
 		return res, nil
 	}
+	if c := a.GetCondition(prv1.TypeReady); c.Status == metav1.ConditionFalse && c.Reason == prv1.ReasonUnavailable && strings.HasPrefix(c.Message, "waiting for Metric ") {
+		// The end of the wait for a Metric: the pass after it refuses the Alert (a watch on Metric ends the wait early).
+		if left := c.LastTransitionTime.Add(MetricWait).Sub(clock()); left > 0 {
+			if d := left + warmupSlack; res.RequeueAfter <= 0 || d < res.RequeueAfter {
+				res.RequeueAfter = d
+			}
+		}
+	}
 	if until, ok := a.WarmingUntil(); ok {
 		if left := until.Sub(clock()); left > 0 {
 			if d := left + warmupSlack; res.RequeueAfter <= 0 || d < res.RequeueAfter {
@@ -186,6 +198,23 @@ func (w *warmupEdge) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		}
 	}
 	return res, nil
+}
+
+// alertsOfMetric maps a Metric event to a reconcile of the Alerts of its namespace that name it.
+func alertsOfMetric(kube client.Reader) handler.MapFunc {
+	return func(ctx context.Context, o client.Object) []reconcile.Request {
+		var l v1alpha1.AlertList
+		if err := kube.List(ctx, &l, client.InNamespace(o.GetNamespace())); err != nil {
+			return nil // the next poll reads the Metric
+		}
+		var reqs []reconcile.Request
+		for _, a := range l.Items {
+			if a.Spec.MetricRef != nil && a.Spec.MetricRef.Name == o.GetName() {
+				reqs = append(reqs, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: a.Namespace, Name: a.Name}})
+			}
+		}
+		return reqs
+	}
 }
 
 // allAlerts maps a MaintenanceWindow event to a reconcile of every Alert, of every namespace.
@@ -394,6 +423,13 @@ type plan struct {
 	throttled error
 	// invalid is why the threshold is refused; nothing is pushed.
 	invalid string
+	// missingMetric is why tile found no Metric (the text of the refusal it would be). It is set only
+	// by tile and read by observe, which waits for the Metric before it refuses (see waitForMetric).
+	missingMetric string
+	// waiting is the message of the Ready condition while the Alert waits for its Metric; Update
+	// writes phase Pending and pushes nothing.
+	waiting   string
+	waitingAt time.Time
 	// deleteShared is a HyperDX alert several Alerts claimed and none is named after: it is
 	// deleted, so it stops evaluating one Alert's `where` for another.
 	deleteShared string
@@ -551,13 +587,57 @@ func (e *external) refuse(a *v1alpha1.Alert, why string) reconciler.ExternalObse
 	// Ready on every successful Observe (provider-runtime v1.8.0): a refused Alert is not
 	// evaluating anything, and says why, until its spec is fixed. The shared BlockedUntilSpecChange, not
 	// Unavailable: Unavailable means converging, and nothing here converges until the spec changes.
-	a.SetConditions(prv1.Condition{Type: prv1.TypeReady, Status: metav1.ConditionFalse, LastTransitionTime: metav1.Now(),
-		Reason: plconditions.ReasonBlockedUntilSpecChange, Message: why})
+	setRefused(a, why)
 	if a.Status.Phase == v1alpha1.PhaseInvalid && a.Status.Error == why {
 		return reconciler.ExternalObservation{ResourceExists: true, ResourceUpToDate: true}
 	}
 	e.plan.invalid = why
 	return reconciler.ExternalObservation{ResourceExists: true, ResourceUpToDate: false, Diff: "refused: " + why}
+}
+
+// setRefused and setWaiting write Ready for a refused and for a waiting Alert. Observe calls them and
+// update calls them again, because on the pass that adds the finalizer the runtime's own write of the
+// finalizer (a client Update) replaces the object with the API server's copy, whose status has no
+// Ready: what Observe set in memory is gone before the status is written.
+func setRefused(a *v1alpha1.Alert, why string) {
+	a.SetConditions(prv1.Condition{Type: prv1.TypeReady, Status: metav1.ConditionFalse, LastTransitionTime: metav1.Now(),
+		Reason: plconditions.ReasonBlockedUntilSpecChange, Message: why})
+}
+
+func setWaiting(a *v1alpha1.Alert, msg string, at time.Time) {
+	a.SetConditions(prv1.Condition{Type: prv1.TypeReady, Status: metav1.ConditionFalse, LastTransitionTime: metav1.NewTime(at),
+		Reason: prv1.ReasonUnavailable, Message: msg})
+}
+
+// MetricWait is how long an Alert waits for a Metric that does not exist yet before it is refused. A
+// chart that brings an Alert and its Metric together creates the Alert first (Helm sorts the kinds
+// it does not know by name), so for a moment the Metric is missing on a healthy install; a mistyped
+// name is still refused, and visibly, once this has passed.
+const MetricWait = 5 * time.Minute
+
+// waitForMetric is the observation of an Alert whose Metric is not there. Within MetricWait it is not
+// refused: Ready is False with the converging reason (Unavailable, not BlockedUntilSpecChange), the
+// message says what it waits for, the phase is Pending and nothing is written to HyperDX, so an Alert
+// that is already pushed keeps its HyperDX alert and dashboard. The start of the wait is the Ready
+// condition's own transition time, which SetConditions does not move while the message is the same,
+// so it survives a restart, and a changed metricRef (a different message) starts it again. After
+// MetricWait it is refused, with the refusal it always had. An Alert already refused for this very
+// reason stays refused without waiting again.
+func (e *external) waitForMetric(a *v1alpha1.Alert, why string) reconciler.ExternalObservation {
+	if a.Status.Phase == v1alpha1.PhaseInvalid && a.Status.Error == why {
+		return e.refuse(a, why)
+	}
+	msg := "waiting for Metric " + strings.TrimSuffix(strings.TrimPrefix(why, "metricRef "), ": no such Metric.")
+	at := clock()
+	if c := a.GetCondition(prv1.TypeReady); c.Status == metav1.ConditionFalse && c.Reason == prv1.ReasonUnavailable && c.Message == msg {
+		at = c.LastTransitionTime.Time
+	}
+	if clock().Sub(at) >= MetricWait {
+		return e.refuse(a, why)
+	}
+	setWaiting(a, msg, at)
+	e.plan.waiting, e.plan.waitingAt = msg, at
+	return reconciler.ExternalObservation{ResourceExists: true, ResourceUpToDate: false, Diff: msg}
 }
 
 // tile resolves what the Alert's tile aggregates. A row Alert reads the source spec.source names;
@@ -589,7 +669,8 @@ func (e *external) tile(ctx context.Context, a *v1alpha1.Alert) (string, error) 
 	var m v1alpha1.Metric
 	if err := e.kube.Get(ctx, types.NamespacedName{Namespace: ns, Name: ref.Name}, &m); err != nil {
 		if apierrors.IsNotFound(err) {
-			return fmt.Sprintf("metricRef %s/%s: no such Metric.", ns, ref.Name), nil
+			e.plan.missingMetric = fmt.Sprintf("metricRef %s/%s: no such Metric.", ns, ref.Name)
+			return e.plan.missingMetric, nil
 		}
 		return "", err
 	}
@@ -730,6 +811,9 @@ func (e *external) observe(ctx context.Context, mg resource.Managed) (reconciler
 		return reconciler.ExternalObservation{}, failed(a, err)
 	}
 	if why != "" {
+		if why == e.plan.missingMetric {
+			return e.waitForMetric(a, why), nil
+		}
 		return e.refuse(a, why), nil
 	}
 
@@ -941,8 +1025,19 @@ func (e *external) update(ctx context.Context, mg resource.Managed) error {
 	if err := e.plan.throttled; err != nil {
 		return err
 	}
+	if e.plan.waiting != "" {
+		// Waiting for its Metric (see waitForMetric): nothing is pushed or deleted, and the line says
+		// it once, when the wait starts, in words the refusal alert does not count.
+		if a.Status.Phase != v1alpha1.PhasePending || a.Status.Error != "" {
+			logging.WithContext(e.log, ctx).Info(fmt.Sprintf("[reconciler] Alert %s: %s (it becomes Invalid if the Metric is still missing after %s)", hyperdxName(e.home, a), e.plan.waiting, MetricWait))
+		}
+		a.Status.Phase, a.Status.Error = v1alpha1.PhasePending, ""
+		setWaiting(a, e.plan.waiting, e.plan.waitingAt)
+		return nil
+	}
 	if why := e.plan.invalid; why != "" {
 		a.Status.Phase, a.Status.Error = v1alpha1.PhaseInvalid, why
+		setRefused(a, why)
 		logging.WithContext(e.log, ctx).Info(fmt.Sprintf("[reconciler] Alert %s refused: %s", hyperdxName(e.home, a), why))
 		return nil
 	}

@@ -77,7 +77,15 @@ func TestARefusedAlertNeverCarriesUnavailable(t *testing.T) {
 }
 
 func TestReadyWhenTheTileIsRefused(t *testing.T) {
+	// A Metric that is missing is refused only once the wait for it has passed (see waitForMetric).
+	now := clockOn(10, 0, 0)
+	setClock(t, &now)
 	h := newHarness(t, metricAlertCR(budget, "no-such-metric", "increase", nil))
+	h.reconcileRuntime(budget)
+	now = now.Add(MetricWait)
+	// observeReady resets Ready to the NotObserved marker first (reconcilertest.AssertObserveSetsReady),
+	// which erases the wait's start; the refusal is made by a runtime pass, and observed after it.
+	h.reconcileRuntime(budget)
 	c, _ := h.observeReady(budget)
 	eq(t, "reason", c.Reason, plconditions.ReasonBlockedUntilSpecChange)
 	eq(t, "status", c.Status, metav1.ConditionFalse)
