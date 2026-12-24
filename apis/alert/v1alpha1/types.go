@@ -21,7 +21,7 @@ const AnnotationPaused = meta.AnnotationKeyReconciliationPaused
 
 // Phases of an Alert's reconcile (status.phase).
 const (
-	// PhasePending: no HyperDX alert yet.
+	// PhasePending: no HyperDX alert yet, or the Alert waits for a Metric that is not there yet.
 	PhasePending = "Pending"
 	// PhaseInvalid: the threshold can only have one outcome.
 	PhaseInvalid = "Invalid"

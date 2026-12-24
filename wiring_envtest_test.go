@@ -22,6 +22,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
+	prv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
 	"github.com/krateo-platformops/provider-runtime/pkg/logging"
 
 	"github.com/krateo-platformops/alert-provider/apis"
@@ -272,4 +273,35 @@ func conditionOf(a *v1alpha1.Alert, t string) (c struct {
 		}
 	}
 	return c, false
+}
+
+// TestEnvtestAnAlertCreatedBeforeItsMetricSyncsWhenTheMetricArrives is the order a chart gives: the
+// Alert first, its Metric a moment later. Over a real API server, with the poll at an hour: the
+// Alert waits (Pending, Ready False Unavailable, no refusal), and the Metric's event, not the
+// poll, syncs it. It goes red when the Alert is refused at once, or when the Metric is not watched.
+func TestEnvtestAnAlertCreatedBeforeItsMetricSyncsWhenTheMetricArrives(t *testing.T) {
+	w := startWired(t, []string{"crd.alert.yaml", "crd.metric.yaml", "crd.maintenancewindow.yaml"}, true)
+	ctx := context.Background()
+	a := &v1alpha1.Alert{ObjectMeta: metav1.ObjectMeta{Name: "cost", Namespace: "krateo-system"},
+		Spec: v1alpha1.AlertSpec{MetricRef: &v1alpha1.MetricRef{Name: "cost-usd"}, Aggregation: "increase",
+			Interval: "1d", Threshold: "6", ThresholdType: "above", Description: "d"}}
+	if err := w.direct.Create(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the Alert waits for its Metric", func() bool {
+		return w.alert("cost").Status.Phase == v1alpha1.PhasePending &&
+			w.alert("cost").GetCondition(prv1.TypeReady).Message == "waiting for Metric krateo-system/cost-usd"
+	})
+	if r := w.alert("cost").GetCondition(prv1.TypeReady).Reason; r != prv1.ReasonUnavailable {
+		t.Fatalf("ready reason %q while it waits, want Unavailable", r)
+	}
+	m := &v1alpha1.Metric{ObjectMeta: metav1.ObjectMeta{Name: "cost-usd", Namespace: "krateo-system"},
+		Spec: v1alpha1.MetricSpec{MetricName: "agentgateway_gen_ai_client_cost_usd_total", Type: v1alpha1.MetricTypeSum, Unit: "USD"}}
+	time.Sleep(3 * time.Second)
+	if err := w.direct.Create(ctx, m); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the Metric's event syncs the Alert", func() bool {
+		return w.alert("cost").Status.Phase == v1alpha1.PhaseSynced && w.alert("cost").Status.HyperdxAlertID != ""
+	})
 }
