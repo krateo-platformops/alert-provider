@@ -108,8 +108,16 @@
           "type": "integer",
           "minimum": 1,
           "title": "Comparison candidates",
-          "description": "How many of an alert's newest open, analyzed incidents one comparison weighs. An older one can still take a firing as unanalyzed, never through the comparison. Each adds up to about 5,500 characters to the prompt.",
-          "default": 50
+          "description": "How many of an alert's newest open, analyzed incidents one comparison weighs. An older one can still take a firing as unanalyzed, never through the comparison. Each adds up to about 1,000 characters to the prompt (its root cause; the scripts are not sent).",
+          "default": 10
+        },
+        "compareTimeoutSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 900,
+          "title": "Comparison call timeout",
+          "description": "Seconds one comparison call may take. 60 suits a hosted model; an own model on a small machine takes about 180 for ten incidents.",
+          "default": 60
         },
         "incidentCoverWindow": {
           "type": "string",

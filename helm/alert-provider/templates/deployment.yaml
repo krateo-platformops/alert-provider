@@ -279,6 +279,9 @@ spec:
               value: {{ .Values.config.compareModelConfig | quote }}
             - name: MAX_COMPARE_CANDIDATES
               value: {{ .Values.config.maxCompareCandidates | quote }}
+            # Seconds one comparison call may take.
+            - name: COMPARE_TIMEOUT
+              value: {{ .Values.config.compareTimeoutSeconds | quote }}
             # A Go duration: how long an open incident covers firings after it opened or last covered one.
             - name: INCIDENT_COVER_WINDOW
               value: {{ .Values.config.incidentCoverWindow | quote }}

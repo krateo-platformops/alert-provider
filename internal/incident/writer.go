@@ -251,6 +251,8 @@ type Writer struct {
 	// refused holds, per incident, the version at which the API refused a close for good (403, 422: an
 	// admission policy): no attempt is made again until the version changes or refusedFor has passed.
 	refused map[string]refusal
+	// covers counts, per namespace/incident, the covers not yet written to AnnotationCoveredFirings.
+	covers map[string]int
 }
 
 // verdict is a comparison the model answered: the incidents it weighed, the records it saw, and
@@ -293,7 +295,8 @@ func newWriter(cfg Config, kube Kube,
 		closing:        map[string]bool{},
 		noEvidenceSaid: map[string]bool{},
 		refused:        map[string]refusal{},
-		verdicts:       map[string]verdict{}}
+		verdicts:       map[string]verdict{},
+		covers:         map[string]int{}}
 }
 
 // WithDiscovery has w refuse checks that read resources the cluster does not serve (see
@@ -799,14 +802,28 @@ func (w *Writer) recordCover(ctx context.Context, ns string, incident map[string
 	if w.cfg.CoverWindow <= 0 || ended(incident) {
 		return
 	}
+	name := str(metadata(incident), "name")
+	key := ns + "/" + name
+	w.mu.Lock()
+	w.covers[key]++
+	n := w.covers[key]
+	w.mu.Unlock()
 	if since, ok := lastActive(incident); ok && at.Sub(since) < w.cfg.CoverWindow/coverStampsPerWindow {
+		return // counted in the next write
+	}
+	alert := str(labelsOf(incident), LabelAlert)
+	if err := w.kube.Patch(ctx, ns, name, map[string]any{"metadata": map[string]any{
+		"annotations": map[string]any{AnnotationLastCoveredAt: at.UTC().Format(time.RFC3339),
+			AnnotationCoveredFirings: addCovers(annotations(incident)[AnnotationCoveredFirings], n, alert, at)}}}); err != nil {
+		logging.WithContext(w.log, ctx).Info(fmt.Sprintf("[incident] %s/%s: cover time not recorded (%s)", ns, name, err))
 		return
 	}
-	name := str(metadata(incident), "name")
-	if err := w.kube.Patch(ctx, ns, name, map[string]any{"metadata": map[string]any{
-		"annotations": map[string]any{AnnotationLastCoveredAt: at.UTC().Format(time.RFC3339)}}}); err != nil {
-		logging.WithContext(w.log, ctx).Info(fmt.Sprintf("[incident] %s/%s: cover time not recorded (%s)", ns, name, err))
+	w.mu.Lock()
+	w.covers[key] -= n
+	if w.covers[key] <= 0 {
+		delete(w.covers, key)
 	}
+	w.mu.Unlock()
 }
 
 // openOrCover is one firing: an incident pick chooses covers it, or it creates one. It returns
@@ -825,7 +842,25 @@ func (w *Writer) openOrCover(ctx context.Context, ns string, alert Alert, prompt
 	if err != nil {
 		return nil, 0, err
 	}
-	target, stale, err := w.pick(ctx, alert, ns, items, at, grace, rows)
+	// An incident opened under another rule than the Alert has now cannot cover its firing, and is left out of the comparison;
+	// the newest open one of them is named by the incident this firing opens. One without a digest counts as the same rule.
+	var digest, relatedTo string
+	pickFrom := items
+	if alert.group == nil {
+		digest = RuleDigest(alert.Alert)
+		var other []map[string]any
+		pickFrom, other = splitByRule(items, digest)
+		var openOther []map[string]any
+		for _, i := range other {
+			if !ended(i) {
+				openOther = append(openOther, i)
+			}
+		}
+		if o := newest(openOther); o != nil {
+			relatedTo = str(metadata(o), "name")
+		}
+	}
+	target, stale, err := w.pick(ctx, alert, ns, pickFrom, at, grace, rows)
 	if err != nil {
 		return nil, len(stale), err
 	}
@@ -854,6 +889,12 @@ func (w *Writer) openOrCover(ctx context.Context, ns string, alert Alert, prompt
 		}
 		// Two incidents of the same alert and group opened in the same second would share a name.
 		name = IncidentName(alert.Name+"-"+alert.group.hash[:min(len(alert.group.hash), 6)], at)
+	}
+	if digest != "" {
+		ann[AnnotationAlertRule] = digest
+	}
+	if relatedTo != "" {
+		ann[AnnotationRelatedTo] = relatedTo
 	}
 	meta := map[string]any{"name": name, "namespace": ns, "labels": labels}
 	if len(stale) > 0 {

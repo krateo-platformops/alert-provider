@@ -31,9 +31,13 @@ config:
   # and a firing that no open incident covers opens a new incident.
   compareModelSecretName: ""
   # How many of an alert's newest open, analyzed incidents one comparison weighs. An older one
-  # can still take a firing as unanalyzed, never through the comparison. Each adds up to ~5.5k
-  # characters (its root cause and three scripts) to the prompt.
-  maxCompareCandidates: 50
+  # can still take a firing as unanalyzed, never through the comparison. Each adds up to ~1k
+  # characters (its root cause; the scripts are not sent) to the prompt.
+  maxCompareCandidates: 10
+  # Seconds one comparison call may take (0.2.114: a value; it was fixed at 60). A provider-hosted model
+  # needs about 60; an own model on a small machine takes about 180 for ten incidents. The service JWT
+  # outlives it (a longer value only asks for a longer one).
+  compareTimeoutSeconds: 60
   # How long an open, analyzed incident keeps covering its alert's firings after it opened or last
   # covered one (a Go duration: 90m, 24h). Past it the incident is stale: no comparison weighs it,
   # so a firing it would have covered opens a new incident with a fresh RCA, which names it in the
