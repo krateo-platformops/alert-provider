@@ -166,20 +166,40 @@ func TestANeverReadyAlertSaysCreatingWhenConnectFails(t *testing.T) {
 	eq(t, "reason", a.GetCondition(prv1.TypeReady).Reason, prv1.ReasonCreating)
 }
 
+// Observe of an Alert that was never created reads the alerts list first (alert.go, observe: e.alerts.get, which calls
+// hdx.ListAlerts at listcache.go:74), and Update creates it only after that. Connect lists alerts too, but only when it creates the
+// webhook (webhook.go:80, reset), so the webhook is made by a first Connect (a later Connect finds it: webhook.go:47, created=false, no list); the failure is set
+// after that, so the list failure is Observe's own, and the test counts that the hook was hit and not by Connect.
 func TestANeverReadyAlertSaysCreatingWhenObserveFailsBeforeTheAlertIsCreated(t *testing.T) {
 	h := newHarness(t, alertCR("firsto", "SeverityText = 'error'", v1alpha1.AlertStatus{}))
+	a := &v1alpha1.Alert{}
+	if err := h.kube.Get(ctx, types.NamespacedName{Namespace: ns, Name: "firsto"}, a); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.conn.Connect(ctx, a); err != nil { // makes the webhook (and lists alerts once, before the failure is set)
+		t.Fatalf("warm-up connect: %v", err)
+	}
+	hits := 0
 	h.api.Fail = func(method, kind, _ string) int {
 		if method == http.MethodGet && kind == "alerts" {
+			hits++
 			return http.StatusBadGateway
 		}
 		return 0
 	}
-	a, errs := h.firstPass("firsto")
-	if errs.connect != nil {
-		t.Fatalf("connect: %v", errs.connect)
+	ext, err := h.conn.Connect(ctx, a)
+	if err != nil {
+		t.Fatalf("connect must not fail here: %v", err)
 	}
-	if errs.observe == nil || !reconciler.IsReadyAssessed(errs.observe) {
-		t.Fatalf("want a ReadyAssessed error from Observe, got %v", errs.observe)
+	if hits != 0 {
+		t.Fatalf("connect listed alerts %d times: the hook would hit Connect, not Observe", hits)
+	}
+	_, oerr := ext.Observe(ctx, a)
+	if hits == 0 {
+		t.Fatal("the failing hook was never hit: this test proves nothing")
+	}
+	if oerr == nil || !reconciler.IsReadyAssessed(oerr) {
+		t.Fatalf("want a ReadyAssessed error from Observe, got %v", oerr)
 	}
 	eq(t, "reason", a.GetCondition(prv1.TypeReady).Reason, prv1.ReasonCreating)
 }
