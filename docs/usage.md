@@ -173,7 +173,7 @@ spec:
 - A group that disappears (a claim deleted) is not a recovery and closes nothing. Without the
   marker `observability.krateo.io/ok-means-recovered: "true"` on the Alert, a person closes the
   incidents of its groups. With the marker, `recoveredAfter` closes them by itself, all of the
-  Alert's incidents in one pass, and only when the Alert has been OK for that time AND every series
+  Alert's incidents in one pass (a process reads its very first close back before it closes another), and only when the Alert has been OK for that time AND every series
   that breached (listed in `status.alertedSeries`, with when each last breached) has data again,
   with the Alert's labels and group, in every piece of the recovery time and in at least one complete
   piece after its last breach. A series that stopped reporting keeps them open. Nothing is closed

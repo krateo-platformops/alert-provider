@@ -37,18 +37,36 @@ const openedAfterTracking = "2026-12-22T09:00:00Z"
 
 func TestTheIncidentsOfTheGroupsCloseTogetherWithTheSentenceOfWhy(t *testing.T) {
 	c, _ := recoveredCase(t)
+	// A process reads back its first close before it closes another (one close, then the history is
+	// checked): that is the writer's existing rule, not this feature's. Here the history is verified.
+	c.w.closeVerified = true
 	c.seedGroup("g-1", "h1", openedAfterTracking)
 	c.seedGroup("g-2", "h2", openedAfterTracking)
 	eq(t, "closed", c.w.CloseRecovered(context.Background(), seriesRecovered()), 2)
 	for _, n := range []string{"g-1", "g-2"} {
 		patches := c.kube.objectPatches(n)
 		eq(t, n+" one patch", len(patches), 1)
+		if len(patches) != 1 {
+			continue
+		}
 		ann := patches[0]["metadata"].(map[string]any)["annotations"].(map[string]any)
 		// the sentence is in the same patch as the reason: one write, never one without the other
 		eq(t, n+" reason", ann[AnnotationClosedReason], ClosedAlertRecovered)
 		eq(t, n+" because", ann[AnnotationClosedBecause], seriesRecovered().Because)
 		eq(t, n+" spec", patches[0]["spec"], map[string]any{"closed": true})
 	}
+}
+
+// The first close of a process is read back before another is closed (the writer's rule since
+// 0.2.107): with a fresh writer one of the two group incidents closes, and the other in the next pass.
+func TestTheFirstCloseOfAProcessIsOneEvenForGroupIncidents(t *testing.T) {
+	c, _ := recoveredCase(t)
+	c.seedGroup("g-1", "h1", openedAfterTracking)
+	c.seedGroup("g-2", "h2", openedAfterTracking)
+	eq(t, "first pass", c.w.CloseRecovered(context.Background(), seriesRecovered()), 1)
+	c.again()
+	eq(t, "next pass", c.w.CloseRecovered(context.Background(), seriesRecovered()), 1)
+	eq(t, "both closed", closedCount(c, "g-1")+closedCount(c, "g-2"), 2)
 }
 
 // Without a sentence nothing is written for it.
@@ -108,6 +126,7 @@ func TestEveryReasonThatBlocksTheGroupsFromClosing(t *testing.T) {
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			c, _ := recoveredCase(t)
+			c.w.closeVerified = true // the first-close rule is not what these rows test
 			created := row.create
 			if created == "" {
 				created = openedAfterTracking

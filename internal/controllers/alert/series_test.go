@@ -16,12 +16,12 @@ import (
 // The series of a metric Alert that opens incidents and carries the marker are recorded, and the
 // incidents of its groups close only when every one has data again.
 
-func claimGroup(n string) map[string]string { return map[string]string{"ns": "a", "pvc": n} }
+func seriesGroup(n string) map[string]string { return map[string]string{"ns": "a", "pvc": n} }
 
 func TestTrackSeriesKeepsEveryBreachingGroupOnce(t *testing.T) {
 	now := time.Date(2026, 12, 22, 12, 0, 30, 0, time.UTC)
 	got, full := TrackSeries(nil, false, now, 5*time.Minute,
-		[]v1alpha1.AlertGroup{{Group: claimGroup("b")}, {Group: claimGroup("a")}}, 0)
+		[]v1alpha1.AlertGroup{{Group: seriesGroup("b")}, {Group: seriesGroup("a")}}, 0)
 	eq(t, "full", full, false)
 	eq(t, "series", len(got), 2)
 	eq(t, "sorted", got[0].Group["pvc"], "a")
@@ -29,10 +29,10 @@ func TestTrackSeriesKeepsEveryBreachingGroupOnce(t *testing.T) {
 
 	// a steady breach does not move the time within one piece, and does after it
 	later := now.Add(2 * time.Minute)
-	got2, _ := TrackSeries(got, false, later, 5*time.Minute, []v1alpha1.AlertGroup{{Group: claimGroup("a")}}, 0)
+	got2, _ := TrackSeries(got, false, later, 5*time.Minute, []v1alpha1.AlertGroup{{Group: seriesGroup("a")}}, 0)
 	eq(t, "kept", len(got2), 2)
 	eq(t, "not rewritten", got2[0].LastBreachAt.Time, now.Truncate(time.Second))
-	got3, _ := TrackSeries(got, false, now.Add(6*time.Minute), 5*time.Minute, []v1alpha1.AlertGroup{{Group: claimGroup("a")}}, 0)
+	got3, _ := TrackSeries(got, false, now.Add(6*time.Minute), 5*time.Minute, []v1alpha1.AlertGroup{{Group: seriesGroup("a")}}, 0)
 	eq(t, "moved", got3[0].LastBreachAt.Time, now.Add(6*time.Minute).Truncate(time.Second))
 	eq(t, "the silent one is kept", got3[1].Group["pvc"], "b")
 }
@@ -84,7 +84,7 @@ func TestOnlyAMarkedMetricAlertThatOpensIncidentsIsTracked(t *testing.T) {
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			a := trackedAlert("ALERT")
-			a.Status.Groups = []v1alpha1.AlertGroup{{Group: claimGroup("a"), Value: "93", Since: "x"}}
+			a.Status.Groups = []v1alpha1.AlertGroup{{Group: seriesGroup("a"), Value: "93", Since: "x"}}
 			if row.mod != nil {
 				row.mod(a)
 			}
@@ -95,7 +95,7 @@ func TestOnlyAMarkedMetricAlertThatOpensIncidentsIsTracked(t *testing.T) {
 	// the marker taken off clears what was kept
 	a := trackedAlert("OK")
 	ts := metaTime(now)
-	a.Status.SeriesTrackedSince, a.Status.AlertedSeries = &ts, []v1alpha1.AlertedSeries{{Group: claimGroup("a"), LastBreachAt: ts}}
+	a.Status.SeriesTrackedSince, a.Status.AlertedSeries = &ts, []v1alpha1.AlertedSeries{{Group: seriesGroup("a"), LastBreachAt: ts}}
 	a.Annotations = nil
 	(&external{firings: &firings{}}).track(a)
 	eq(t, "cleared", a.Status.SeriesTrackedSince == nil && a.Status.AlertedSeries == nil, true)
@@ -127,7 +127,7 @@ func TestTheRecordIsDroppedOnlyWhenNothingIsOpenAndTheAlertReadsOK(t *testing.T)
 	f := &firings{}
 	e := &external{firings: f}
 	a := trackedAlert("ALERT")
-	a.Status.Groups = []v1alpha1.AlertGroup{{Group: claimGroup("a"), Value: "93", Since: "x"}}
+	a.Status.Groups = []v1alpha1.AlertGroup{{Group: seriesGroup("a"), Value: "93", Since: "x"}}
 	e.track(a)
 	eq(t, "recorded", len(a.Status.AlertedSeries), 1)
 
@@ -136,7 +136,7 @@ func TestTheRecordIsDroppedOnlyWhenNothingIsOpenAndTheAlertReadsOK(t *testing.T)
 	eq(t, "kept at OK with no word from the writer", len(a.Status.AlertedSeries), 1)
 
 	f.markNoOpen(a.UID)
-	a.Status.State, a.Status.Groups = "ALERT", []v1alpha1.AlertGroup{{Group: claimGroup("b"), Value: "95", Since: "x"}}
+	a.Status.State, a.Status.Groups = "ALERT", []v1alpha1.AlertGroup{{Group: seriesGroup("b"), Value: "95", Since: "x"}}
 	e.track(a) // a breach: the mark is void
 	a.Status.State, a.Status.Groups = "OK", nil
 	e.track(a)
@@ -171,7 +171,7 @@ func TestAMarkedMetricAlertHandsTheWriterItsSeriesProof(t *testing.T) {
 			a.Spec.GroupBy = []string{"ns", "pvc"}
 			ts := metaTime(at.Add(-3 * time.Hour))
 			a.Status.SeriesTrackedSince = &ts
-			a.Status.AlertedSeries = []v1alpha1.AlertedSeries{{Group: claimGroup("a"), LastBreachAt: ts}}
+			a.Status.AlertedSeries = []v1alpha1.AlertedSeries{{Group: seriesGroup("a"), LastBreachAt: ts}}
 			if row.mod != nil {
 				row.mod(a)
 			}
@@ -186,7 +186,7 @@ func TestAMarkedMetricAlertHandsTheWriterItsSeriesProof(t *testing.T) {
 			}
 			eq(t, "tracked since", !p.TrackedSince.IsZero(), row.since)
 			if row.since {
-				eq(t, "recorded", p.Recorded, map[string]bool{incident.GroupKey(claimGroup("a")): true})
+				eq(t, "recorded", p.Recorded, map[string]bool{incident.GroupKey(seriesGroup("a")): true})
 			}
 		})
 	}
