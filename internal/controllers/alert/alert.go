@@ -1016,7 +1016,7 @@ func (e *external) update(ctx context.Context, mg resource.Managed) error {
 		// Waiting for its Metric (see waitForMetric): nothing is pushed or deleted, and the line says
 		// it once, when the wait starts, in words the refusal alert does not count.
 		if a.Status.Phase != v1alpha1.PhasePending || a.Status.Error != "" {
-			logging.WithContext(e.log, ctx).Info(fmt.Sprintf("[reconciler] Alert %s: %s (it stays Invalid if the Metric is still missing after %s)", hyperdxName(e.home, a), e.plan.waiting, MetricWait))
+			logging.WithContext(e.log, ctx).Info(fmt.Sprintf("[reconciler] Alert %s: %s (it becomes Invalid if the Metric is still missing after %s)", hyperdxName(e.home, a), e.plan.waiting, MetricWait))
 		}
 		a.Status.Phase, a.Status.Error = v1alpha1.PhasePending, ""
 		return nil
