@@ -12,7 +12,6 @@ metadata:
   name: krateo-composition-reconcile-error
   namespace: krateo-system
   labels:
-    app.kubernetes.io/managed-by: alert-provider
     observability.krateo.io/default: "true"
 spec:
   displayName: "Krateo — composition reconcile errors"
@@ -34,7 +33,6 @@ metadata:
   name: krateo-platform-crashloop
   namespace: krateo-system
   labels:
-    app.kubernetes.io/managed-by: alert-provider
     observability.krateo.io/default: "true"
 spec:
   displayName: "Krateo — platform pod crash-looping"
@@ -61,7 +59,6 @@ metadata:
   name: krateo-platform-image-pull-failure
   namespace: krateo-system
   labels:
-    app.kubernetes.io/managed-by: alert-provider
     observability.krateo.io/default: "true"
 spec:
   displayName: "Krateo — platform image pull failing"
