@@ -428,7 +428,8 @@ type plan struct {
 	missingMetric string
 	// waiting is the message of the Ready condition while the Alert waits for its Metric; Update
 	// writes phase Pending and pushes nothing.
-	waiting string
+	waiting   string
+	waitingAt time.Time
 	// deleteShared is a HyperDX alert several Alerts claimed and none is named after: it is
 	// deleted, so it stops evaluating one Alert's `where` for another.
 	deleteShared string
@@ -586,13 +587,26 @@ func (e *external) refuse(a *v1alpha1.Alert, why string) reconciler.ExternalObse
 	// Ready on every successful Observe (provider-runtime v1.8.0): a refused Alert is not
 	// evaluating anything, and says why, until its spec is fixed. The shared BlockedUntilSpecChange, not
 	// Unavailable: Unavailable means converging, and nothing here converges until the spec changes.
-	a.SetConditions(prv1.Condition{Type: prv1.TypeReady, Status: metav1.ConditionFalse, LastTransitionTime: metav1.Now(),
-		Reason: plconditions.ReasonBlockedUntilSpecChange, Message: why})
+	setRefused(a, why)
 	if a.Status.Phase == v1alpha1.PhaseInvalid && a.Status.Error == why {
 		return reconciler.ExternalObservation{ResourceExists: true, ResourceUpToDate: true}
 	}
 	e.plan.invalid = why
 	return reconciler.ExternalObservation{ResourceExists: true, ResourceUpToDate: false, Diff: "refused: " + why}
+}
+
+// setRefused and setWaiting write Ready for a refused and for a waiting Alert. Observe calls them and
+// update calls them again, because on the pass that adds the finalizer the runtime's own write of the
+// finalizer (a client Update) replaces the object with the API server's copy, whose status has no
+// Ready: what Observe set in memory is gone before the status is written.
+func setRefused(a *v1alpha1.Alert, why string) {
+	a.SetConditions(prv1.Condition{Type: prv1.TypeReady, Status: metav1.ConditionFalse, LastTransitionTime: metav1.Now(),
+		Reason: plconditions.ReasonBlockedUntilSpecChange, Message: why})
+}
+
+func setWaiting(a *v1alpha1.Alert, msg string, at time.Time) {
+	a.SetConditions(prv1.Condition{Type: prv1.TypeReady, Status: metav1.ConditionFalse, LastTransitionTime: metav1.NewTime(at),
+		Reason: prv1.ReasonUnavailable, Message: msg})
 }
 
 // MetricWait is how long an Alert waits for a Metric that does not exist yet before it is refused. A
@@ -621,9 +635,8 @@ func (e *external) waitForMetric(a *v1alpha1.Alert, why string) reconciler.Exter
 	if clock().Sub(at) >= MetricWait {
 		return e.refuse(a, why)
 	}
-	a.SetConditions(prv1.Condition{Type: prv1.TypeReady, Status: metav1.ConditionFalse, LastTransitionTime: metav1.NewTime(at),
-		Reason: prv1.ReasonUnavailable, Message: msg})
-	e.plan.waiting = msg
+	setWaiting(a, msg, at)
+	e.plan.waiting, e.plan.waitingAt = msg, at
 	return reconciler.ExternalObservation{ResourceExists: true, ResourceUpToDate: false, Diff: msg}
 }
 
@@ -1019,10 +1032,12 @@ func (e *external) update(ctx context.Context, mg resource.Managed) error {
 			logging.WithContext(e.log, ctx).Info(fmt.Sprintf("[reconciler] Alert %s: %s (it becomes Invalid if the Metric is still missing after %s)", hyperdxName(e.home, a), e.plan.waiting, MetricWait))
 		}
 		a.Status.Phase, a.Status.Error = v1alpha1.PhasePending, ""
+		setWaiting(a, e.plan.waiting, e.plan.waitingAt)
 		return nil
 	}
 	if why := e.plan.invalid; why != "" {
 		a.Status.Phase, a.Status.Error = v1alpha1.PhaseInvalid, why
+		setRefused(a, why)
 		logging.WithContext(e.log, ctx).Info(fmt.Sprintf("[reconciler] Alert %s refused: %s", hyperdxName(e.home, a), why))
 		return nil
 	}
