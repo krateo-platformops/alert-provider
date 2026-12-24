@@ -267,3 +267,26 @@ func TestAnUngroupedAlertsIncidentClosesOnItsOwnRecord(t *testing.T) {
 	r.Series.Recorded = map[string]bool{GroupKey(nil): true}
 	eq(t, "closed", c.w.CloseRecovered(context.Background(), r), 1)
 }
+
+// A firing that comes in while the list is being read opens an incident the list does not show: the
+// record of its series must stay, so "nothing open" is not said.
+// MUTATION: calling NoOpen without the count of firings drops the record under the new incident.
+func TestNoOpenIsNotSaidWhenAFiringCameInDuringTheList(t *testing.T) {
+	c, _ := recoveredCase(t)
+	said := 0
+	r := seriesRecovered()
+	r.NoOpen = func() { said++ }
+	c.w.kube = &afterList{Kube: c.kube, after: func() {
+		c.w.mu.Lock()
+		c.w.fired[ns+"/"+alertName]++ // what the start of a firing does
+		c.w.mu.Unlock()
+	}}
+	c.w.CloseRecovered(context.Background(), r)
+	eq(t, "said", said, 0)
+	// control: with no firing meanwhile it is said
+	c, _ = recoveredCase(t)
+	said = 0
+	r.NoOpen = func() { said++ }
+	c.w.CloseRecovered(context.Background(), r)
+	eq(t, "said", said, 1)
+}

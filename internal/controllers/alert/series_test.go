@@ -288,3 +288,97 @@ func TestTheSentenceOfWhyHasTimesAndCountsOnly(t *testing.T) {
 	eq(t, "sentence", s, "The alert read OK from 2026-12-22T11:06:30Z; every 5m0s piece of the last 60 minutes held data, for each of the 2 series that breached.")
 	eq(t, "no evidence, no sentence", closedBecause(a, nil, seriesAt, seriesAt, seriesAt, 0), "")
 }
+
+// ---- the record is kept only under the spec it was made under ----
+
+func digestExternal(where string, groupBy ...string) *external {
+	var keys []hyperdx.GroupKey
+	for range groupBy {
+		keys = append(keys, hyperdx.GroupKey{})
+	}
+	return &external{firings: &firings{}, tileSource: map[string]any{"id": "metrics"},
+		sel: hyperdx.Select{AggFn: "min", Where: where, MetricName: "vol", MetricType: "gauge", GroupBy: keys}}
+}
+
+// trackedAt makes the record of one breaching series under (a, e) at now.
+func trackedAt(t *testing.T, a *v1alpha1.Alert, e *external, now time.Time) {
+	t.Helper()
+	setClock(t, &now)
+	a.Status.State = "ALERT"
+	a.Status.Groups = []v1alpha1.AlertGroup{{Group: map[string]string{"pvc": "a"}, Value: "93", Since: "x"}}
+	e.track(a)
+	eq(t, "recorded", len(a.Status.AlertedSeries), 1)
+}
+
+// MUTATION: leaving the digest out of track (or comparing nothing) keeps the record of pvc=a under a
+// spec that has no groupBy, where one aggregate series would vouch for the deleted claim.
+func TestAChangedMeaningDropsTheRecordAndStartsTheAgeAgain(t *testing.T) {
+	start := time.Date(2026, 12, 22, 9, 0, 0, 0, time.UTC)
+	later := start.Add(3 * time.Hour)
+	for _, row := range []struct {
+		name string
+		mod  func(a *v1alpha1.Alert, e *external)
+		kept bool
+	}{
+		{"unchanged", nil, true},
+		{"only an annotation and the text changed", func(a *v1alpha1.Alert, e *external) {
+			a.Annotations["note"] = "x"
+			a.Spec.Description = "another sentence"
+			a.Spec.DisplayName = "another name"
+		}, true},
+		{"the threshold and the interval changed", func(a *v1alpha1.Alert, e *external) {
+			a.Spec.Threshold = "50"
+			a.Spec.Interval = "15m"
+		}, true},
+		{"groupBy [pvc] to []", func(a *v1alpha1.Alert, e *external) {
+			a.Spec.GroupBy = nil
+			e.sel.GroupBy = nil
+		}, false},
+		{"groupBy [ns, pvc] to [ns]", func(a *v1alpha1.Alert, e *external) {
+			a.Spec.GroupBy = []string{"ns"}
+			e.sel.GroupBy = e.sel.GroupBy[:1]
+		}, false},
+		{"the labels (where) changed", func(a *v1alpha1.Alert, e *external) { e.sel.Where = "ResourceAttributes['k'] = 'other'" }, false},
+		{"the metricRef changed", func(a *v1alpha1.Alert, e *external) { a.Spec.MetricRef = &v1alpha1.MetricRef{Name: "other"} }, false},
+		{"the metric the Metric names changed", func(a *v1alpha1.Alert, e *external) { e.sel.MetricName = "k8s.volume.other" }, false},
+		{"the aggregation changed", func(a *v1alpha1.Alert, e *external) { e.sel.AggFn = "max" }, false},
+		{"the source changed", func(a *v1alpha1.Alert, e *external) { e.tileSource = map[string]any{"id": "another"} }, false},
+		{"a status that has a record and no digest", func(a *v1alpha1.Alert, e *external) { a.Status.SeriesSpecDigest = "" }, false},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			a := trackedAlert("ALERT")
+			a.Annotations["note"] = "y"
+			e := digestExternal("ResourceAttributes['k'] = 'v'", "ns", "pvc")
+			trackedAt(t, a, e, start)
+			since := a.Status.SeriesTrackedSince.Time
+			a.Status.State, a.Status.Groups = "OK", nil
+			setClock(t, &later)
+			if row.mod != nil {
+				row.mod(a, e)
+			}
+			e.track(a)
+			if row.kept {
+				eq(t, "record kept", len(a.Status.AlertedSeries), 1)
+				eq(t, "age kept", a.Status.SeriesTrackedSince.Time, since)
+				return
+			}
+			eq(t, "record dropped", len(a.Status.AlertedSeries), 0)
+			eq(t, "full cleared", a.Status.AlertedSeriesFull, false)
+			eq(t, "the age starts again, so older incidents stay for a person", a.Status.SeriesTrackedSince.Time, later.Truncate(time.Second))
+			// the proof the writer gets carries the new age: an incident older than it is not closed
+			p := seriesProof(a)
+			eq(t, "proof age", p.TrackedSince, later.Truncate(time.Second))
+		})
+	}
+}
+
+// A spec that changes while the series are not yet recorded just starts the record: nothing to drop.
+func TestAZeroTrackedSinceIsAnUnprovenRecord(t *testing.T) {
+	a := trackedAlert("OK")
+	zero := metaTime(time.Time{})
+	a.Status.SeriesTrackedSince = &zero
+	p := seriesProof(a)
+	if p.Unproven == "" || !p.TrackedSince.IsZero() {
+		t.Errorf("a zero seriesTrackedSince vouched for the record: %+v", p)
+	}
+}

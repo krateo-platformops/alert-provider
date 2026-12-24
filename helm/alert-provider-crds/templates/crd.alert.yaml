@@ -592,3 +592,10 @@ spec:
                     When the provider began to track the series of this Alert. An incident opened
                     before it is not closed by the provider. An older CRD prunes this field and the
                     two above: the provider then closes nothing on a record it cannot keep.
+                seriesSpecDigest:
+                  type: string
+                  description: >
+                    A digest of everything that decides which series the Alert has and what a point of
+                    one means (source and metric, aggregation, labels, value expression, groupBy keys in
+                    order). When it changes, alertedSeries is dropped and seriesTrackedSince starts
+                    again: incidents opened before are left for a person.

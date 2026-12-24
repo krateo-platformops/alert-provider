@@ -668,7 +668,14 @@ func (w *Writer) CloseRecovered(ctx context.Context, r Recovered) int {
 			}
 		}
 		if !open {
-			r.NoOpen()
+			// Only if nothing fired since this pass began: an incident opened meanwhile is not in the
+			// list just read, and the record of its series must stay.
+			w.mu.Lock()
+			unchanged := w.fired[key] == gen && !w.firing[key]
+			w.mu.Unlock()
+			if unchanged {
+				r.NoOpen()
+			}
 		}
 	}
 	// The close is all or none for the group incidents of one Alert: the proof is the Alert's, so one

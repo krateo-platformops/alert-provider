@@ -183,7 +183,13 @@ spec:
   write was lost). One such incident holds back all the others of its Alert. Never a `Critical` incident. Each close carries the
   annotation `observability.krateo.io/closed-because`, one sentence of times and counts, and the log
   says once per incident why one stays open. The record is dropped when the Alert has no open
-  incident and reads OK.
+  incident and reads OK. A changed meaning of the Alert (its metric, source, labels, aggregation or
+  `groupBy`) drops the record and starts `status.seriesTrackedSince` again, so the incidents open
+  before stay for a person; a changed threshold, interval or text does not.
+
+  **Limit, planned for 0.2.113:** an Alert whose series is gone for good (a claim deleted) or whose
+  list is full keeps ALL of its group incidents open until a person closes them: the provider never
+  gives a series up, and one incident it cannot vouch for holds back the others.
 - At most 20 new incidents open per Alert and pass. A pass that has more groups in ALERT logs
   `[incident] alert <ns>/<name>: N groups in ALERT, K new incidents opened in this pass, the limit is
   20: M groups wait for the next pass` and the rest follow in the next passes: 200 claims do not

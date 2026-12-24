@@ -1,6 +1,9 @@
 package alert
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -9,6 +12,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/krateo-platformops/alert-provider/apis/alert/v1alpha1"
+	"github.com/krateo-platformops/alert-provider/internal/hyperdx"
 	"github.com/krateo-platformops/alert-provider/internal/incident"
 )
 
@@ -96,9 +100,17 @@ func (e *external) track(a *v1alpha1.Alert) {
 		return
 	}
 	now := clock()
-	if st.SeriesTrackedSince == nil {
+	// The record means something only under the spec it was made under: a changed meaning (another
+	// groupBy, labels or metric) starts it again, and older incidents then fail the age check.
+	digest := e.specDigest(a)
+	if st.SeriesTrackedSince == nil || st.SeriesTrackedSince.IsZero() ||
+		(digest != "" && st.SeriesSpecDigest != digest) {
 		t := metav1.NewTime(now.UTC().Truncate(time.Second))
 		st.SeriesTrackedSince = &t
+		st.AlertedSeries, st.AlertedSeriesFull = nil, false
+	}
+	if digest != "" {
+		st.SeriesSpecDigest = digest
 	}
 	var breaching []v1alpha1.AlertGroup
 	switch {
@@ -136,7 +148,7 @@ func trackedOf(a *v1alpha1.Alert) []trackedSeries {
 func seriesProof(a *v1alpha1.Alert) *incident.Series {
 	p := &incident.Series{}
 	switch {
-	case a.Status.SeriesTrackedSince == nil:
+	case a.Status.SeriesTrackedSince == nil || a.Status.SeriesTrackedSince.IsZero():
 		p.Unproven = "the Alert's status keeps no record of its series (the Alert CRD of this cluster predates it)"
 	case a.Status.AlertedSeriesFull:
 		p.Unproven = fmt.Sprintf("more series breached than the %d the record holds", v1alpha1.MaxGroups)
@@ -163,4 +175,25 @@ func closedBecause(a *v1alpha1.Alert, ev *evidenceQuery, from, at, since time.Ti
 		s += fmt.Sprintf(", for each of the %d series that breached", tracked)
 	}
 	return s + "."
+}
+
+// specDigest is the digest of what decides which series the Alert has and what a point of one
+// means: the source, the select the tile aggregates (metric, aggregation, labels, value
+// expression, formula, groupBy keys in order) and the Alert's own groupBy and metricRef. "" when
+// the pass has no select to read (then the record is neither kept as proven nor dropped here).
+func (e *external) specDigest(a *v1alpha1.Alert) string {
+	if e.tileSource == nil {
+		return ""
+	}
+	b, err := json.Marshal(struct {
+		Source  string
+		Select  hyperdx.Select
+		GroupBy []string
+		Metric  *v1alpha1.MetricRef
+	}{hyperdx.ID(e.tileSource), e.sel, a.Spec.GroupBy, a.Spec.MetricRef})
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:8])
 }
