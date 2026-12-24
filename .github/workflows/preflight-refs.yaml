@@ -41,6 +41,6 @@ jobs:
   preflight:
     # Pinned to a commit; the comment names the release. The minimum is below today's count (6 images on 2026-12-23): a
     # scan that finds fewer has examined the wrong tree and must fail rather than pass on nothing.
-    uses: krateo-platformops/.github/.github/workflows/preflight-refs.yaml@d8135248a0e3513e97c2ddf7384a2dcc20149c4f # 3.16.0
+    uses: krateo-platformops/.github/.github/workflows/preflight-refs.yaml@ce36739d7816d33c3169a60e0b806981116dcdbd # 3.17.0
     with:
       min-images: 4
