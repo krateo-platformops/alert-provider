@@ -54,9 +54,14 @@ func withoutScripts(t *testing.T, prompt string, incidents []map[string]any) str
 	return prompt
 }
 
+// pythonInstruction is how the golden prompts end, as the Python controller wrote them; 0.2.115 replaced it with Instruction.
+const pythonInstruction = "Answer with only a JSON object: " +
+	`{"match": <incident number>, "reason": "<one sentence>"}. "match" is the newest incident ` +
+	"whose root cause produces any of these records, or null when none of them does."
+
 // The golden file is the record of the move from Python to Go; no Python code compares incidents any more. The expected text
-// is the golden one without the script blocks (see withoutScripts): the difference between the old and the new prompt is
-// exactly those blocks.
+// is the golden one without the script blocks (see withoutScripts) and with the new closing instruction: the difference
+// between the old and the new prompt is exactly those two.
 // MUTATION: putting a script, or any other text, back or taking more out fails the cases that carry scripts and the check
 // that the difference is non-empty.
 func TestPromptMatchesPython(t *testing.T) {
@@ -73,6 +78,10 @@ func TestPromptMatchesPython(t *testing.T) {
 			rows = append(rows, Row{Record: pair[0].(string), Count: int(n)})
 		}
 		want := withoutScripts(t, c["prompt"].(string), incidents)
+		if !strings.HasSuffix(want, pythonInstruction) {
+			t.Fatalf("case %d: the golden prompt does not end with the Python instruction", i)
+		}
+		want = strings.TrimSuffix(want, pythonInstruction) + Instruction
 		if want != c["prompt"] {
 			withScripts++
 		}

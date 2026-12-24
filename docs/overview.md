@@ -630,8 +630,34 @@ it. That is the normal lifecycle of a new firing, not the automatic reanalysis c
   count, the 20 most frequent quoted, with anything shaped like a JWT redacted, as the collectors
   do. No row is no verdict: HyperDX's `ALERT` comes from its last
   evaluation, and the window read later can have aged past every row.
-- The answer is `{"match": <incident number> | null, "reason": "…"}`: the newest incident whose
-  root cause produces any of the records, or null for none. The prompt numbers the incidents
+- Every label names its workload the same way: `service cart in namespace mobile: …` for a span,
+  `service cart in namespace mobile, pod …` for a log record, `Pod cart-x in namespace mobile: …`
+  for an event (`compare.WorkloadOf` reads it back; a pod's name loses the suffixes its ReplicaSet,
+  Job or DaemonSet gave it, `cart-7d9f8c9b5-x2k4q` is `cart`). An incident a firing opens carries
+  `observability.krateo.io/workloads`, the workloads of its records, `<namespace>/<name>` comma
+  separated, at most 20, and the prompt shows them under its root cause as `Workloads: cart in
+  namespace mobile`. An incident without it (opened by an older version) is not held to the rule
+  below, and a tenant's incident carries only its own namespace's workloads.
+- The answer is `{"match": <incident number> | null, "reason": "…", "shared_cause": <phrase> | null}`: the
+  newest incident whose root cause produces any of the records, or null for none. An incident
+  matches only when it is about the same workload in the same namespace; the one exception is an
+  incident whose root cause names a cause shared by several workloads, quoted in `shared_cause`.
+  The provider holds a match to that (`compare.Decide`, the one path the writer calls): when the
+  records name a workload the incident is not about, the answer stands only if `shared_cause` (20
+  characters or more, whitespace and case ignored) is found in the incident's root cause and names
+  no namespace and no workload of the records that the incident is not about. It may name a
+  workload of the incident only when the records' own text mentions it, as a client does (a
+  database several services call: `dial tcp orders-db:5432`): the whole word, in a record about
+  another workload, outside the record's label, and either 8 characters or more or with host
+  context (`name:port`, `name.svc`, `name.<ns>.svc`, `//name`, `@name`); a short name such as `api`
+  or `web` as a bare word does not count. Otherwise it counts as no match, the log line carries
+  only the fixed reason `the records are about another workload than the incident's and the answer
+  names no shared cause found in its root cause` and the verdict (the model's own words are not
+  logged), and the incident the firing opens names the overruled one in
+  `observability.krateo.io/related-to`. A
+  match that stands adds the records' workloads to the incident. The cost is more incidents where
+  one cause hits several workloads and the model does not quote it: one per workload until the
+  first quote stands. A quote that fits one workload's story without naming it can still pass. The prompt numbers the incidents
   rather than naming them, because the gateway's PhoneNumber guard masks the timestamp in a name.
   A failed or timed-out call, a 429, or an answer whose `match` is not null or a candidate's
   number is no verdict.

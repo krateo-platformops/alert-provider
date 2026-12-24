@@ -71,6 +71,7 @@ type writerCase struct {
 	compared [][]string
 	prompts  []string
 	match    string
+	shared   string // the shared cause the stub names with its match
 	matchErr error
 	slow     func()
 	// records are the alert's current records, or recordsErr; reads are its reads.
@@ -102,7 +103,7 @@ func (c *writerCase) analyze(_ context.Context, prompt, contextID string) (strin
 	return c.answer, nil, c.rcaErr
 }
 
-func (c *writerCase) compare(_ context.Context, prompt string, names []string) (string, string, error) {
+func (c *writerCase) compare(_ context.Context, prompt string, names []string) (compare.Answer, error) {
 	c.mu.Lock()
 	c.compared = append(c.compared, names)
 	c.prompts = append(c.prompts, prompt)
@@ -111,7 +112,7 @@ func (c *writerCase) compare(_ context.Context, prompt string, names []string) (
 	if slow != nil {
 		slow()
 	}
-	return c.match, "stub", c.matchErr
+	return compare.Answer{Match: c.match, Reason: "stub", SharedCause: c.shared}, c.matchErr
 }
 
 func (c *writerCase) recordsOf(_ context.Context, where string, seconds int) ([]compare.Row, error) {
@@ -432,10 +433,13 @@ func TestNoMatchingRecordsAreStillCoveredByAnIncidentWithoutAnAnalysis(t *testin
 	eq(t, "incidents", c.kube.count(), 2)
 }
 
-func TestRecordsAreNotReadWithNothingToCompare(t *testing.T) {
+// The opening firing reads the records once, to say which workloads the incident is about (see compare.AnnotationWorkloads);
+// nothing is compared.
+func TestTheOpeningFiringReadsTheRecordsOnce(t *testing.T) {
 	c := newCase(t)
 	c.fire(fireOpt{})
-	eq(t, "reads", len(c.reads), 0)
+	eq(t, "reads", len(c.reads), 1)
+	eq(t, "compared", len(c.compared), 0)
 	eq(t, "rca", len(c.rca), 1)
 }
 
