@@ -176,14 +176,21 @@ func (f *fakeKube) List(_ context.Context, ns, selector string) ([]map[string]an
 	if f.fail != nil {
 		return nil, f.fail
 	}
-	key, value, hasValue := strings.Cut(selector, "=")
 	var out []map[string]any
 	for _, k := range f.order {
 		obj := f.incidents[k]
 		meta := obj["metadata"].(map[string]any)
 		labels, _ := meta["labels"].(map[string]any)
-		v, ok := labels[key]
-		if (ns == "" || meta["namespace"] == ns) && ok && (!hasValue || v == value) {
+		// A selector is `key`, `key=value`, or several of them joined by commas, all of which hold.
+		match := ns == "" || meta["namespace"] == ns
+		for _, term := range strings.Split(selector, ",") {
+			key, value, hasValue := strings.Cut(term, "=")
+			v, ok := labels[key]
+			if !ok || (hasValue && v != value) {
+				match = false
+			}
+		}
+		if match {
 			// As the real List: no spec.prompt (see Kube.List).
 			c := clone(obj)
 			if sp, ok := c["spec"].(map[string]any); ok {

@@ -110,7 +110,7 @@ func Setup(mgr ctrl.Manager, o Options) error {
 	}
 
 	events := prevent.NewAPIRecorder(recorder)
-	f := &firings{home: o.Namespace, interval: o.Controller.PollInterval, fire: o.Writer.Fire, ctx: o.FiringContext,
+	f := &firings{home: o.Namespace, interval: o.Controller.PollInterval, fire: o.Writer.Fire, fireAggregated: o.Writer.FireAggregated, ctx: o.FiringContext,
 		recoveredAfter: o.Writer.RecoveredAfter(), recovered: func(ctx context.Context, r incident.Recovered) { o.Writer.CloseRecovered(ctx, r) },
 		hdx: o.HyperDX, log: log, last: map[types.UID]time.Time{}, run: func(f func()) { go f() }, events: events}
 	c := &connector{
@@ -1062,6 +1062,9 @@ type firings struct {
 	home     string // the home namespace: the one whose incidents are analysed unconfined
 	interval time.Duration
 	fire     func(context.Context, incident.Alert, incident.Records)
+	// fireAggregated hands the firing of an aggregated Alert with spec.opensIncident to the writer:
+	// no rows, one incident per group in ALERT. nil opens nothing.
+	fireAggregated func(context.Context, incident.Alert)
 	// recovered closes the incidents of an Alert that has been OK for recoveredAfter (see recover);
 	// nil, or a zero recoveredAfter, closes nothing.
 	recovered      func(context.Context, incident.Recovered)
@@ -1138,12 +1141,37 @@ func (f *firings) start(ctx context.Context, a *v1alpha1.Alert, source map[strin
 		Threshold: pyfmt.NumberStr(threshold(a.Spec)), ThresholdType: a.Spec.ThresholdType, Description: a.Spec.Description,
 		Runbook: a.Spec.Runbook, Source: a.Spec.Source,
 	}, Severity: a.Spec.Severity}
+	if a.Aggregated() {
+		// Opted in (the condition is True only then): no rows, so no comparison and no records
+		// query; each group in ALERT is its own incident.
+		if f.fireAggregated == nil {
+			return
+		}
+		alert.Aggregated = aggregatedFiring(a)
+		fireCtx := tracing.Detach(f.ctx, ctx)
+		f.run(func() { f.fireAggregated(fireCtx, alert) })
+		return
+	}
 	hdx, sourceID, group := f.hdx(), hyperdx.ID(source), compare.GroupOf(a.Spec.Source)
 	records := func(ctx context.Context, where string, seconds int) ([]compare.Row, error) {
 		return hdx.RecordCounts(ctx, sourceID, where, seconds, group)
 	}
 	fireCtx := tracing.Detach(f.ctx, ctx)
 	f.run(func() { f.fire(fireCtx, alert, records) })
+}
+
+// aggregatedFiring is what an aggregated Alert's firing carries: its rule and the groups status
+// lists as ALERT (the previous pass's, judged one interval late).
+func aggregatedFiring(a *v1alpha1.Alert) *incident.Aggregated {
+	ag := &incident.Aggregated{Aggregation: a.Spec.Aggregation, GroupBy: a.Spec.GroupBy, Windows: a.Windows(),
+		ThresholdMax: string(a.Spec.ThresholdMax), Truncated: int(a.Status.GroupsTruncated)}
+	if a.Spec.MetricRef != nil {
+		ag.Metric = a.Spec.MetricRef.Name
+	}
+	for _, g := range a.Status.Groups {
+		ag.Groups = append(ag.Groups, incident.FiringGroup{Key: g.Group, Value: string(g.Value), Since: g.Since})
+	}
+	return ag
 }
 
 // liveState is the state the HyperDX alert reports, "" when it reports none: an absent state key
@@ -1159,6 +1187,8 @@ func liveState(alert map[string]any) string {
 // recover hands an Alert that is back to normal to the incident writer, off the reconcile: the
 // writer closes the incidents of it that have no analysis (incident.Writer.CloseRecovered). The
 // Alert is judged here, from what the pass already read, so nothing else is asked of HyperDX:
+//   - the Alert declares that OK means recovered (observability.krateo.io/ok-means-recovered: "true");
+//     without it nothing is closed, whatever the state and the time;
 //   - the live state was read and is OK, and has been since status.stateSince, at least
 //     recoveredAfter ago; an empty or unparseable stateSince is not recovered, and neither is a
 //     PENDING or ALERT state (stateSince moves on every transition, so OK, ALERT, OK starts again);
@@ -1173,6 +1203,10 @@ func liveState(alert map[string]any) string {
 // A read that failed never gets here: Observe returns before.
 func (f *firings) recover(ctx context.Context, a *v1alpha1.Alert, live string, m maintenance, ev *evidenceQuery) {
 	if f.recovered == nil || f.recoveredAfter <= 0 || live != "OK" || a.Status.State != "OK" || m.unread != "" {
+		return
+	}
+	// OK is no proof of recovery for most alerts: only one that declares it (AnnotationOKMeansRecovered) is closed.
+	if !a.OKMeansRecovered() {
 		return
 	}
 	since, err := time.Parse(time.RFC3339, a.Status.StateSince)
@@ -1190,7 +1224,7 @@ func (f *firings) recover(ctx context.Context, a *v1alpha1.Alert, live string, m
 	// the reconcile, and must not read an Alert a later pass is changing.
 	from, at := evidenceFrom(a, since, m.at, f.recoveredAfter), m.at
 	r := incident.Recovered{Namespace: a.Namespace, Name: a.Name, Since: since, At: m.at, Severity: a.Spec.Severity,
-		Evidence: func(ctx context.Context) error { return ev.check(ctx, from, at) }}
+		Evidence: func(ctx context.Context) error { return ev.checkSince(ctx, from, at, since) }}
 	runCtx := tracing.Detach(f.ctx, ctx)
 	f.run(func() { f.recovered(runCtx, r) })
 }

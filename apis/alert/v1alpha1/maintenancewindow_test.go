@@ -456,6 +456,9 @@ func TestOpensIncidentsReadsTheWindowsAfterTheOlderReasons(t *testing.T) {
 		{"paused beats the window", logCount, paused, inside, now, metav1.ConditionFalse, "Paused", ""},
 		{"an aggregated value beats the window", metric, nil, inside, now, metav1.ConditionFalse, "AggregatedValue", ""},
 		{"an aggregated value beats pause and window", metric, paused, inside, now, metav1.ConditionFalse, "AggregatedValue", ""},
+		{"an opted-in metric is suppressed by the window like a count", metricOpens, nil, inside, now, metav1.ConditionFalse, "MaintenanceWindow", "suppressed for maintenance: nightly"},
+		{"an opted-in metric with no window opens", metricOpens, nil, nil, now, metav1.ConditionTrue, "AggregatedEvidence", ""},
+		{"an opted-in metric: paused beats the window", metricOpens, paused, inside, now, metav1.ConditionFalse, "Paused", ""},
 		{"a 1d alert a day after the window", withInterval(logCount, "1d"), nil, inside, at(7, 0).Add(23 * time.Hour), metav1.ConditionFalse, "MaintenanceWindow", "suppressed for maintenance: nightly"},
 		{"a 1m alert 12 minutes after the end", withInterval(logCount, "1m"), nil, inside, at(7, 12), metav1.ConditionTrue, "CountsRecords", ""},
 	} {

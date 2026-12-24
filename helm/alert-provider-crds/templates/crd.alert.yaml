@@ -74,6 +74,8 @@ spec:
                   message: "aggregation 'increase' is a counter metric's; it requires metricRef"
                 - rule: "!has(self.labels) || has(self.metricRef)"
                   message: "labels filter a metric's points; they require metricRef"
+                - rule: "!has(self.opensIncident) || !self.opensIncident || has(self.aggregation)"
+                  message: "opensIncident is for an Alert that compares an aggregated value (a metric, or a value read from log rows); an Alert that counts rows always opens incidents"
                 - rule: "has(self.thresholdMax) == (has(self.thresholdType) && self.thresholdType in ['between', 'not_between'])"
                   message: "thresholdMax is the upper bound of a range: required with thresholdType between or not_between, and only valid with them"
                 - rule: "!has(self.thresholdMax) || double(self.thresholdMax) >= double(self.threshold)"
@@ -328,6 +330,17 @@ spec:
                     that sets none has none. The incident the Alert opens copies it once, into
                     its status.severity and its observability.krateo.io/severity label, and keeps
                     it whatever the Alert becomes; incidents already open are not changed.
+                opensIncident:
+                  type: boolean
+                  description: >
+                    Makes an Alert that compares an aggregated value (a metric with metricRef, or a
+                    value read from log rows) open incidents: one per group in ALERT (spec.groupBy;
+                    one for an ungrouped Alert), with the rule, the group and its value as the
+                    evidence, since it has no rows. A group that is gone is not a recovery and
+                    closes nothing; such an incident is closed by a person. Not defaulted: false, and
+                    unset, keep the earlier behaviour (the firing is the ALERT state and the HyperDX
+                    notification only; OpensIncidents reason AggregatedValue). An older CRD prunes
+                    the field and the Alert behaves as before.
                 maintenancePolicy:
                   type: string
                   enum: [Suppress, Ignore]
@@ -359,7 +372,7 @@ spec:
                   description: >
                     Ready and Synced, written by provider-runtime, and OpensIncidents, written by the
                     provider each pass: True (reason CountsRecords) when a firing opens an incident,
-                    False when it does not, with reason AggregatedValue, Paused or MaintenanceWindow (a
+                    False when it does not, with reason AggregatedValue (unless spec.opensIncident is set: then True, reason AggregatedEvidence), Paused or MaintenanceWindow (a
                     declared window explains the firing: the Alert has been, or is, inside one's
                     reach; see spec.maintenancePolicy), in that order of precedence, and a message
                     saying why; MaintenanceWindowsRead, present only while the declared windows cannot be

@@ -316,3 +316,89 @@ func TestAMetricAlertWithEvidenceWhereIsRefused(t *testing.T) {
 	}
 	eq(t, "nothing pushed", len(h.api.All("alerts")), 0)
 }
+
+// A short recoveredAfter must not be judged only on pieces from before the recovery: the Alert turned
+// OK at 12:06, the pass is at 12:08:30, the newest complete piece is 12:00-12:05 (it holds rows from
+// before a collector stopped at 12:03). Nothing closes until a piece that begins at or after 12:06
+// has data; with the platform's 1h the same moment reads differently, since the recovery began long ago.
+func TestEvidenceNeedsAPieceAfterTheRecovery(t *testing.T) {
+	a := logAlert()
+	a.Spec.Interval = "5m"
+	end := time.Date(2026, 12, 22, 12, 5, 0, 0, time.UTC)
+	at := time.Date(2026, 12, 22, 12, 8, 30, 0, time.UTC)
+	f := &fakeBuckets{buckets: pieces(end.Add(-time.Hour), end, 5*time.Minute, 3)}
+	q := newEvidenceQuery(f, a, map[string]any{"id": "s"}, hyperdx.CountSelect(""))
+	since := time.Date(2026, 12, 22, 12, 6, 0, 0, time.UTC)
+	if err := q.checkSince(context.Background(), end.Add(-time.Hour), at, since); err == nil || !strings.Contains(err.Error(), "no complete") {
+		t.Fatalf("recovered 2.5 minutes ago, pieces only from before it: %v", err)
+	}
+	// the same pieces, an Alert that has been OK since 11:00: the 12:00 piece begins after it
+	if err := q.checkSince(context.Background(), end.Add(-time.Hour), at, time.Date(2026, 12, 22, 11, 0, 0, 0, time.UTC)); err != nil {
+		t.Fatalf("OK for over an hour: %v", err)
+	}
+	// and without a since (the older callers) nothing changes
+	if err := q.check(context.Background(), end.Add(-time.Hour), at); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// timeline simulates an alert OK since `since` (minutes from t0), recoveredAfter `after`, a collector
+// that delivers data at the times dataAt says, a pass every minute: it returns the first minute at
+// which the evidence lets the incident close, or -1.
+func timeline(t *testing.T, since, after time.Duration, dataAt func(time.Duration) bool, until time.Duration) time.Duration {
+	t.Helper()
+	t0 := time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC)
+	a := logAlert()
+	a.Spec.Interval = "5m"
+	var all []hyperdx.Bucket
+	for m := -12 * time.Hour; m < until+time.Hour; m += 5 * time.Minute {
+		has := false
+		for x := m; x < m+5*time.Minute; x += time.Minute {
+			has = has || dataAt(x)
+		}
+		all = append(all, hyperdx.Bucket{Start: t0.Add(m), Value: 3, Has: has})
+	}
+	q := newEvidenceQuery(&fakeBuckets{buckets: all}, a, map[string]any{"id": "s"}, hyperdx.CountSelect(""))
+	for m := since + after; m <= until; m += time.Minute {
+		at, sn := t0.Add(m), t0.Add(since)
+		if err := q.checkSince(context.Background(), evidenceFrom(a, sn, at, after), at, sn); err == nil {
+			return m
+		}
+	}
+	return -1
+}
+
+// The recovery condition with the real recoveredAfter 1h, and the short one, with the test clock.
+func TestEvidenceTimelines(t *testing.T) {
+	const h, m = time.Hour, time.Minute
+	// the collector stops at 0 and the alert reads OK from 10 min (an empty window); three hours of
+	// passes: never closed
+	if got := timeline(t, 10*m, h, func(x time.Duration) bool { return x < 0 }, 3*h); got != -1 {
+		t.Errorf("1h, collection stopped: closed at minute %d", got/m)
+	}
+	// collection returns at 200 min and the alert stays OK
+	back := timeline(t, 10*m, h, func(x time.Duration) bool { return x < 0 || x >= 200*m }, 6*h)
+	t.Logf("1h: collection back at minute 200, closed at minute %d (%d after)", back/m, (back-200*m)/m)
+	if back < 200*m+h || back > 200*m+h+30*m {
+		t.Errorf("closes at minute %d", back/m)
+	}
+	// a real recovery at 0 (data throughout), then the collector stops 30 min later: not closed until it is back
+	if got := timeline(t, 0, h, func(x time.Duration) bool { return x < 30*m }, 4*h); got != -1 {
+		t.Errorf("1h, stopped 30 min after the recovery: closed at minute %d", got/m)
+	}
+	back = timeline(t, 0, h, func(x time.Duration) bool { return x < 30*m || x >= 200*m }, 6*h)
+	t.Logf("1h: stopped at 30, back at 200, closed at minute %d", back/m)
+	if back < 200*m+h {
+		t.Errorf("closed at minute %d, before an hour of data after the return", back/m)
+	}
+	// tonight's timeline: collection stopped at 22:42, OK from 22:46, recoveredAfter 1m
+	if got := timeline(t, 4*m, m, func(x time.Duration) bool { return x < 0 }, h); got != -1 {
+		t.Errorf("1m, collection stopped: closed at minute %d", got/m)
+	}
+	// a real recovery with 1m: data throughout; closes once a complete piece has begun after the OK
+	real := timeline(t, 4*m, m, func(time.Duration) bool { return true }, h)
+	t.Logf("1m, real recovery at minute 4: closed at minute %d (%d after)", real/m, (real-4*m)/m)
+	if real < 4*m+3*m || real > 4*m+12*m {
+		t.Errorf("real recovery closes at minute %d", real/m)
+	}
+}

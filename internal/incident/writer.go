@@ -125,6 +125,11 @@ type Alert struct {
 	// Unconfined says the incident this firing opens is a tenant's and the agent cannot confine
 	// its analysis: it opens with ConditionAnalysisUnavailable and no analysis. Set by Fire.
 	Unconfined bool
+	// Aggregated is set on the firing of an alert that compares an aggregated value and has
+	// spec.opensIncident: no rows, one incident per group (see FireAggregated).
+	Aggregated *Aggregated
+	// group is the group one pass of FireAggregated works on; nil for every other firing.
+	group *groupSel
 }
 
 // HumanOnly is status.error on an incident no model analyses: it says why it has no scripts.
@@ -593,6 +598,22 @@ func (w *Writer) pick(ctx context.Context, alert Alert, ns string, items []map[s
 		}
 		return nil, nil, nil
 	}
+	if alert.group != nil {
+		// An aggregated alert has no rows to compare, and items are only this group's: the newest
+		// open incident covers the firing, whatever its state (one still Analyzing has no analysis to
+		// compare either) and however long ago it was last covered. Group incidents are never closed
+		// by this provider, so a stale one that did not cover would leave TWO open incidents for the
+		// same alert and group; one open incident per alert and group is the rule, and the cover
+		// window (see stale) does not apply to them. A Resolved one within the grace covers a
+		// firing that comes back.
+		if len(open) > 0 {
+			return open[0], nil, nil
+		}
+		if latest := newest(items); latest != nil && resolvedWithin(latest, at, grace) {
+			return latest, nil, nil
+		}
+		return nil, nil, nil
+	}
 	var noVerdict error
 	var candidates []map[string]any
 	var stale []string
@@ -794,7 +815,13 @@ func (w *Writer) recordCover(ctx context.Context, ns string, incident map[string
 func (w *Writer) openOrCover(ctx context.Context, ns string, alert Alert, prompt string, at time.Time,
 	grace time.Duration, rows func() ([]compare.Row, error)) (map[string]any, int, error) {
 	now := pyfmt.Isoformat(at)
-	items, err := w.alertIncidents(ctx, ns, alert.Name)
+	var items []map[string]any
+	var err error
+	if alert.group != nil {
+		items, err = w.kube.List(ctx, ns, groupSelector(alert.Name, alert.group.hash))
+	} else {
+		items, err = w.alertIncidents(ctx, ns, alert.Name)
+	}
 	if err != nil {
 		return nil, 0, err
 	}
@@ -817,8 +844,18 @@ func (w *Writer) openOrCover(ctx context.Context, ns string, alert Alert, prompt
 	for k, v := range alert.References {
 		labels[k] = v
 	}
-	meta := map[string]any{"name": name, "namespace": ns, "labels": labels}
 	ann := map[string]any{}
+	if alert.group != nil {
+		for k, v := range alert.group.labels() {
+			labels[k] = v
+		}
+		for k, v := range alert.group.annotations() {
+			ann[k] = v
+		}
+		// Two incidents of the same alert and group opened in the same second would share a name.
+		name = IncidentName(alert.Name+"-"+alert.group.hash[:min(len(alert.group.hash), 6)], at)
+	}
+	meta := map[string]any{"name": name, "namespace": ns, "labels": labels}
 	if len(stale) > 0 {
 		ann[AnnotationSupersedesStale] = strings.Join(stale[:min(len(stale), maxSupersedes)], ",")
 	}
@@ -866,8 +903,17 @@ func (w *Writer) openOrCover(ctx context.Context, ns string, alert Alert, prompt
 		}
 		// openWith writes the state conditionally and may find the incident moved on, so the
 		// severity, written once and only here, goes first on its own.
+		pre := map[string]any{}
 		if alert.Severity != "" {
-			if err := w.kube.PatchStatus(ctx, ns, name, map[string]any{"status": map[string]any{"severity": alert.Severity}}); err != nil {
+			pre["severity"] = alert.Severity
+		}
+		if alert.group != nil {
+			if ar := alert.group.analyzedResources(); ar != nil {
+				pre["analyzedResources"] = ar
+			}
+		}
+		if len(pre) > 0 {
+			if err := w.kube.PatchStatus(ctx, ns, name, map[string]any{"status": pre}); err != nil {
 				return nil, len(stale), err
 			}
 		}
@@ -883,6 +929,11 @@ func (w *Writer) openOrCover(ctx context.Context, ns string, alert Alert, prompt
 	}
 	if alert.Severity != "" {
 		first["severity"] = alert.Severity
+	}
+	if alert.group != nil {
+		if ar := alert.group.analyzedResources(); ar != nil {
+			first["analyzedResources"] = ar
+		}
 	}
 	if err := w.kube.PatchStatus(ctx, ns, name, map[string]any{"status": first}); err != nil {
 		return nil, len(stale), err
