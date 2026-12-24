@@ -278,6 +278,16 @@ type AlertGroup struct {
 	Since string `json:"since"`
 }
 
+// AlertedSeries is one series of a metric Alert that breached, and when it last did. The time is
+// kept to within the evidence piece (5 or 15 minutes), not per pass, so a steady breach does not
+// write the status every minute.
+type AlertedSeries struct {
+	// Group is the series' value of each groupBy key; empty for an Alert that is not grouped.
+	Group map[string]string `json:"group,omitempty"`
+	// LastBreachAt is when the series was last found breaching (RFC 3339).
+	LastBreachAt metav1.Time `json:"lastBreachAt"`
+}
+
 // AlertStatus mirrors the live HyperDX alert.
 type AlertStatus struct {
 	prv1.ConditionedStatus `json:",inline"`
@@ -338,6 +348,30 @@ type AlertStatus struct {
 
 	// GroupsTruncated counts the ALERT groups left out of Groups past MaxGroups.
 	GroupsTruncated int32 `json:"groupsTruncated,omitempty"`
+
+	// Value is the compared value of an ungrouped Alert that compares an aggregated value, in the
+	// last completed interval, while it is ALERT (the evidence of its incident's prompt; a grouped
+	// Alert has the value of each group in Groups). Empty otherwise.
+	Value json.Number `json:"value,omitempty"`
+
+	// AlertedSeries are the series of a metric Alert that carries the ok-means-recovered marker and
+	// breached since its incidents were last all closed or found absent: the ones an incident of it
+	// may close on only once each has data again (see AnnotationOKMeansRecovered). The groups of a
+	// grouped Alert, or the Alert's own series when it is not grouped (an empty group). At most
+	// MaxGroups, sorted. A series stays until the list is dropped (no open incident and the Alert
+	// OK); a series that stopped reporting therefore keeps an incident open.
+	AlertedSeries []AlertedSeries `json:"alertedSeries,omitempty"`
+
+	// AlertedSeriesFull says more series breached than AlertedSeries holds (or status.groups was
+	// truncated): then the Alert's incidents are not closed by the provider, because not every
+	// series that breached can be checked.
+	AlertedSeriesFull bool `json:"alertedSeriesFull,omitempty"`
+
+	// SeriesTrackedSince is when the provider began to track the series of this Alert (RFC 3339,
+	// to the second). An incident opened before it was opened without that record and is not
+	// closed by the provider. Absent where the CRD predates the field: the fields above are then
+	// pruned too, and nothing is closed on a record that cannot be kept.
+	SeriesTrackedSince *metav1.Time `json:"seriesTrackedSince,omitempty"`
 
 	Error string `json:"error,omitempty"`
 

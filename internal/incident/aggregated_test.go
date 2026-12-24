@@ -99,11 +99,11 @@ func TestAGroupThatIsGoneClosesNothing(t *testing.T) {
 	high := clone(inc)
 	high["metadata"].(map[string]any)["labels"].(map[string]any)[LabelSeverity] = "High"
 	high["status"].(map[string]any)["severity"] = "High"
-	if recoverable(high, "High") {
+	if recoverable(high, "High", false) {
 		t.Fatal("an incident of an aggregated alert's group must not be closed as recovered")
 	}
 	delete(high["metadata"].(map[string]any)["labels"].(map[string]any), LabelGroup)
-	if !recoverable(high, "High") {
+	if !recoverable(high, "High", false) {
 		t.Fatal("control: the same incident without a group label is closable")
 	}
 }

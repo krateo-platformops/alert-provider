@@ -1,0 +1,286 @@
+package alert
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"github.com/krateo-platformops/alert-provider/apis/alert/v1alpha1"
+	"github.com/krateo-platformops/alert-provider/internal/hyperdx"
+	"github.com/krateo-platformops/alert-provider/internal/incident"
+)
+
+// The series of a metric Alert that opens incidents and carries the marker are recorded, and the
+// incidents of its groups close only when every one has data again.
+
+func claimGroup(n string) map[string]string { return map[string]string{"ns": "a", "pvc": n} }
+
+func TestTrackSeriesKeepsEveryBreachingGroupOnce(t *testing.T) {
+	now := time.Date(2026, 12, 22, 12, 0, 30, 0, time.UTC)
+	got, full := TrackSeries(nil, false, now, 5*time.Minute,
+		[]v1alpha1.AlertGroup{{Group: claimGroup("b")}, {Group: claimGroup("a")}}, 0)
+	eq(t, "full", full, false)
+	eq(t, "series", len(got), 2)
+	eq(t, "sorted", got[0].Group["pvc"], "a")
+	eq(t, "time to the second", got[0].LastBreachAt.Time, now.Truncate(time.Second))
+
+	// a steady breach does not move the time within one piece, and does after it
+	later := now.Add(2 * time.Minute)
+	got2, _ := TrackSeries(got, false, later, 5*time.Minute, []v1alpha1.AlertGroup{{Group: claimGroup("a")}}, 0)
+	eq(t, "kept", len(got2), 2)
+	eq(t, "not rewritten", got2[0].LastBreachAt.Time, now.Truncate(time.Second))
+	got3, _ := TrackSeries(got, false, now.Add(6*time.Minute), 5*time.Minute, []v1alpha1.AlertGroup{{Group: claimGroup("a")}}, 0)
+	eq(t, "moved", got3[0].LastBreachAt.Time, now.Add(6*time.Minute).Truncate(time.Second))
+	eq(t, "the silent one is kept", got3[1].Group["pvc"], "b")
+}
+
+// MUTATION: dropping the cap, or not setting full, lets a 51st series be forgotten and the incidents
+// close without it.
+func TestTrackSeriesIsFullPastFiftyAndStaysFull(t *testing.T) {
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	var groups []v1alpha1.AlertGroup
+	for i := 0; i < v1alpha1.MaxGroups+1; i++ {
+		groups = append(groups, v1alpha1.AlertGroup{Group: map[string]string{"pvc": string(rune('A'+i/26)) + string(rune('a'+i%26))}})
+	}
+	got, full := TrackSeries(nil, false, now, 5*time.Minute, groups, 0)
+	eq(t, "kept", len(got), v1alpha1.MaxGroups)
+	eq(t, "full", full, true)
+	// the next pass, with fewer breaching, stays full
+	_, full = TrackSeries(got, full, now.Add(time.Minute), 5*time.Minute, nil, 0)
+	eq(t, "stays full", full, true)
+	// status.groups truncated is full too
+	_, full = TrackSeries(nil, false, now, 5*time.Minute, groups[:2], 3)
+	eq(t, "truncated groups", full, true)
+}
+
+func trackedAlert(state string) *v1alpha1.Alert {
+	a := alertCR("vol", "", v1alpha1.AlertStatus{State: state})
+	a.Spec.MetricRef = &v1alpha1.MetricRef{Name: "vol"}
+	a.Spec.Interval = "5m"
+	a.Spec.OpensIncident = true
+	a.Spec.GroupBy = []string{"ns", "pvc"}
+	a.Annotations = map[string]string{v1alpha1.AnnotationOKMeansRecovered: "true"}
+	return a
+}
+
+// The record is made only for an Alert that has the marker, opens incidents and is a metric Alert;
+// any other keeps no record and a taken-off marker clears it.
+// MUTATION: tracking without the marker, or not clearing, fails the rows.
+func TestOnlyAMarkedMetricAlertThatOpensIncidentsIsTracked(t *testing.T) {
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	setClock(t, &now)
+	for _, row := range []struct {
+		name string
+		mod  func(a *v1alpha1.Alert)
+		want bool
+	}{
+		{"control", nil, true},
+		{"no marker", func(a *v1alpha1.Alert) { a.Annotations = nil }, false},
+		{"does not open incidents", func(a *v1alpha1.Alert) { a.Spec.OpensIncident = false }, false},
+		{"not a metric alert", func(a *v1alpha1.Alert) { a.Spec.MetricRef = nil }, false},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			a := trackedAlert("ALERT")
+			a.Status.Groups = []v1alpha1.AlertGroup{{Group: claimGroup("a"), Value: "93", Since: "x"}}
+			if row.mod != nil {
+				row.mod(a)
+			}
+			(&external{firings: &firings{}}).track(a)
+			eq(t, "tracked", a.Status.SeriesTrackedSince != nil && len(a.Status.AlertedSeries) == 1, row.want)
+		})
+	}
+	// the marker taken off clears what was kept
+	a := trackedAlert("OK")
+	ts := metaTime(now)
+	a.Status.SeriesTrackedSince, a.Status.AlertedSeries = &ts, []v1alpha1.AlertedSeries{{Group: claimGroup("a"), LastBreachAt: ts}}
+	a.Annotations = nil
+	(&external{firings: &firings{}}).track(a)
+	eq(t, "cleared", a.Status.SeriesTrackedSince == nil && a.Status.AlertedSeries == nil, true)
+}
+
+func metaTime(t time.Time) metav1.Time { return metav1.NewTime(t) }
+
+// An ungrouped Alert has one series, the Alert's own: recorded while the state is ALERT.
+func TestAnUngroupedAlertHasOneSeriesRecordedWhileInAlert(t *testing.T) {
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	setClock(t, &now)
+	a := trackedAlert("ALERT")
+	a.Spec.GroupBy = nil
+	e := &external{firings: &firings{}}
+	e.track(a)
+	eq(t, "one series with an empty group", len(a.Status.AlertedSeries), 1)
+	eq(t, "empty group", len(a.Status.AlertedSeries[0].Group), 0)
+	a.Status.State = "OK"
+	e.track(a)
+	eq(t, "kept while OK with an incident possibly open", len(a.Status.AlertedSeries), 1)
+}
+
+// The record is dropped only after the writer says nothing is open AND the Alert reads OK; a breach
+// in between keeps it. A restart keeps it too (it is in the status).
+// MUTATION: dropping on OK alone, or not forgetting the mark at a breach, fails a step.
+func TestTheRecordIsDroppedOnlyWhenNothingIsOpenAndTheAlertReadsOK(t *testing.T) {
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	setClock(t, &now)
+	f := &firings{}
+	e := &external{firings: f}
+	a := trackedAlert("ALERT")
+	a.Status.Groups = []v1alpha1.AlertGroup{{Group: claimGroup("a"), Value: "93", Since: "x"}}
+	e.track(a)
+	eq(t, "recorded", len(a.Status.AlertedSeries), 1)
+
+	a.Status.State, a.Status.Groups = "OK", nil
+	e.track(a)
+	eq(t, "kept at OK with no word from the writer", len(a.Status.AlertedSeries), 1)
+
+	f.markNoOpen(a.UID)
+	a.Status.State, a.Status.Groups = "ALERT", []v1alpha1.AlertGroup{{Group: claimGroup("b"), Value: "95", Since: "x"}}
+	e.track(a) // a breach: the mark is void
+	a.Status.State, a.Status.Groups = "OK", nil
+	e.track(a)
+	eq(t, "kept: the mark was voided by the breach", len(a.Status.AlertedSeries), 2)
+
+	f.markNoOpen(a.UID)
+	e.track(a)
+	eq(t, "dropped", len(a.Status.AlertedSeries), 0)
+	eq(t, "tracking goes on", a.Status.SeriesTrackedSince != nil, true)
+}
+
+// What the writer is handed.
+func TestAMarkedMetricAlertHandsTheWriterItsSeriesProof(t *testing.T) {
+	at := clockAt(12, 0, 0)
+	since := at.Add(-61 * time.Minute)
+	for _, row := range []struct {
+		name  string
+		mod   func(a *v1alpha1.Alert)
+		want  string // Unproven
+		since bool
+	}{
+		{"proven", nil, "", true},
+		{"old CRD: no tracked-since", func(a *v1alpha1.Alert) { a.Status.SeriesTrackedSince = nil }, "keeps no record", false},
+		{"full", func(a *v1alpha1.Alert) { a.Status.AlertedSeriesFull = true }, "more series breached", false},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			var got []incident.Recovered
+			f := recoveredFirings(time.Hour, &got)
+			a := recoveredAlert(since, "OK")
+			a.Spec.MetricRef = &v1alpha1.MetricRef{Name: "vol"}
+			a.Spec.OpensIncident = true
+			a.Spec.GroupBy = []string{"ns", "pvc"}
+			ts := metaTime(at.Add(-3 * time.Hour))
+			a.Status.SeriesTrackedSince = &ts
+			if row.mod != nil {
+				row.mod(a)
+			}
+			f.recover(ctx, a, "OK", maintenance{at: at}, nil)
+			eq(t, "handed over", len(got), 1)
+			p := got[0].Series
+			if p == nil || got[0].NoOpen == nil {
+				t.Fatal("a marked metric alert hands no series proof")
+			}
+			if row.want == "" && p.Unproven != "" || row.want != "" && !strings.Contains(p.Unproven, row.want) {
+				t.Errorf("unproven %q, want %q", p.Unproven, row.want)
+			}
+			eq(t, "tracked since", !p.TrackedSince.IsZero(), row.since)
+		})
+	}
+	// an Alert that is not a metric Alert hands none: its group incidents stay with a person
+	var got []incident.Recovered
+	f := recoveredFirings(time.Hour, &got)
+	f.recover(ctx, recoveredAlert(since, "OK"), "OK", maintenance{at: at}, nil)
+	eq(t, "handed over", len(got), 1)
+	if got[0].Series != nil {
+		t.Error("a log alert hands a series proof")
+	}
+}
+
+// ---- the evidence of each series ----
+
+var seriesAt = time.Date(2026, 12, 22, 12, 7, 30, 0, time.UTC) // newest complete piece starts 12:00
+
+func seriesQuery(f *fakeBuckets) *evidenceQuery {
+	a := trackedAlert("OK")
+	tile := hyperdx.Select{AggFn: "min", Where: "ResourceAttributes['k'] = 'v'", MetricName: "vol", MetricType: "gauge",
+		GroupBy: []hyperdx.GroupKey{{}, {}}}
+	return newEvidenceQuery(f, a, map[string]any{"id": "metrics"}, tile)
+}
+
+// groupPieces are the pieces of one series between start and end.
+func groupPieces(group []string, from time.Time, n int, skip int) []hyperdx.Bucket {
+	var out []hyperdx.Bucket
+	for i := 0; i < n; i++ {
+		if i == skip {
+			continue
+		}
+		out = append(out, hyperdx.Bucket{Start: from.Add(time.Duration(i) * 5 * time.Minute), Group: group, Value: 50, Has: true})
+	}
+	return out
+}
+
+// MUTATION: reading one series' points as another's (or the label-blind question) fails the rows
+// that have a silent series; dropping the "after its last breach" test fails the breached-again row.
+func TestEverySeriesNeedsItsOwnPointsInEveryPiece(t *testing.T) {
+	from := seriesAt.Add(-time.Hour)                        // 11:07:30
+	start := time.Date(2026, 12, 22, 11, 5, 0, 0, time.UTC) // 12 pieces: 11:05 .. 12:00
+	since := seriesAt.Add(-30 * time.Minute)
+	tracked := func(b1, b2 time.Time) []trackedSeries {
+		return []trackedSeries{{group: []string{"a", "x"}, lastBreach: b1}, {group: []string{"a", "y"}, lastBreach: b2}}
+	}
+	long := since.Add(-time.Hour)
+	for _, row := range []struct {
+		name    string
+		buckets []hyperdx.Bucket
+		tracked []trackedSeries
+		wantErr string
+	}{
+		{"both report in every piece", append(groupPieces([]string{"a", "x"}, start, 12, -1), groupPieces([]string{"a", "y"}, start, 12, -1)...),
+			tracked(long, long), ""},
+		{"one series vanished", groupPieces([]string{"a", "x"}, start, 12, -1), tracked(long, long), "series 2 of 2 has no points"},
+		{"one series missed a piece", append(groupPieces([]string{"a", "x"}, start, 12, -1), groupPieces([]string{"a", "y"}, start, 12, 4)...),
+			tracked(long, long), "series 2 of 2 has no points"},
+		{"a series breached again in the newest piece", append(groupPieces([]string{"a", "x"}, start, 12, -1), groupPieces([]string{"a", "y"}, start, 12, -1)...),
+			tracked(long, seriesAt.Add(-3*time.Minute)), "series 2 of 2 has no complete 5m0s piece"},
+		{"no series tracked", nil, nil, ""},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := &fakeBuckets{buckets: row.buckets}
+			err := seriesQuery(f).series.checkSeries(context.Background(), from, seriesAt, since, row.tracked)
+			if row.wantErr == "" {
+				if err != nil {
+					t.Fatalf("refused: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), row.wantErr) {
+				t.Fatalf("error %v, want %q", err, row.wantErr)
+			}
+			// the error names the series by number, never by value
+			if strings.Contains(err.Error(), "x") && strings.Contains(err.Error(), "a=") {
+				t.Errorf("the error carries a group value: %v", err)
+			}
+		})
+	}
+}
+
+// The series question keeps the Alert's labels and groupBy, unlike the label-blind one.
+func TestTheSeriesQuestionKeepsTheAlertsLabelsAndGroups(t *testing.T) {
+	f := &fakeBuckets{}
+	q := seriesQuery(f)
+	_ = q.series.checkSeries(context.Background(), seriesAt.Add(-time.Hour), seriesAt, seriesAt.Add(-time.Hour), []trackedSeries{{group: []string{"a", "x"}}})
+	eq(t, "where", f.sel.Where, "ResourceAttributes['k'] = 'v'")
+	eq(t, "groupBy", len(f.sel.GroupBy), 2)
+	eq(t, "granularity", f.granularity, "5m")
+	_ = q.check(context.Background(), seriesAt.Add(-time.Hour), seriesAt)
+	eq(t, "the label-blind question", []any{f.sel.Where, len(f.sel.GroupBy)}, []any{"", 0})
+}
+
+func TestTheSentenceOfWhyHasTimesAndCountsOnly(t *testing.T) {
+	a := trackedAlert("OK")
+	f := &fakeBuckets{}
+	q := seriesQuery(f)
+	s := closedBecause(a, q, seriesAt.Add(-time.Hour), seriesAt, seriesAt.Add(-61*time.Minute), 2)
+	eq(t, "sentence", s, "The alert read OK from 2026-12-22T11:06:30Z; every 5m0s piece of the last 60 minutes held data, for each of the 2 series that breached.")
+	eq(t, "no evidence, no sentence", closedBecause(a, nil, seriesAt, seriesAt, seriesAt, 0), "")
+}

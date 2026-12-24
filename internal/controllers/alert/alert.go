@@ -1174,6 +1174,33 @@ type firings struct {
 
 	mu   sync.Mutex
 	last map[types.UID]time.Time
+	// noOpen is the Alerts whose last list of incidents found none open (see Recovered.NoOpen): the
+	// next pass that reads the Alert OK drops its series record.
+	noOpen map[types.UID]bool
+}
+
+func (f *firings) markNoOpen(uid types.UID) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.noOpen == nil {
+		f.noOpen = map[types.UID]bool{}
+	}
+	f.noOpen[uid] = true
+}
+
+func (f *firings) forgetNoOpen(uid types.UID) {
+	f.mu.Lock()
+	delete(f.noOpen, uid)
+	f.mu.Unlock()
+}
+
+// takeNoOpen reports whether the mark was set, and clears it.
+func (f *firings) takeNoOpen(uid types.UID) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	was := f.noOpen[uid]
+	delete(f.noOpen, uid)
+	return was
 }
 
 // fire starts the incident writer on a firing, off the reconcile: a comparison takes seconds, a
@@ -1266,6 +1293,11 @@ func aggregatedFiring(a *v1alpha1.Alert) *incident.Aggregated {
 	for _, g := range a.Status.Groups {
 		ag.Groups = append(ag.Groups, incident.FiringGroup{Key: g.Group, Value: string(g.Value), Since: g.Since})
 	}
+	// An ungrouped Alert has no groups: its one series' value is status.value, the last completed
+	// interval's (empty until a pass has read it), over the threshold since the state began.
+	if len(a.Spec.GroupBy) == 0 && a.Status.Value != "" {
+		ag.Groups = []incident.FiringGroup{{Value: string(a.Status.Value), Since: a.Status.StateSince}}
+	}
 	return ag
 }
 
@@ -1318,8 +1350,22 @@ func (f *firings) recover(ctx context.Context, a *v1alpha1.Alert, live string, m
 	// The window is worked out here, from the Alert as this pass read it: the question runs later, off
 	// the reconcile, and must not read an Alert a later pass is changing.
 	from, at := evidenceFrom(a, since, m.at, f.recoveredAfter), m.at
+	tracked := trackedOf(a)
 	r := incident.Recovered{Namespace: a.Namespace, Name: a.Name, Since: since, At: m.at, Severity: a.Spec.Severity,
-		Evidence: func(ctx context.Context) error { return ev.checkSince(ctx, from, at, since) }}
+		Because: closedBecause(a, ev, from, at, since, len(tracked)),
+		Evidence: func(ctx context.Context) error {
+			if err := ev.checkSince(ctx, from, at, since); err != nil {
+				return err
+			}
+			if ev != nil && ev.series != nil {
+				return ev.series.checkSeries(ctx, from, at, since, tracked)
+			}
+			return nil
+		}}
+	if tracksSeries(a) {
+		uid := a.UID
+		r.Series, r.NoOpen = seriesProof(a), func() { f.markNoOpen(uid) }
+	}
 	runCtx := tracing.Detach(f.ctx, ctx)
 	f.run(func() { f.recovered(runCtx, r) })
 }

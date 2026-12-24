@@ -39,6 +39,47 @@ type Recovered struct {
 	// error says what was missing, or that the question failed or timed out. Nil, or an error,
 	// leaves every incident open.
 	Evidence func(ctx context.Context) error
+	// Because is the sentence written beside the close: when the Alert read OK and what held data,
+	// in times and counts only. Empty writes none.
+	Because string
+	// Series is set for an Alert whose incidents are per series (a metric Alert that opens
+	// incidents and carries the marker): the incidents of a group may then close too, on the
+	// proof below. Nil keeps them for a person, as before.
+	Series *Series
+	// NoOpen is called when the list of the Alert's incidents found none open: the Alert's record
+	// of its series can be dropped.
+	NoOpen func()
+}
+
+// Series is what the pass over a metric Alert says of the record of its series (status.alertedSeries):
+// Evidence has checked each series in it.
+type Series struct {
+	// TrackedSince is when the record began (status.seriesTrackedSince). An incident opened before it
+	// has no record of the series that breached: a person closes it.
+	TrackedSince time.Time
+	// Unproven, when not empty, says why the record cannot vouch for the Alert (the CRD keeps none, or
+	// more series breached than it holds): nothing is closed, and the log says why once per incident.
+	Unproven string
+}
+
+// AnnotationClosedBecause, on an incident this provider closed as recovered, says why it did: when
+// its alert read OK and what held data (see Recovered.Because). Times and counts only.
+const AnnotationClosedBecause = "observability.krateo.io/closed-because"
+
+func labelsOf(obj map[string]any) map[string]any {
+	l, _ := metadata(obj)["labels"].(map[string]any)
+	return l
+}
+
+// blocks says why an incident of a group may not be closed on this Alert's record, "" when it may.
+func (s *Series) blocks(incident map[string]any) string {
+	if s.Unproven != "" {
+		return s.Unproven
+	}
+	if created, ok := timestamp(metadata(incident)["creationTimestamp"]); !ok || created.Before(s.TrackedSince) {
+		return "the incident was opened before the series of its alert were recorded"
+	}
+	return ""
 }
 
 // ResolutionReader reads the values the Incident CRD admits for status.resolution.by, nil when the
@@ -124,12 +165,13 @@ var severityRank = map[string]int{"Critical": 3, "High": 2, "Medium": 1, "Low": 
 // severity label are there and are High, Medium or Low (one missing, or another value, Critical
 // included, is not closable: the incident-provider closes on what the two say), and the Alert's own
 // severity, when it has one, is known too and counts for the highest: nothing Critical anywhere.
-func recoverable(incident map[string]any, alertSeverity string) bool {
+func recoverable(incident map[string]any, alertSeverity string, groupsToo bool) bool {
 	labels, _ := metadata(incident)["labels"].(map[string]any)
-	// An incident of one group of an aggregated alert is never closed here: the alert is OK when no
-	// group breaches, and that includes a group that is gone (a claim deleted), which is not a
-	// recovery. A person closes it.
-	if _, grouped := labels[LabelGroup]; grouped {
+	// An incident of one group of an aggregated alert is not closed here unless its alert records
+	// its series (groupsToo, see Series): the alert is OK when no group breaches, and that includes
+	// a group that is gone (a claim deleted), which is not a recovery. Without the record a person
+	// closes it.
+	if _, grouped := labels[LabelGroup]; grouped && !groupsToo {
 		return false
 	}
 	top := -1
@@ -609,6 +651,18 @@ func (w *Writer) CloseRecovered(ctx context.Context, r Recovered) int {
 	}
 	w.useHistory(items)
 	w.pruneRefused(key, ns, items)
+	if r.NoOpen != nil {
+		open := false
+		for _, i := range items {
+			if !ended(i) {
+				open = true
+				break
+			}
+		}
+		if !open {
+			r.NoOpen()
+		}
+	}
 	var candidates, leftovers []map[string]any
 	possible := false
 	for _, i := range items {
@@ -617,10 +671,22 @@ func (w *Writer) CloseRecovered(ctx context.Context, r Recovered) int {
 		if s, _ := state(i); s == "" || s == "Analyzing" || noAnalysis(i) {
 			possible = true // it may become closable: keep looking
 		}
-		if !noAnalysis(i) || touched(i) || !recoverable(i, r.Severity) {
+		if !noAnalysis(i) || touched(i) || !recoverable(i, r.Severity, r.Series != nil) {
 			continue
 		}
 		name := ns + "/" + str(metadata(i), "name")
+		if _, grouped := labelsOf(i)[LabelGroup]; grouped && r.Series != nil {
+			if why := r.Series.blocks(i); why != "" {
+				w.mu.Lock()
+				said := w.noEvidenceSaid[name+"|series"]
+				w.noEvidenceSaid[name+"|series"] = true
+				w.mu.Unlock()
+				if !said {
+					log.Info(fmt.Sprintf("[incident] %s: not closed, alert %s reads OK but %s; a person closes it", name, r.Name, why))
+				}
+				continue
+			}
+		}
 		if reason := str(annotations(i), AnnotationClosedReason); reason != "" && leftoverReason(i) == "" {
 			continue // a reason this provider does not write: left alone
 		}
@@ -648,6 +714,7 @@ func (w *Writer) CloseRecovered(ctx context.Context, r Recovered) int {
 		ann := map[string]any{AnnotationClosedReason: nil}
 		if reason == ClosedAlertRecovered {
 			ann[AnnotationRecoveredSince] = nil
+			ann[AnnotationClosedBecause] = nil
 		}
 		meta := map[string]any{"annotations": ann}
 		if rv := str(metadata(i), "resourceVersion"); rv != "" {
@@ -727,10 +794,14 @@ func (w *Writer) CloseRecovered(ctx context.Context, r Recovered) int {
 	closed := 0
 	for _, i := range candidates {
 		name := str(metadata(i), "name")
-		patchMeta := map[string]any{"annotations": map[string]any{
+		closeAnn := map[string]any{
 			AnnotationClosedReason:   ClosedAlertRecovered,
 			AnnotationRecoveredSince: pyfmt.Isoformat(r.Since),
-		}}
+		}
+		if r.Because != "" {
+			closeAnn[AnnotationClosedBecause] = r.Because
+		}
+		patchMeta := map[string]any{"annotations": closeAnn}
 		// Conditioned on the version listed: a person who touched it meanwhile wins.
 		if rv := str(metadata(i), "resourceVersion"); rv != "" {
 			patchMeta["resourceVersion"] = rv

@@ -170,8 +170,19 @@ spec:
   them, and a new incident beside an open one would give two open incidents for the same alert and
   group. So there is never more than one open incident per alert and group; the cover time is
   stamped on it at each firing. One a person closed does not cover: the next firing opens a new one.
-- A group that disappears (a claim deleted) is not a recovery and closes nothing. Incidents of a
-  group are never closed by `recoveredAfter`; a person closes them.
+- A group that disappears (a claim deleted) is not a recovery and closes nothing. Without the
+  marker `observability.krateo.io/ok-means-recovered: "true"` on the Alert, a person closes the
+  incidents of its groups. With the marker, `recoveredAfter` closes them by itself, all of the
+  Alert's incidents in one pass, and only when the Alert has been OK for that time AND every series
+  that breached (listed in `status.alertedSeries`, with when each last breached) has data again,
+  with the Alert's labels and group, in every piece of the recovery time and in at least one complete
+  piece after its last breach. A series that stopped reporting keeps them open. Nothing is closed
+  when the record cannot vouch for it: an Alert CRD that predates `status.alertedSeries` (the fields
+  are pruned), an incident opened before `status.seriesTrackedSince`, or more than 50 series that
+  breached (`status.alertedSeriesFull`). Never a `Critical` incident. Each close carries the
+  annotation `observability.krateo.io/closed-because`, one sentence of times and counts, and the log
+  says once per incident why one stays open. The record is dropped when the Alert has no open
+  incident and reads OK.
 - At most 20 new incidents open per Alert and pass. A pass that has more groups in ALERT logs
   `[incident] alert <ns>/<name>: N groups in ALERT, K new incidents opened in this pass, the limit is
   20: M groups wait for the next pass` and the rest follow in the next passes: 200 claims do not

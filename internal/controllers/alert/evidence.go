@@ -3,6 +3,7 @@ package alert
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/krateo-platformops/alert-provider/apis/alert/v1alpha1"
@@ -81,6 +82,9 @@ type evidenceQuery struct {
 	metric      bool
 	piece       time.Duration
 	granularity string
+	// series asks the same question of each series a metric Alert breached with, with the Alert's
+	// labels and groupBy kept (see checkSeries). Nil for any other Alert.
+	series *evidenceQuery
 }
 
 // evidence is the question for a.
@@ -101,12 +105,28 @@ func newEvidenceQuery(read bucketReader, a *v1alpha1.Alert, source map[string]an
 		}
 		q.sel = hyperdx.Select{AggFn: fn, Level: tile.Level, MetricName: tile.MetricName, MetricType: tile.MetricType}
 		q.metric = true
+		// The same points, but only the Alert's own: its labels (where) and its groups, so a series
+		// that went silent is not vouched for by the ones that still report.
+		own := q.sel
+		own.Where, own.GroupBy = tile.Where, tile.GroupBy
+		q.series = &evidenceQuery{read: read, source: source, sel: own, metric: true, piece: piece, granularity: name}
 		return q
 	}
 	// A row alert's evidence is the rows its author names as proof of collection (evidenceWhere),
 	// every row of the source when none; never the alert's own where.
 	q.sel = hyperdx.CountSelect(a.Spec.EvidenceWhere)
 	return q
+}
+
+// window is the judged range: n whole pieces ending at the newest complete one before at less
+// evidenceLag, and reaching back to from.
+func (q *evidenceQuery) window(from, at time.Time) (start, end time.Time, n int) {
+	end = at.Add(-evidenceLag).UTC().Truncate(q.piece)
+	n = int((end.Sub(from) + q.piece - 1) / q.piece)
+	if n < 1 {
+		n = 1
+	}
+	return end.Add(-time.Duration(n) * q.piece), end, n
 }
 
 // check is nil when every piece from `from` (the start of the judged window, see evidenceFrom) to
@@ -125,12 +145,7 @@ func (q *evidenceQuery) checkSince(ctx context.Context, from, at, since time.Tim
 	if q == nil || q.read == nil || q.source == nil {
 		return fmt.Errorf("no source to read the evidence from")
 	}
-	end := at.Add(-evidenceLag).UTC().Truncate(q.piece)
-	n := int((end.Sub(from) + q.piece - 1) / q.piece)
-	if n < 1 {
-		n = 1
-	}
-	start := end.Add(-time.Duration(n) * q.piece)
+	start, end, n := q.window(from, at)
 	buckets, err := q.read.GroupBuckets(ctx, q.source, q.sel, q.granularity, start, end)
 	if err != nil {
 		return fmt.Errorf("the question to HyperDX failed (%v)", err)
@@ -157,6 +172,70 @@ func (q *evidenceQuery) checkSince(ctx context.Context, from, at, since time.Tim
 	if !after {
 		return fmt.Errorf("no complete %s piece has begun since the alert turned OK at %s yet (the newest judged one began %s)",
 			q.piece, since.UTC().Format(time.RFC3339), start.Add(time.Duration(n-1)*q.piece).Format(time.RFC3339))
+	}
+	return nil
+}
+
+// trackedSeries is a series an incident of the Alert may close on only once it has data: its groupBy
+// values in spec.groupBy order (none for an Alert that is not grouped), and when it last breached.
+type trackedSeries struct {
+	group      []string
+	lastBreach time.Time
+}
+
+// seriesKey joins a series' group values, as a bucket's group is.
+func seriesKey(group []string) string { return strings.Join(group, "\x00") }
+
+// checkSeries is nil when EVERY tracked series has a point of its own (the Alert's labels and its
+// group) in every piece of the judged window, and in at least one complete piece that begins at or
+// after both since (the instant the Alert turned OK) and the series' last breach. A series that has
+// no point in a piece blocks, whatever the others report: a series that went silent while it
+// breached, or a deleted object's, is not a recovery. The error says how many series and which
+// piece, never the group's values.
+func (q *evidenceQuery) checkSeries(ctx context.Context, from, at, since time.Time, tracked []trackedSeries) error {
+	if len(tracked) == 0 {
+		return nil
+	}
+	if q == nil || q.read == nil || q.source == nil {
+		return fmt.Errorf("no source to read the series from")
+	}
+	start, end, n := q.window(from, at)
+	buckets, err := q.read.GroupBuckets(ctx, q.source, q.sel, q.granularity, start, end)
+	if err != nil {
+		return fmt.Errorf("the question to HyperDX about the series failed (%v)", err)
+	}
+	have := map[string]map[time.Time]bool{}
+	for _, b := range buckets {
+		if !b.Has {
+			continue
+		}
+		k := seriesKey(b.Group)
+		if have[k] == nil {
+			have[k] = map[time.Time]bool{}
+		}
+		have[k][b.Start.UTC()] = true
+	}
+	for i, ts := range tracked {
+		got := have[seriesKey(ts.group)]
+		after := since
+		if ts.lastBreach.After(after) {
+			after = ts.lastBreach
+		}
+		seen := false
+		for j := 0; j < n; j++ {
+			s := start.Add(time.Duration(j) * q.piece)
+			if !got[s] {
+				return fmt.Errorf("series %d of %d has no points of %s from %s to %s", i+1, len(tracked), q.sel.MetricName,
+					s.Format(time.RFC3339), s.Add(q.piece).Format(time.RFC3339))
+			}
+			if !s.Before(after) {
+				seen = true
+			}
+		}
+		if !seen {
+			return fmt.Errorf("series %d of %d has no complete %s piece with points since it last breached or the alert turned OK (%s)",
+				i+1, len(tracked), q.piece, after.UTC().Format(time.RFC3339))
+		}
 	}
 	return nil
 }
