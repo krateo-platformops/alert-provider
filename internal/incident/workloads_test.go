@@ -123,3 +123,32 @@ func TestATenantsWorkloadsAreOfItsOwnNamespace(t *testing.T) {
 	eq(t, "tenant", compare.FormatWorkloads(c.w.ownWorkloads("tenant-a", in)), "tenant-a/cart")
 	eq(t, "home", compare.FormatWorkloads(c.w.ownWorkloads(ns, in)), "tenant-a/cart,tenant-b/cart,"+ns+"/x")
 }
+
+// The model names the newest incident, whose cause is of another kind than the records': the answer is overruled for the kind, and
+// another open incident about the same workload shows the records' kind, so the firing belongs to that one and opens nothing.
+// MUTATION: Decide in place of DecideAmong in vetted opens a third incident and fails the counts.
+func TestAFaultThatChangedItsTextIsCoveredByTheIncidentOfThatText(t *testing.T) {
+	c := newCase(t)
+	c.seededAbout(alertName+"-refused", "The readiness probe of notifier is answered with connection refused.", "reports/notifier")
+	c.seededAbout(alertName+"-deadline", "The readiness probe of notifier is not answered in time: context deadline exceeded.", "reports/notifier")
+	c.records = []compare.Row{{Record: "Pod notifier-klm8bhhcck-kvc85 in namespace reports: Unhealthy Readiness probe failed: dial tcp 10.244.9.229:8081: connect: connection refused", Count: 3}}
+	c.match = alertName + "-deadline"
+	c.fire(fireOpt{})
+	eq(t, "covered by the incident of that text", c.took(alertName+"-refused"), 1)
+	eq(t, "not by the one the model named", c.took(alertName+"-deadline"), 0)
+	eq(t, "no third incident", c.kube.count(), 2)
+	if !c.logged(compare.ReasonOtherIncident) {
+		t.Error("the fixed reason is not logged")
+	}
+	// with no incident of the records' kind the firing opens its own, and names the one the model named
+	c = newCase(t)
+	c.seededAbout(alertName+"-deadline", "The readiness probe of notifier is not answered in time: context deadline exceeded.", "reports/notifier")
+	c.records = []compare.Row{{Record: "Pod notifier-klm8bhhcck-kvc85 in namespace reports: Unhealthy Readiness probe failed: dial tcp 10.244.9.229:8081: connect: connection refused", Count: 3}}
+	c.match = alertName + "-deadline"
+	c.fire(fireOpt{})
+	eq(t, "covered", c.took(alertName+"-deadline"), 0)
+	eq(t, "related-to", annotation(c.opened(alertName+"-deadline"), AnnotationRelatedTo), alertName+"-deadline")
+	if !c.logged(compare.ReasonKindDiffers) {
+		t.Error("the fixed reason is not logged")
+	}
+}

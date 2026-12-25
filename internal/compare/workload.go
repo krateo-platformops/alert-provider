@@ -259,6 +259,10 @@ func Decide(alert Alert, incident map[string]any, rows []Row, a Answer) Decision
 		return Decision{Match: true, Reason: ReasonNoWorkloads}
 	}
 	if len(extra) == 0 {
+		// The same workload failing again, but for a reason of another known kind than the incident's: a new fault, not the old one.
+		if KindsDiffer(causeText(incident), rows) {
+			return Decision{Reason: ReasonKindDiffers}
+		}
 		return Decision{Match: true, Reason: ReasonSameWorkload}
 	}
 	if SharedCauseHolds(a.SharedCause, incident, have, extra, rows) {

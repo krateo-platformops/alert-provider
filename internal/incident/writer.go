@@ -647,7 +647,7 @@ func (w *Writer) pick(ctx context.Context, alert Alert, ns string, items []map[s
 		// The model's own words are not logged, only the verdict and the fixed reason (see compare.Decision).
 		match, reason := answer.Match, compare.ReasonNoIncident
 		if err == nil && match != "" {
-			match, reason = w.vetted(ctx, ns, alert, answer, byName[match], rows)
+			match, reason = w.vetted(ctx, ns, alert, answer, byName[match], candidates, rows)
 		}
 		if err != nil {
 			logging.WithContext(w.log, ctx).Info(fmt.Sprintf("[compare] %s/%s vs %d incidents: no verdict (%s)", ns, alert.Name, len(candidates), err))
@@ -779,12 +779,15 @@ func (w *Writer) verdictIn(ctx context.Context, key string, alert Alert, candida
 // firing then opens (related-to). An answer that stands for workloads the incident is not yet about adds them to the incident,
 // so the next firing of the same outage is not held back again. It returns the match and the fixed reason to log.
 func (w *Writer) vetted(ctx context.Context, ns string, alert Alert, answer compare.Answer, incident map[string]any,
-	rows func() ([]compare.Row, error)) (string, string) {
+	candidates []map[string]any, rows func() ([]compare.Row, error)) (string, string) {
 	r, err := rows()
 	if err != nil {
 		return answer.Match, compare.ReasonNoWorkloads
 	}
-	d := compare.Decide(alert.Alert, incident, r, answer)
+	d, chosen := compare.DecideAmong(alert.Alert, incident, candidates, r, answer)
+	if chosen != nil {
+		incident, answer.Match = chosen, str(metadata(chosen), "name")
+	}
 	if !d.Match {
 		w.mu.Lock()
 		w.overruled[ns+"/"+alert.Name] = answer.Match

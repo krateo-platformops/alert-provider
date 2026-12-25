@@ -657,7 +657,28 @@ it. That is the normal lifecycle of a new firing, not the automatic reanalysis c
   `observability.krateo.io/related-to`. A
   match that stands adds the records' workloads to the incident. The cost is more incidents where
   one cause hits several workloads and the model does not quote it: one per workload until the
-  first quote stands. A quote that fits one workload's story without naming it can still pass. The prompt numbers the incidents
+  first quote stands. A quote that fits one workload's story without naming it can still pass.
+  A match for the incident's own workload is also held to the kind of cause: for a fault Kubernetes
+  reports in its own words (an image that cannot be pulled: not found, unauthorized, name does not
+  resolve, network, certificate, rate limit; a Pod that cannot be scheduled: memory, cpu, device,
+  taint, placement, volume, capacity; a failing probe: refused, timeout, status, command, reset),
+  the records' kind and the incident's root-cause kinds are read from the texts those components
+  write. When both are known and share none, the same workload is failing for a new reason: the
+  answer counts as no match, with the fixed reason `the records are about the incident's workloads,
+  but the cause they show is of another kind than the incident's`. An unknown kind on either side,
+  records of no single family, or a shared kind leave the answer as it is. A fault that changes its
+  text (`connection refused`, then `deadline exceeded`) opens one incident more, not one at every
+  change: when the named incident is overruled for its kind, the other open incidents about the
+  same workloads are tried, and one whose root cause shares a known kind with the records takes the
+  firing (fixed reason `the records are about the incident's workloads and show the kind of cause
+  of another open incident than the one the model named`). That is positive proof only: an
+  incident whose cause has no known kind (a CPU limit, say) never takes a new fault because it is
+  about the same workload, and of several that fit the newest (creation time, then name) is
+  chosen. An incident still Analyzing has no analysis and is not compared with; it takes the
+  firing by the rule for incidents without an analysis when none fits. The incidents tried are
+  the open, not stale, analysed incidents of the same Alert, at most MaxCandidates, never
+  Resolved or Closed ones. At most one incident per known kind of cause can exist for one
+  workload and Alert, plus the one still Analyzing. The prompt numbers the incidents
   rather than naming them, because the gateway's PhoneNumber guard masks the timestamp in a name.
   A failed or timed-out call, a 429, or an answer whose `match` is not null or a candidate's
   number is no verdict.
