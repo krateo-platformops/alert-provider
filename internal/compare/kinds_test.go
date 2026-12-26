@@ -183,7 +183,7 @@ func TestTheLookupAmongIncidentsNeedsTheSameWorkloadsAndAKindThatFits(t *testing
 // proof.
 // MUTATION: choosing the first incident that Decide calls the same workload fails this.
 func TestAnIncidentWithoutAKnownKindDoesNotTakeANewFault(t *testing.T) {
-	const unauthorized = "Pod web-7d9f8c9b5-x2k4q in namespace shop reports: Failed to pull image: pull access denied, 401 unauthorized"
+	const unauthorized = "Pod web-7d9f8c9b5-x2k4q in namespace shop: Failed Failed to pull image: pull access denied, 401 unauthorized"
 	named := namedIncident("i-1", "The image tag was never pushed: manifest unknown, not found.", "shop/web")
 	cpu := namedIncident("i-2", "The container is throttled: its CPU limit is too low for the load.", "shop/web")
 	for _, others := range [][]map[string]any{{named, cpu}, {cpu, named}} {
