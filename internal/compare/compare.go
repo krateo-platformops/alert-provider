@@ -41,16 +41,18 @@ const (
 // hence arrayElement and equals.
 const RowGroup = "if(equals(arrayElement(ResourceAttributes, 'telemetry.source'), 'k8s-events'), " +
 	"concat(JSONExtractString(Body, 'object', 'involvedObject', 'kind'), ' ', " +
-	"JSONExtractString(Body, 'object', 'involvedObject', 'namespace'), '/', " +
-	"JSONExtractString(Body, 'object', 'involvedObject', 'name'), ': ', " +
+	"JSONExtractString(Body, 'object', 'involvedObject', 'name'), ' in namespace ', " +
+	"JSONExtractString(Body, 'object', 'involvedObject', 'namespace'), ': ', " +
 	"JSONExtractString(Body, 'object', 'reason'), ' ', " +
 	"JSONExtractString(Body, 'object', 'message')), " +
-	"concat(ServiceName, ' ', arrayElement(ResourceAttributes, 'k8s.namespace.name'), '/', " +
+	"concat('service ', ServiceName, ' in namespace ', arrayElement(ResourceAttributes, 'k8s.namespace.name'), ', pod ', " +
 	"arrayElement(ResourceAttributes, 'k8s.pod.name')))"
 
 // TraceRowGroup is RowGroup for a traces Alert: a line per distinct span, naming its service,
-// namespace, span name and status, so the groups stay as few as the operations that fail.
-const TraceRowGroup = "concat(ServiceName, ' ', arrayElement(ResourceAttributes, 'k8s.namespace.name'), ': ', " +
+// namespace, span name and status, so the groups stay as few as the operations that fail. Every label
+// names its workload the same way, "service cart in namespace mobile" or "Pod cart-x in namespace
+// mobile", so the model and WorkloadOf read the same thing.
+const TraceRowGroup = "concat('service ', ServiceName, ' in namespace ', arrayElement(ResourceAttributes, 'k8s.namespace.name'), ': ', " +
 	"SpanName, ' ', StatusCode, ' ', StatusMessage)"
 
 // Traces is the Alert source whose rows are spans; any other reads log records.
@@ -173,6 +175,9 @@ func incidentBlock(number int, incident map[string]any) string {
 		fmt.Sprintf("### Incident %d (%s, opened %s)", number, get(st, "state", "?"), get(meta, "creationTimestamp", "?")),
 		"Root cause: " + cut(cause, descriptionChars),
 	}
+	if ws := WorkloadsOfIncident(incident); len(ws) > 0 {
+		lines = append(lines, workloadsLine(ws))
+	}
 	// The scripts stay out: whether an incident's root cause produces the records is decided by the
 	// cause, and each script added most of the call's time (see DefaultMaxCandidates).
 	return strings.Join(lines, "\n")
@@ -205,6 +210,17 @@ func Incidents(incidents []map[string]any) string {
 	return strings.Join(blocks, "\n\n")
 }
 
+// Instruction ends every prompt. It says "same" is the same workload in the same namespace, and what else can make it
+// one: the incident's own root cause naming a cause that is shared, quoted. Decide holds the answer to it.
+const Instruction = "Answer with only a JSON object: " +
+	`{"match": <incident number>, "reason": "<one sentence>", "shared_cause": <phrase or null>}. ` +
+	`"match" is the newest incident whose root cause produces any of these records, or null when none of them does. ` +
+	"An incident matches only when it is about the same workload in the same namespace as the records (see its Workloads line): " +
+	"another workload, or the same name in another namespace, is a different incident even when the error looks the same. " +
+	"The one exception is an incident whose root cause names a cause shared by several workloads and that explains the " +
+	`records: then copy that phrase, exactly as written in its root cause and without any workload or namespace name, into "shared_cause"; ` +
+	`without that phrase, answer null for records of another workload.`
+
 // Prompt is the user message for one firing: incidents are the open, analyzed ones, newest first;
 // rows are the alert's records, the most frequent first. Generic: one prompt serves every alert.
 func Prompt(a Alert, incidents []map[string]any, rows []Row) string {
@@ -228,17 +244,25 @@ func Prompt(a Alert, incidents []map[string]any, rows []Row) string {
 		"It fires now. The records it matches, by count:\n" + rowsText(rows) + "\n\n" +
 		"Its open incidents, newest first:\n\n" +
 		Incidents(incidents) +
-		"\n\nAnswer with only a JSON object: " +
-		`{"match": <incident number>, "reason": "<one sentence>"}. "match" is the newest incident ` +
-		"whose root cause produces any of these records, or null when none of them does."
+		"\n\n" + Instruction
 }
 
 var fenced = regexp.MustCompile("(?s)```(?:json)?[ \t]*\r?\n(.*?)\r?\n?```")
 
-// ParseVerdict reads the answer's last fenced block, or the whole answer, that is a JSON object
-// whose "match" is null or the number of one of names, in prompt order. It returns the matched
-// name ("" for none of them) and the reason, or a NoVerdict, never a guess.
+// Answer is the model's verdict: the matched incident's name ("" for none), its reason and, for a match with another
+// workload than the incident's, the shared cause it names.
+type Answer struct{ Match, Reason, SharedCause string }
+
+// ParseVerdict is ParseAnswer without the shared cause.
 func ParseVerdict(text string, names []string) (string, string, error) {
+	a, err := ParseAnswer(text, names)
+	return a.Match, a.Reason, err
+}
+
+// ParseAnswer reads the answer's last fenced block, or the whole answer, that is a JSON object
+// whose "match" is null or the number of one of names, in prompt order. It returns the matched
+// name ("" for none of them), the reason and the shared cause, or a NoVerdict, never a guess.
+func ParseAnswer(text string, names []string) (Answer, error) {
 	text = pyfmt.Strip(text)
 	var bodies []string
 	matches := fenced.FindAllStringSubmatch(text, -1)
@@ -260,13 +284,17 @@ func ParseVerdict(text string, names []string) (string, string, error) {
 			continue
 		}
 		if match == nil {
-			return "", cut(data["reason"], reasonChars), nil
+			return Answer{Reason: cut(data["reason"], reasonChars)}, nil
 		}
 		if n, ok := match.(json.Number); ok && pyfmt.IsInt(n) {
 			if i, err := strconv.Atoi(pyfmt.NumberStr(n)); err == nil && 1 <= i && i <= len(names) {
-				return names[i-1], cut(data["reason"], reasonChars), nil
+				a := Answer{Match: names[i-1], Reason: cut(data["reason"], reasonChars)}
+				if s, ok := data["shared_cause"].(string); ok {
+					a.SharedCause = pyfmt.Strip(s)
+				}
+				return a, nil
 			}
 		}
 	}
-	return "", "", &NoVerdict{Reason: `the answer has no {"match": <an incident number> | null} object`}
+	return Answer{}, &NoVerdict{Reason: `the answer has no {"match": <an incident number> | null} object`}
 }

@@ -59,8 +59,8 @@ func gateway(url string) map[string]any {
 
 func TestOneChatCompletionOnTheModelConfigWithTheServiceJWT(t *testing.T) {
 	c, got := llmCase(t, gateway, 0, `{"match": 1, "reason": "r"}`)
-	match, reason, err := c.Compare(context.Background(), "p", names)
-	eq(t, "verdict", []any{match, reason, err}, []any{"a", "r", nil})
+	answer, err := c.Compare(context.Background(), "p", names)
+	eq(t, "verdict", []any{answer.Match, answer.Reason, err}, []any{"a", "r", nil})
 	g := (*got)[0]
 	eq(t, "url", g.url, "/llm/v1/chat/completions")
 	eq(t, "auth", g.auth, "Bearer service-jwt")
@@ -79,7 +79,7 @@ func TestAGeminiModelConfigUsesItsKeySecret(t *testing.T) {
 
 func TestAnUnsupportedProviderIsNoVerdict(t *testing.T) {
 	c, got := llmCase(t, func(string) map[string]any { return map[string]any{"provider": "GeminiVertexAI", "model": "m"} }, 0, `{"match": 1}`)
-	_, _, err := c.Compare(context.Background(), "p", names)
+	_, err := c.Compare(context.Background(), "p", names)
 	if !compare.IsNoVerdict(err) || !strings.Contains(err.Error(), "GeminiVertexAI") {
 		t.Fatalf("err %v", err)
 	}
@@ -88,7 +88,7 @@ func TestAnUnsupportedProviderIsNoVerdict(t *testing.T) {
 
 func TestA429IsNoVerdictRateLimited(t *testing.T) {
 	c, _ := llmCase(t, gateway, http.StatusTooManyRequests, "")
-	_, _, err := c.Compare(context.Background(), "p", names)
+	_, err := c.Compare(context.Background(), "p", names)
 	if !compare.IsNoVerdict(err) || err.Error() != "rate-limited" {
 		t.Fatalf("err %v", err)
 	}
@@ -97,20 +97,20 @@ func TestA429IsNoVerdictRateLimited(t *testing.T) {
 func TestAnyOtherFailureIsNoVerdict(t *testing.T) {
 	for _, status := range []int{http.StatusServiceUnavailable, http.StatusBadRequest} {
 		c, _ := llmCase(t, gateway, status, "")
-		_, _, err := c.Compare(context.Background(), "p", names)
+		_, err := c.Compare(context.Background(), "p", names)
 		if !compare.IsNoVerdict(err) || !strings.HasPrefix(err.Error(), "the call failed") {
 			t.Fatalf("%d: err %v", status, err)
 		}
 	}
 	c, _ := llmCase(t, func(string) map[string]any { return gateway("http://127.0.0.1:1") }, 0, "")
-	if _, _, err := c.Compare(context.Background(), "p", names); !compare.IsNoVerdict(err) || !strings.HasPrefix(err.Error(), "the call failed") {
+	if _, err := c.Compare(context.Background(), "p", names); !compare.IsNoVerdict(err) || !strings.HasPrefix(err.Error(), "the call failed") {
 		t.Fatalf("unreachable: err %v", err)
 	}
 }
 
 func TestAnAnswerWithoutAVerdictIsNoVerdict(t *testing.T) {
 	c, _ := llmCase(t, gateway, 0, "I think they are the same.")
-	if _, _, err := c.Compare(context.Background(), "p", names); !compare.IsNoVerdict(err) {
+	if _, err := c.Compare(context.Background(), "p", names); !compare.IsNoVerdict(err) {
 		t.Fatalf("err %v", err)
 	}
 }
@@ -135,7 +135,7 @@ func TestAKeySecretTheRoleDoesNotCoverSaysSoAndNamesTheValue(t *testing.T) {
 		return map[string]any{"provider": "Gemini", "model": "m", "apiKeySecret": "k", "apiKeySecretKey": "apiKey"}
 	}, 0, "", secret)
 	c.Reader = secretDenied{c.Reader}
-	_, _, err := c.Compare(context.Background(), "p", names)
+	_, err := c.Compare(context.Background(), "p", names)
 	if !compare.IsNoVerdict(err) {
 		t.Fatalf("err = %v, want no verdict", err)
 	}
@@ -150,7 +150,7 @@ func TestAKeySecretTheRoleDoesNotCoverSaysSoAndNamesTheValue(t *testing.T) {
 func TestAPassthroughModelConfigReadsNoSecret(t *testing.T) {
 	c, got := llmCase(t, gateway, 0, `{"match": 1, "reason": "r"}`)
 	c.Reader = secretDenied{c.Reader}
-	if _, _, err := c.Compare(context.Background(), "p", names); err != nil {
+	if _, err := c.Compare(context.Background(), "p", names); err != nil {
 		t.Fatalf("err = %v", err)
 	}
 	if len(*got) != 1 {

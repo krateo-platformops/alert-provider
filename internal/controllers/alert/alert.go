@@ -406,6 +406,7 @@ func (c *connector) Connect(ctx context.Context, mg resource.Managed) (reconcile
 	if meta.WasDeleted(a) {
 		return e, nil // removing the HyperDX objects needs neither
 	}
+	markCreating(a)
 	// Before anything can return early: every pass says whether the Alert opens incidents. A read
 	// that fails does not fail the pass: it suppresses nothing, and the Alert says so.
 	windows, unread, err := c.windows.read(ctx)
@@ -418,7 +419,7 @@ func (c *connector) Connect(ctx context.Context, mg resource.Managed) (reconcile
 	}
 	if err != nil {
 		e.unreachable(ctx, a, err)
-		return nil, err
+		return nil, creatingAssessed(a, err)
 	}
 	e.sources, e.webhookID = sources, webhookID
 	e.empty = c.emptyWindow(ctx, hdx)
@@ -798,7 +799,42 @@ func (e *external) specDrift(ctx context.Context, a *v1alpha1.Alert, err error) 
 // Its attributes go on provider-runtime's observe span (annotate).
 func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler.ExternalObservation, error) {
 	defer annotate(ctx, mg)
-	return e.observe(ctx, mg)
+	obs, err := e.observe(ctx, mg)
+	return obs, creatingAssessed(mg, err)
+}
+
+// neverSynced says the Alert has no HyperDX alert or dashboard on record: it has never been Ready.
+func neverSynced(a *v1alpha1.Alert) bool {
+	return a.Status.HyperdxAlertID == "" && a.Status.HyperdxDashboardID == ""
+}
+
+// markCreating gives an Alert that has never been Ready the condition Ready=False, Creating from its first pass, whatever the
+// pass then does: HyperDX may rate-limit it (about 70 Alerts are created at once on a fresh install and an Alert waits for
+// its turn), or fail before the alert is created. Without it the Alert has no usable Ready, and whatever reads it counts it
+// as not evaluated, or as ready. An Alert that is Ready (True or False) is left as it is, so a deferral or a 429 never
+// flips an Alert that already is Ready=True; an Alert that was synced before and reads NotObserved after an earlier error
+// is not touched either: it was Ready once, and the pass has not found out it no longer is. Deletion is not touched.
+func markCreating(a *v1alpha1.Alert) {
+	if meta.WasDeleted(a) || !neverSynced(a) {
+		return
+	}
+	if s := a.GetCondition(prv1.TypeReady).Status; s == metav1.ConditionTrue || s == metav1.ConditionFalse {
+		return
+	}
+	a.SetConditions(prv1.Creating())
+}
+
+// creatingAssessed marks an error that ends a pass of an Alert that is still Creating as one that did not concern readiness
+// (reconciler.ReadyAssessed): the runtime then leaves Ready=False, Creating instead of replacing it with NotObserved.
+func creatingAssessed(mg resource.Managed, err error) error {
+	a, ok := mg.(*v1alpha1.Alert)
+	if err == nil || !ok || reconciler.IsReadyAssessed(err) || meta.WasDeleted(a) || !neverSynced(a) {
+		return err
+	}
+	if c := a.GetCondition(prv1.TypeReady); c.Status == metav1.ConditionFalse && c.Reason == prv1.ReasonCreating {
+		return reconciler.ReadyAssessed(err)
+	}
+	return err
 }
 
 func (e *external) observe(ctx context.Context, mg resource.Managed) (reconciler.ExternalObservation, error) {
@@ -810,6 +846,7 @@ func (e *external) observe(ctx context.Context, mg resource.Managed) (reconciler
 		a.SetConditions(prv1.Deleting())
 		return reconciler.ExternalObservation{ResourceExists: a.Status.HyperdxAlertID != "" || a.Status.HyperdxDashboardID != ""}, nil
 	}
+	markCreating(a) // before anything can defer or fail the pass
 	e.describe(a)
 	if e.throttled != nil {
 		obs, _ := e.throttle(ctx, a, e.throttled)

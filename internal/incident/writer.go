@@ -203,7 +203,7 @@ type Writer struct {
 	// confine one. Without either a tenant's incident opens without an analysis.
 	scoped   func(ctx context.Context, prompt, contextID string, scope Scope) (string, []report.ToolResult, error)
 	confines func(ctx context.Context) bool
-	compare  func(ctx context.Context, prompt string, names []string) (string, string, error)
+	compare  func(ctx context.Context, prompt string, names []string) (compare.Answer, error)
 	log      logging.Logger
 	now      func() time.Time
 	// sleep waits d, and is false when ctx ended first; spawn runs a reanalysis' RCA off its
@@ -253,6 +253,9 @@ type Writer struct {
 	refused map[string]refusal
 	// covers counts, per namespace/incident, the covers not yet written to AnnotationCoveredFirings.
 	covers map[string]int
+	// overruled holds, for a namespace/alert whose firing is being compared, the incident the model named and
+	// the workload check overruled (see vetted); openOrCover takes it for the incident it then opens.
+	overruled map[string]string
 }
 
 // verdict is a comparison the model answered: the incidents it weighed, the records it saw, and
@@ -260,8 +263,7 @@ type Writer struct {
 type verdict struct {
 	incidents string
 	records   map[string]bool
-	match     string
-	reason    string
+	answer    compare.Answer
 }
 
 // NewWriter returns a Writer.
@@ -273,7 +275,7 @@ func NewWriter(cfg Config, kube Kube, a2a *A2A, comparer *Comparer, log logging.
 
 func newWriter(cfg Config, kube Kube,
 	analyze func(ctx context.Context, prompt, contextID string) (string, []report.ToolResult, error),
-	cmp func(ctx context.Context, prompt string, names []string) (string, string, error),
+	cmp func(ctx context.Context, prompt string, names []string) (compare.Answer, error),
 	log logging.Logger) *Writer {
 	if cfg.MaxConcurrentAnalyses < 1 {
 		cfg.MaxConcurrentAnalyses = 1
@@ -296,7 +298,8 @@ func newWriter(cfg Config, kube Kube,
 		noEvidenceSaid: map[string]bool{},
 		refused:        map[string]refusal{},
 		verdicts:       map[string]verdict{},
-		covers:         map[string]int{}}
+		covers:         map[string]int{},
+		overruled:      map[string]string{}}
 }
 
 // WithDiscovery has w refuse checks that read resources the cluster does not serve (see
@@ -640,7 +643,12 @@ func (w *Writer) pick(ctx context.Context, alert Alert, ns string, items []map[s
 			names[i] = str(metadata(c), "name")
 			byName[names[i]] = c
 		}
-		match, reason, err := w.verdict(ctx, ns+"/"+alert.Name, alert, candidates, names, rows)
+		answer, err := w.verdict(ctx, ns+"/"+alert.Name, alert, candidates, names, rows)
+		// The model's own words are not logged, only the verdict and the fixed reason (see compare.Decision).
+		match, reason := answer.Match, compare.ReasonNoIncident
+		if err == nil && match != "" {
+			match, reason = w.vetted(ctx, ns, alert, answer, byName[match], candidates, rows)
+		}
 		if err != nil {
 			logging.WithContext(w.log, ctx).Info(fmt.Sprintf("[compare] %s/%s vs %d incidents: no verdict (%s)", ns, alert.Name, len(candidates), err))
 			noVerdict = err
@@ -721,14 +729,14 @@ func (w *Writer) supersede(ctx context.Context, ns, name string, failed []map[st
 // Its span is incident.compare: the records read (a HyperDX client span) and, unless the last
 // verdict holds, the model call (a client span). Neither the prompt nor the reason is recorded.
 func (w *Writer) verdict(ctx context.Context, key string, alert Alert, candidates []map[string]any, names []string,
-	rows func() ([]compare.Row, error)) (match, reason string, err error) {
+	rows func() ([]compare.Row, error)) (answer compare.Answer, err error) {
 	ctx, span := tracing.Start(ctx, spanCompare, trace.WithAttributes(
 		append(alertAttrs(alert.Namespace, alert.Name), attrCandidates.Int(len(candidates)))...))
 	defer func() {
 		if err != nil {
 			span.SetStatus(codes.Error, err.Error())
-		} else if match != "" { // none: no attribute
-			span.SetAttributes(attrMatch.String(match))
+		} else if answer.Match != "" { // none: no attribute
+			span.SetAttributes(attrMatch.String(answer.Match))
 		}
 		span.End()
 	}()
@@ -736,10 +744,10 @@ func (w *Writer) verdict(ctx context.Context, key string, alert Alert, candidate
 }
 
 func (w *Writer) verdictIn(ctx context.Context, key string, alert Alert, candidates []map[string]any, names []string,
-	rows func() ([]compare.Row, error), span trace.Span) (string, string, error) {
+	rows func() ([]compare.Row, error), span trace.Span) (compare.Answer, error) {
 	r, err := rows()
 	if err != nil {
-		return "", "", err
+		return compare.Answer{}, err
 	}
 	incidents := strings.Join(names, "\n") + "\n" + compare.Incidents(candidates)
 	w.mu.Lock()
@@ -748,20 +756,76 @@ func (w *Writer) verdictIn(ctx context.Context, key string, alert Alert, candida
 	cached := ok && last.incidents == incidents && seen(last.records, r)
 	span.SetAttributes(attrCached.Bool(cached))
 	if cached {
-		return last.match, "no new record since the last verdict: " + last.reason, nil
+		a := last.answer
+		a.Reason = "no new record since the last verdict: " + a.Reason
+		return a, nil
 	}
-	match, reason, err := w.compare(ctx, compare.Prompt(alert.Alert, candidates, r), names)
+	answer, err := w.compare(ctx, compare.Prompt(alert.Alert, candidates, r), names)
 	if err != nil {
-		return "", "", err
+		return compare.Answer{}, err
 	}
 	records := make(map[string]bool, len(r))
 	for _, row := range r {
 		records[row.Record] = true
 	}
 	w.mu.Lock()
-	w.verdicts[key] = verdict{incidents: incidents, records: records, match: match, reason: reason}
+	w.verdicts[key] = verdict{incidents: incidents, records: records, answer: answer}
 	w.mu.Unlock()
-	return match, reason, nil
+	return answer, nil
+}
+
+// vetted is the verdict on the incident the model named (compare.Decide, the one path): an answer for an incident about other
+// workloads than the records', with no shared cause that holds, is no match, and the incident it named is kept for the one the
+// firing then opens (related-to). An answer that stands for workloads the incident is not yet about adds them to the incident,
+// so the next firing of the same outage is not held back again. It returns the match and the fixed reason to log.
+func (w *Writer) vetted(ctx context.Context, ns string, alert Alert, answer compare.Answer, incident map[string]any,
+	candidates []map[string]any, rows func() ([]compare.Row, error)) (string, string) {
+	r, err := rows()
+	if err != nil {
+		return answer.Match, compare.ReasonNoWorkloads
+	}
+	d, chosen := compare.DecideAmong(alert.Alert, incident, candidates, r, answer)
+	if chosen != nil {
+		incident, answer.Match = chosen, str(metadata(chosen), "name")
+	}
+	if !d.Match {
+		w.mu.Lock()
+		w.overruled[ns+"/"+alert.Name] = answer.Match
+		w.mu.Unlock()
+		return "", d.Reason + "; the model named " + answer.Match
+	}
+	if len(d.Extra) > 0 {
+		w.addWorkloads(ctx, ns, incident, w.ownWorkloads(ns, d.Extra))
+	}
+	return answer.Match, d.Reason
+}
+
+// ownWorkloads are the workloads of ns that an incident of ns may be stamped with: a tenant's incident is never stamped with
+// another namespace's name.
+func (w *Writer) ownWorkloads(ns string, ws []compare.Workload) []compare.Workload {
+	if ns == w.cfg.Namespace {
+		return ws
+	}
+	var out []compare.Workload
+	for _, x := range ws {
+		if x.Namespace == ns {
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
+// addWorkloads adds ws to the workloads the incident is about. A failure is logged: the answer stands either way.
+func (w *Writer) addWorkloads(ctx context.Context, ns string, incident map[string]any, ws []compare.Workload) {
+	if len(ws) == 0 {
+		return
+	}
+	name := str(metadata(incident), "name")
+	text := compare.AddWorkloads(compare.WorkloadsOfIncident(incident), ws)
+	if err := w.kube.Patch(ctx, ns, name, map[string]any{"metadata": map[string]any{
+		"annotations": map[string]any{compare.AnnotationWorkloads: text}}}); err != nil {
+		logging.WithContext(w.log, ctx).Info(fmt.Sprintf("[incident] %s/%s: workloads not recorded (%s)", ns, name, err))
+	}
 }
 
 // seen says every row's record is in records.
@@ -832,6 +896,19 @@ func (w *Writer) recordCover(ctx context.Context, ns string, incident map[string
 func (w *Writer) openOrCover(ctx context.Context, ns string, alert Alert, prompt string, at time.Time,
 	grace time.Duration, rows func() ([]compare.Row, error)) (map[string]any, int, error) {
 	now := pyfmt.Isoformat(at)
+	if rows != nil { // read once: the comparison, the vetting and the new incident's workloads share it
+		inner := rows
+		var done bool
+		var memo []compare.Row
+		var memoErr error
+		rows = func() ([]compare.Row, error) {
+			if !done {
+				memo, memoErr = inner()
+				done = true
+			}
+			return memo, memoErr
+		}
+	}
 	var items []map[string]any
 	var err error
 	if alert.group != nil {
@@ -861,6 +938,14 @@ func (w *Writer) openOrCover(ctx context.Context, ns string, alert Alert, prompt
 		}
 	}
 	target, stale, err := w.pick(ctx, alert, ns, pickFrom, at, grace, rows)
+	// Taken whatever pick chose: the incident an answer was overruled for is named only by the incident this firing opens.
+	w.mu.Lock()
+	overruled := w.overruled[ns+"/"+alert.Name]
+	delete(w.overruled, ns+"/"+alert.Name)
+	w.mu.Unlock()
+	if relatedTo == "" {
+		relatedTo = overruled
+	}
 	if err != nil {
 		return nil, len(stale), err
 	}
@@ -892,6 +977,15 @@ func (w *Writer) openOrCover(ctx context.Context, ns string, alert Alert, prompt
 	}
 	if digest != "" {
 		ann[AnnotationAlertRule] = digest
+	}
+	if alert.group == nil && rows != nil && !w.noModel(alert) {
+		// What the incident is about, for the next comparison; the records unreadable now leave it unstated, which holds
+		// nothing against a later firing.
+		if r, err := rows(); err == nil {
+			if ws := w.ownWorkloads(ns, compare.WorkloadsOf(r, "", compare.MaxWorkloads*4)); len(ws) > 0 {
+				ann[compare.AnnotationWorkloads] = compare.FormatWorkloads(ws[:min(len(ws), compare.MaxWorkloads)])
+			}
+		}
 	}
 	if relatedTo != "" {
 		ann[AnnotationRelatedTo] = relatedTo

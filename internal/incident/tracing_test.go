@@ -67,7 +67,7 @@ func TestTheCompareCallPropagatesOnlyInCluster(t *testing.T) {
 			rec := tracingtest.Install(t)
 			rt := &completions{}
 			ctx, parent := tracing.Start(context.Background(), "incident.compare")
-			if _, _, err := comparerFor(t, c.spec, rt).Compare(ctx, "the prompt", names); err != nil {
+			if _, err := comparerFor(t, c.spec, rt).Compare(ctx, "the prompt", names); err != nil {
 				t.Fatal(err)
 			}
 			parent.End()

@@ -95,25 +95,25 @@ func failed(err error) error {
 	return &compare.NoVerdict{Reason: "the call failed: " + pyfmt.Cut(err.Error(), 200)}
 }
 
-// Compare is one chat completion, compare.System then prompt, and its verdict: the matched name,
-// "" for none, and the reason. Any failure, a 429 from the gateway's LLM rate limit included, is a
+// Compare is one chat completion, compare.System then prompt, and its verdict (compare.ParseAnswer): the matched name,
+// "" for none, the reason and the shared cause it names. Any failure, a 429 from the gateway's LLM rate limit included, is a
 // compare.NoVerdict.
-func (c *Comparer) Compare(ctx context.Context, prompt string, names []string) (string, string, error) {
+func (c *Comparer) Compare(ctx context.Context, prompt string, names []string) (compare.Answer, error) {
 	url, model, key, err := c.endpoint(ctx)
 	if err != nil {
-		return "", "", failed(err)
+		return compare.Answer{}, failed(err)
 	}
 	body, err := json.Marshal(map[string]any{"model": model, "messages": []any{
 		map[string]any{"role": "system", "content": compare.System},
 		map[string]any{"role": "user", "content": prompt}}})
 	if err != nil {
-		return "", "", failed(err)
+		return compare.Answer{}, failed(err)
 	}
 	ctx, cancel := context.WithTimeout(ctx, c.Timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url+"/chat/completions", bytes.NewReader(body))
 	if err != nil {
-		return "", "", failed(err)
+		return compare.Answer{}, failed(err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if key != "" {
@@ -121,24 +121,24 @@ func (c *Comparer) Compare(ctx context.Context, prompt string, names []string) (
 	}
 	resp, err := (&http.Client{Transport: tracing.WrapTransport(c.Transport)}).Do(req)
 	if err != nil {
-		return "", "", failed(err)
+		return compare.Answer{}, failed(err)
 	}
 	defer resp.Body.Close()
 	if err := httpx.Check(resp); err != nil {
 		if httpx.Code(err) == http.StatusTooManyRequests {
-			return "", "", &compare.NoVerdict{Reason: "rate-limited"}
+			return compare.Answer{}, &compare.NoVerdict{Reason: "rate-limited"}
 		}
-		return "", "", failed(err)
+		return compare.Answer{}, failed(err)
 	}
 	data, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return "", "", failed(err)
+		return compare.Answer{}, failed(err)
 	}
 	text, err := completionText(data)
 	if err != nil {
-		return "", "", failed(err)
+		return compare.Answer{}, failed(err)
 	}
-	return compare.ParseVerdict(text, names)
+	return compare.ParseAnswer(text, names)
 }
 
 // completionText is choices[0].message.content of a chat completion.
