@@ -160,7 +160,7 @@ func withoutTexts(answer string, texts ...string) string {
 			if n < shortText {
 				continue
 			}
-			parts := make(map[string]struct{}, len(form)-n+1)
+			parts := map[string]struct{}{}
 			for i := 0; i+n <= len(form); i++ {
 				parts[form[i:i+n]] = struct{}{}
 			}
