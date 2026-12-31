@@ -615,6 +615,20 @@ func TestAFiringCarriesTheAlertsSpec(t *testing.T) {
 	eq(t, "alert", got, incident.Alert{Namespace: ns, Alert: compareAlert(k, "where-k")})
 }
 
+func TestAFiringCarriesTheDeclarationAboutItsRecords(t *testing.T) {
+	for value, want := range map[string]bool{"": false, "other": false, v1alpha1.RecordsContext: true} {
+		h := newHarness(t, alertCR(k, "where-k", v1alpha1.AlertStatus{}))
+		h.edit(k, func(a *v1alpha1.Alert) { a.Annotations = map[string]string{v1alpha1.AnnotationRecords: value} })
+		var got incident.Alert
+		h.conn.firings.fire = func(_ context.Context, a incident.Alert, _ incident.Records) { got = a }
+		h.pass(1)
+		h.api.Set("alerts", h.status(k).HyperdxAlertID, map[string]any{"state": "ALERT"})
+		h.pass(1)
+		eq(t, "fired", got.Name, k)
+		eq(t, "records are context: "+value, got.RecordsAreContext, want)
+	}
+}
+
 func TestAFiringCarriesTheHumanAnalysisLabel(t *testing.T) {
 	h := newHarness(t, alertCR(k, "where-k", v1alpha1.AlertStatus{}))
 	h.edit(k, func(a *v1alpha1.Alert) { a.Labels = map[string]string{incident.LabelAnalysis: incident.AnalysisHuman} })

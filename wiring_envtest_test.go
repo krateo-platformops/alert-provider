@@ -7,6 +7,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -39,10 +41,11 @@ type wired struct {
 	cfg     *rest.Config
 	direct  client.Client
 	api     *hyperdxtest.API
-	stopped chan error // what the manager's Start returned
+	stopped chan error  // what the manager's Start returned
+	down    atomic.Bool // HyperDX refuses connections
 }
 
-func startWired(t *testing.T, crdFiles []string, windows bool) *wired {
+func startWired(t *testing.T, crdFiles []string, windows bool, opts ...func(*controllerSet)) *wired {
 	t.Helper()
 	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
 		t.Fatal("KUBEBUILDER_ASSETS is not set: this test needs envtest's apiserver (make test-integration sets it)")
@@ -106,21 +109,30 @@ func startWired(t *testing.T, crdFiles []string, windows bool) *wired {
 	writer := incident.NewWriter(incident.Config{Namespace: "krateo-system", NoAgent: true},
 		incident.NewKube(mgr.GetAPIReader(), mgr.GetClient()), a2a,
 		&incident.Comparer{Reader: mgr.GetAPIReader(), Namespace: "krateo-system", ModelConfig: "m", Timeout: time.Second}, log)
-	if err := startProviderAsync(ctx, mgr, controllerSet{
+	w := &wired{t: t, cfg: cfg, direct: direct, api: api, stopped: stopped}
+	set := controllerSet{
 		Namespace: "krateo-system",
 		// An hour: a pass the poll did not schedule is one an event did.
-		Interval:      time.Hour,
-		HyperDX:       func() *hyperdx.Client { return hyperdx.New(api.URL, "k") },
+		Interval: time.Hour,
+		HyperDX: func() *hyperdx.Client {
+			if w.down.Load() {
+				return hyperdx.New("http://127.0.0.1:1", "k")
+			}
+			return hyperdx.New(api.URL, "k")
+		},
 		WebhookName:   "krateo-alert-provider",
 		WebhookTarget: "http://x/webhook",
 		Writer:        writer,
 		Windows:       windows,
 		KindCheck:     50 * time.Millisecond,
 		Log:           log,
-	}, log, stopped); err != nil {
+	}
+	for _, o := range opts {
+		o(&set)
+	}
+	if err := startProviderAsync(ctx, mgr, set, log, stopped); err != nil {
 		t.Fatal(err)
 	}
-	w := &wired{t: t, cfg: cfg, direct: direct, api: api, stopped: stopped}
 	return w
 }
 
@@ -304,4 +316,74 @@ func TestEnvtestAnAlertCreatedBeforeItsMetricSyncsWhenTheMetricArrives(t *testin
 	eventually(t, "the Metric's event syncs the Alert", func() bool {
 		return w.alert("cost").Status.Phase == v1alpha1.PhaseSynced && w.alert("cost").Status.HyperdxAlertID != ""
 	})
+}
+
+func (w *wired) deleteAlert(name string) {
+	w.t.Helper()
+	if err := w.direct.Delete(context.Background(), w.alert(name)); err != nil {
+		w.t.Fatal(err)
+	}
+}
+
+// TestEnvtestADeletedAlertWaitsForHyperDX deletes Alerts over a real API server while HyperDX refuses
+// connections: the Alert stays, and goes by itself, with its HyperDX alert, once HyperDX answers. Then
+// the provider's own namespace is deleted: the next Alert goes at once, though HyperDX is down again.
+func TestEnvtestADeletedAlertWaitsForHyperDX(t *testing.T) {
+	w := startWired(t, []string{"crd.alert.yaml", "crd.metric.yaml", "crd.maintenancewindow.yaml"}, true,
+		func(c *controllerSet) { c.DeleteWait = time.Hour })
+	w.makeAlert("waits")
+	w.makeAlert("leaves")
+	w.down.Store(true)
+	w.deleteAlert("waits")
+	eventually(t, "the Alert says that it waits", func() bool {
+		c := w.alert("waits").GetCondition(prv1.TypeSynced)
+		return c.Status == metav1.ConditionFalse && strings.Contains(c.Message, "tried again until")
+	})
+	time.Sleep(8 * time.Second)
+	if w.alert("waits").Name == "" {
+		t.Fatal("the Alert went while HyperDX was down")
+	}
+	w.down.Store(false)
+	within(t, 90*time.Second, "the Alert goes once HyperDX answers", func() bool { return w.alert("waits").Name == "" })
+	if n := len(w.api.All("alerts")); n != 1 {
+		t.Errorf("%d alerts in HyperDX, want only the other Alert's", n)
+	}
+
+	w.down.Store(true)
+	if err := w.direct.Delete(context.Background(), &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "krateo-system"}}); err != nil {
+		t.Fatal(err)
+	}
+	var ns corev1.Namespace
+	if err := w.direct.Get(context.Background(), types.NamespacedName{Name: "krateo-system"}, &ns); err != nil || ns.DeletionTimestamp == nil {
+		t.Fatalf("control: the namespace is not being deleted: %v", err)
+	}
+	w.deleteAlert("leaves")
+	within(t, 15*time.Second, "nothing waits while the namespace is being deleted", func() bool { return w.alert("leaves").Name == "" })
+}
+
+// TestEnvtestADeletedAlertIsLetGo: with HyperDX away for good the Alert goes when the wait is over.
+func TestEnvtestADeletedAlertIsLetGo(t *testing.T) {
+	w := startWired(t, []string{"crd.alert.yaml", "crd.metric.yaml", "crd.maintenancewindow.yaml"}, true,
+		func(c *controllerSet) { c.DeleteWait = 10 * time.Second })
+	w.makeAlert("away")
+	w.down.Store(true)
+	t0 := time.Now()
+	w.deleteAlert("away")
+	within(t, 90*time.Second, "the Alert is let go", func() bool { return w.alert("away").Name == "" })
+	if d := time.Since(t0); d < 9*time.Second {
+		t.Errorf("let go after %s, before the wait ended", d)
+	}
+	if n := len(w.api.All("alerts")); n != 1 {
+		t.Errorf("control: %d alerts in HyperDX, want the one left behind", n)
+	}
+}
+
+func within(t *testing.T, d time.Duration, what string, ok func() bool) {
+	t.Helper()
+	for end := time.Now().Add(d); time.Now().Before(end); time.Sleep(200 * time.Millisecond) {
+		if ok() {
+			return
+		}
+	}
+	t.Fatalf("not within %s: %s", d, what)
 }

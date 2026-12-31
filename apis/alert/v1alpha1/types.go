@@ -23,7 +23,8 @@ const AnnotationPaused = meta.AnnotationKeyReconciliationPaused
 const (
 	// PhasePending: no HyperDX alert yet, or the Alert waits for a Metric that is not there yet.
 	PhasePending = "Pending"
-	// PhaseInvalid: the threshold can only have one outcome.
+	// PhaseInvalid: the Alert is refused and not evaluated, by the provider (a threshold that can
+	// only have one outcome, say) or by HyperDX (it answers 400 or 422 to the new Alert).
 	PhaseInvalid = "Invalid"
 	// PhaseSynced: the spec is the live HyperDX alert.
 	PhaseSynced = "Synced"
@@ -542,6 +543,19 @@ const AnnotationOKMeansRecovered = "observability.krateo.io/ok-means-recovered"
 // OKMeansRecovered says the Alert declared that reading OK is the end of the fault.
 func (mg *Alert) OKMeansRecovered() bool {
 	return mg.Annotations[AnnotationOKMeansRecovered] == "true"
+}
+
+// AnnotationRecords, RecordsContext on an Alert, says that the rows its spec.where matches are not the fault's own: the
+// condition is one question about other rows (a subquery), and while the answer is yes every row of the interval matches.
+// Its firings are not compared by them: the open incident takes them until it is closed or stale.
+const (
+	AnnotationRecords = "observability.krateo.io/records"
+	RecordsContext    = "context"
+)
+
+// RecordsAreContext says the Alert declared that its rows are not the fault's own.
+func (mg *Alert) RecordsAreContext() bool {
+	return mg.Annotations[AnnotationRecords] == RecordsContext
 }
 
 // Paused says the Alert's firings are skipped.

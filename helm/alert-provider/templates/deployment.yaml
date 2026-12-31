@@ -34,6 +34,9 @@ rules:
   - apiGroups: ["observability.krateo.io"]
     resources: ["alerts"]
     verbs: ["create"]
+{{- /* The ModelConfig and its key Secret in another namespace: the Role there grants the read, and comes with the ModelConfig. */}}
+{{- $modelElsewhere := and .Values.config.compareModelNamespace (ne .Values.config.compareModelNamespace .Release.Namespace) }}
+{{- if not $modelElsewhere }}
   # The pod reads no Secret but one, and only when config.compareModelSecretName names it: the key
   # Secret of the comparison's ModelConfig (its apiKeySecret), by name. No other Secret and no
   # create, patch, update, list or watch. The hyperdx-api-token Secret reaches the pod as an
@@ -49,6 +52,7 @@ rules:
   - apiGroups: ["kagent.dev"]
     resources: ["modelconfigs"]
     verbs: ["get"]
+{{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -99,6 +103,12 @@ rules:
   - apiGroups: ["events.k8s.io"]
     resources: ["events"]
     verbs: ["create", "patch", "update"]
+  # the provider's own namespace, this one object: while it is being deleted, a deleted Alert does
+  # not wait for HyperDX (config.deleteWait)
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    resourceNames: [{{ .Release.Namespace | quote }}]
+    verbs: ["get"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -277,11 +287,20 @@ spec:
             # The agent that judges whether a firing is the problem an open incident describes.
             - name: COMPARE_MODEL_CONFIG
               value: {{ .Values.config.compareModelConfig | quote }}
+{{- if $modelElsewhere }}
+            # The namespace of that ModelConfig and of its key Secret.
+            - name: COMPARE_MODEL_NAMESPACE
+              value: {{ .Values.config.compareModelNamespace | quote }}
+{{- end }}
             - name: MAX_COMPARE_CANDIDATES
               value: {{ .Values.config.maxCompareCandidates | quote }}
             # Seconds one comparison call may take.
             - name: COMPARE_TIMEOUT
               value: {{ .Values.config.compareTimeoutSeconds | quote }}
+            # Namespaces, besides this release's, whose Alerts read the rows of every namespace; the Alerts of any other
+            # namespace read the rows of their own.
+            - name: PLATFORM_NAMESPACES
+              value: {{ join "," (.Values.config.platformNamespaces | default list) | quote }}
             # A Go duration: how long an open incident covers firings after it opened or last covered one.
             - name: INCIDENT_COVER_WINDOW
               value: {{ .Values.config.incidentCoverWindow | quote }}
@@ -307,6 +326,9 @@ spec:
               value: {{ .Values.config.notEvaluatingAfter | quote }}
             - name: NOT_EVALUATING_MIN_ALERTS
               value: {{ .Values.config.notEvaluatingMinAlerts | quote }}
+            # A Go duration: how long a deleted Alert is kept while HyperDX does not delete its alert.
+            - name: DELETE_WAIT
+              value: {{ .Values.config.deleteWait | quote }}
             # Intra-service auth (Option A): when set, the handler exchanges the projected SA token
             # (audience "authn", mounted below) at <authnUrl>/serviceaccount/login for a Krateo JWT and
             # presents it on the A2A calls (the RCA and the comparisons), so the gated agents accept them.

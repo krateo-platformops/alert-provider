@@ -14,7 +14,9 @@ timestamp: 2026-08-20T00:00:00Z
 | `image.tag` | chart appVersion | image tag; pin to override |
 | `config.autopilotA2aUrl` | `http://incident-agent.krateo-system.svc:8080/` | the RCA agent's A2A endpoint; empty: there is no agent, so each alert has at most one open incident, for a person, and nothing is analysed |
 | `config.compareModelConfig` | `gemini-flash` | the kagent ModelConfig whose model names the open incident that covers a firing; provider OpenAI or Gemini |
-| `config.compareModelSecretName` | `""` | the Secret (release namespace) that holds the comparison ModelConfig's key, its `apiKeySecret`: the one Secret the pod may read, by name, `get` only. Empty grants no Secret, which is right for a ModelConfig with `apiKeyPassthrough`; a ModelConfig that names an `apiKeySecret` while this is empty gives the comparison no verdict, with the reason "no access to the key Secret <name>: set config.compareModelSecretName" |
+| `config.compareModelNamespace` | `""` | `COMPARE_MODEL_NAMESPACE`: the namespace of that ModelConfig and of the key Secret it names; empty is the release namespace. See [The comparison model in another namespace](#the-comparison-model-in-another-namespace) |
+| `config.compareModelSecretName` | `""` | without effect when `config.compareModelNamespace` names another namespace. The Secret (release namespace) that holds the comparison ModelConfig's key, its `apiKeySecret`: the one Secret the pod may read, by name, `get` only. Empty grants no Secret, which is right for a ModelConfig with `apiKeyPassthrough`; a ModelConfig that names an `apiKeySecret` while this is empty gives the comparison no verdict, with the reason "no access to the key Secret <name>: set config.compareModelSecretName" |
+| `config.platformNamespaces` | `[]` | `PLATFORM_NAMESPACES` (comma separated): namespaces, besides the release namespace, whose Alerts read the rows of every namespace; the Alerts of any other namespace read the rows of their own namespace only (see [Namespaces](overview.md#namespaces)) |
 | `config.compareTimeoutSeconds` | `60` | `COMPARE_TIMEOUT`: seconds one comparison call may take; about 180 for an own model with ten incidents |
 | `config.maxCompareCandidates` | `10` | how many of an alert's newest open, analyzed incidents one comparison weighs |
 | `config.incidentCoverWindow` | `24h` | Go duration an open, analyzed incident stays a comparison candidate after it opened or last covered a firing; past it, a firing it would have covered opens a new incident with a fresh RCA. `"0"` disables it |
@@ -27,6 +29,7 @@ timestamp: 2026-08-20T00:00:00Z
 | `config.analysisTimeout` | `30m` | Go duration that bounds one RCA call (`ANALYSIS_TIMEOUT`); a call past it is a transient failure, retried like any other, then the incident is closed as a failed analysis. `"0"` disables it |
 | `config.notEvaluatingAfter` | `15m` | `NOT_EVALUATING_AFTER`: how long most Alerts must read as not evaluated (the `Evaluating` condition False) before the platform incident `hyperdx-not-evaluating` opens; at least 5m, longer than a planned update that restarts the database. `"0"` leaves only the condition |
 | `config.notEvaluatingMinAlerts` | `3` | `NOT_EVALUATING_MIN_ALERTS`: the incident needs more than half of the Alerts seen, and at least this many |
+| `config.deleteWait` | `1h` | `DELETE_WAIT`: Go duration a deleted Alert is kept while HyperDX does not delete its alert; then it is let go and the log says so (see the overview, "A deleted Alert"). `"0"` lets it go at the first failure |
 | `config.authnUrl` | `""` | authn, for the service JWT on both A2A calls; empty = unauthenticated. A cached JWT is reused only if it outlives the call (`analysisTimeout` for an analysis, `COMPARE_TIMEOUT` for the comparison) plus a minute; otherwise a new one is exchanged |
 | `config.reconcileInterval` | `60` | seconds between reconciler passes; each pass that finds an alert ALERT is one firing |
 | `crdReaderGroups` | `[]` | groups granted `get` on `customresourcedefinitions/alerts.observability.krateo.io` only (the alert edit drawer's read); empty renders nothing |
@@ -52,6 +55,41 @@ decides at start whether the MaintenanceWindow kind is served. Started before `a
 it reads no window, says so on every Alert (condition `MaintenanceWindowsRead`) and in its log each
 poll, and exits by itself when the kind appears, to be restarted. No value of the chart is added
 for windows.
+
+## The comparison model in another namespace
+
+The assistants can run in a namespace of their own. The ModelConfig `config.compareModelConfig` and
+the key Secret it names (its `apiKeySecret`) are then there too, and
+`config.compareModelNamespace` names that namespace, for example `krateo-assistants`. The provider
+itself stays in the release namespace.
+
+- This chart renders nothing in that namespace, and its own Role leaves out the two rules for the
+  ModelConfig and the Secret. The chart that brings the ModelConfig also brings a Role and a
+  RoleBinding there, for the ServiceAccount `krateo-alert-provider` in `krateo-system`: `get` on
+  that one ModelConfig and on that one Secret, by name, and no `list`.
+- `config.compareModelConfig` must be the name that Role grants. `config.compareModelSecretName`
+  has no effect: the Secret is the one the ModelConfig names.
+- Order: first the ModelConfig with its Role, then this value. The other way round the comparison
+  gives no verdict until both are there, and a firing that no open incident covers opens a new one.
+- The address of the assistant that writes the analysis is a value of its own,
+  `config.autopilotA2aUrl`.
+
+What the log says when something is missing (the comparison then has no verdict):
+
+| reason | what is missing |
+|---|---|
+| `the call failed: ModelConfig <namespace>/<name>: ... not found` | the ModelConfig, or the value names another namespace |
+| `the call failed: no access to ModelConfig "<name>" in the namespace <namespace>: ...` | the Role there, its binding, or the name in it |
+| `the call failed: no access to the key Secret "<name>" in the namespace <namespace>: ...` | the same for the Secret |
+
+To check the rights (the first two answers must be `yes`, the last `no`):
+
+```sh
+SA=system:serviceaccount:krateo-system:krateo-alert-provider
+kubectl auth can-i get modelconfigs.kagent.dev/<name> -n <namespace> --as $SA
+kubectl auth can-i get secrets/<key Secret> -n <namespace> --as $SA
+kubectl auth can-i list secrets -n <namespace> --as $SA
+```
 
 ## What the analysis may read
 

@@ -93,8 +93,16 @@
         "compareModelConfig": {
           "type": "string",
           "title": "Comparison ModelConfig",
-          "description": "kagent ModelConfig, in the release namespace, whose model judges which open incident of a firing alert covers the alert's current records: one chat-completions call per firing, with no agent. Provider OpenAI (its baseUrl; with apiKeyPassthrough the key is the service JWT) or Gemini. A firing that no open incident covers opens a new incident.",
+          "description": "kagent ModelConfig, in `compareModelNamespace`, whose model judges which open incident of a firing alert covers the alert's current records: one chat-completions call per firing, with no agent. Provider OpenAI (its baseUrl; with apiKeyPassthrough the key is the service JWT) or Gemini. A firing that no open incident covers opens a new incident.",
           "default": "gemini-flash"
+        },
+        "compareModelNamespace": {
+          "type": "string",
+          "title": "Comparison ModelConfig namespace",
+          "description": "The namespace of the comparison ModelConfig and of the key Secret it names. Empty means the release namespace. For another namespace this chart renders nothing there: the chart that brings the ModelConfig also brings the Role and RoleBinding that let this release's ServiceAccount `krateo-alert-provider` get that one ModelConfig and that one Secret, and compareModelSecretName has no effect.",
+          "default": "",
+          "maxLength": 63,
+          "pattern": "^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
         },
         "compareModelSecretName": {
           "type": "string",
@@ -118,6 +126,14 @@
           "title": "Comparison call timeout",
           "description": "Seconds one comparison call may take. 60 suits a hosted model; an own model on a small machine takes about 180 for ten incidents.",
           "default": 60
+        },
+        "platformNamespaces": {
+          "type": "array",
+          "items": {"type": "string", "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$", "maxLength": 63},
+          "uniqueItems": true,
+          "title": "Platform namespaces",
+          "description": "Namespaces, besides this release's, whose Alerts read the rows of every namespace. The Alerts of any other namespace read the rows of their own namespace only.",
+          "default": []
         },
         "incidentCoverWindow": {
           "type": "string",
@@ -187,6 +203,13 @@
           "title": "Platform incident: fewest Alerts",
           "description": "The platform incident needs more than half of the Alerts it has seen, and at least this many.",
           "default": 3
+        },
+        "deleteWait": {
+          "type": "string",
+          "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$",
+          "title": "Deleted Alert: longest wait for HyperDX",
+          "description": "Go duration (e.g. 30m, 1h) a deleted Alert is kept while HyperDX does not delete its alert; then it is let go and the provider's log says so. \"0\" lets it go at the first failure.",
+          "default": "1h"
         },
         "authnUrl": {
           "type": "string",

@@ -2,18 +2,29 @@ package compare
 
 import (
 	"regexp"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
 
 // AnnotationWorkloads, on an incident a firing opened, lists the workloads whose records opened it, as
-// "<namespace>/<name>", comma separated, at most MaxWorkloads: the workload the incident is about. The comparison shows it
-// beside the root cause, and Decide holds a "same" answer to it. An incident without it (opened by an older version) is not
-// held to anything.
+// "<namespace>/<name>", comma separated, within MaxWorkloads and MaxWorkloadsText, with "and N more" as the last entry when
+// some are left out: the workload the incident is about. The comparison shows it beside the root cause, and Decide holds a
+// "same" answer to it. An incident without it (opened by an older version) is not held to anything.
 const AnnotationWorkloads = "observability.krateo.io/workloads"
 
-// MaxWorkloads bounds the annotation.
-const MaxWorkloads = 20
+// MaxWorkloads and MaxWorkloadsText bound the annotation: the workloads it names, and its length in bytes. A workload is
+// named whole or not at all.
+const (
+	MaxWorkloads     = 20
+	MaxWorkloadsText = 2000
+)
+
+// moreRoom is what MaxWorkloadsText keeps free for ",and N more".
+const moreRoom = 30
+
+// moreWorkloads is the entry that stands for the workloads left out. It has no slash, so ParseWorkloads skips it.
+var moreWorkloads = regexp.MustCompile(`(?:^|,)\s*and ([0-9]{1,9}) more\s*$`)
 
 // ReasonWorkloadsDiffer is the fixed reason logged when a "same" answer is overruled (see Decide).
 const ReasonWorkloadsDiffer = "the records are about another workload than the incident's and the answer names no shared cause found in its root cause"
@@ -92,14 +103,37 @@ func WorkloadsOf(rows []Row, namespace string, max int) []Workload {
 	return out
 }
 
-// FormatWorkloads is the annotation's text.
-func FormatWorkloads(ws []Workload) string {
-	parts := make([]string, len(ws))
-	for i, w := range ws {
-		parts[i] = w.String()
+// boundWorkloads are the workloads of ws that fit the annotation, in their order, and how many are left out: those of ws that
+// do not fit, or more, the number left out before, whichever is higher. The two are not added up, since a workload left out
+// before is not known by name and may be in ws again; the number is therefore the least that is left out.
+func boundWorkloads(ws []Workload, more int) ([]Workload, int) {
+	var kept []Workload
+	size := 0
+	for _, w := range ws {
+		n := len(w.String()) + 1
+		if len(kept) == MaxWorkloads || size+n > MaxWorkloadsText-moreRoom {
+			continue
+		}
+		size += n
+		kept = append(kept, w)
+	}
+	return kept, max(len(ws)-len(kept), more)
+}
+
+// FormatWorkloads is the annotation's text for ws, bounded (see boundWorkloads); more is the number left out before.
+func FormatWorkloads(ws []Workload, more int) string {
+	kept, more := boundWorkloads(ws, more)
+	parts := make([]string, 0, len(kept)+1)
+	for _, w := range kept {
+		parts = append(parts, w.String())
+	}
+	if more > 0 {
+		parts = append(parts, moreText(more))
 	}
 	return strings.Join(parts, ",")
 }
+
+func moreText(n int) string { return "and " + strconv.Itoa(n) + " more" }
 
 // ParseWorkloads reads the annotation's text; an entry that is not "<namespace>/<name>" is skipped.
 func ParseWorkloads(s string) []Workload {
@@ -115,16 +149,35 @@ func ParseWorkloads(s string) []Workload {
 
 // WorkloadsOfIncident are the workloads an incident is about, none when it carries no annotation.
 func WorkloadsOfIncident(incident map[string]any) []Workload {
+	return ParseWorkloads(workloadsAnnotation(incident))
+}
+
+// moreOfIncident is the number of workloads the incident's annotation says it leaves out.
+func moreOfIncident(incident map[string]any) int {
+	m := moreWorkloads.FindStringSubmatch(workloadsAnnotation(incident))
+	if m == nil {
+		return 0
+	}
+	n, _ := strconv.Atoi(m[1])
+	return n
+}
+
+func workloadsAnnotation(incident map[string]any) string {
 	meta, _ := incident["metadata"].(map[string]any)
 	ann, _ := meta["annotations"].(map[string]any)
 	s, _ := ann[AnnotationWorkloads].(string)
-	return ParseWorkloads(s)
+	return s
 }
 
-func workloadsLine(ws []Workload) string {
-	parts := make([]string, len(ws))
-	for i, w := range ws {
-		parts[i] = w.Phrase()
+// workloadsLine is the prompt's line, bounded like the annotation, which someone can have edited.
+func workloadsLine(ws []Workload, more int) string {
+	kept, more := boundWorkloads(ws, more)
+	parts := make([]string, 0, len(kept)+1)
+	for _, w := range kept {
+		parts = append(parts, w.Phrase())
+	}
+	if more > 0 {
+		parts = append(parts, moreText(more))
 	}
 	return "Workloads: " + strings.Join(parts, "; ")
 }
@@ -193,6 +246,7 @@ const (
 	ReasonSameWorkload = "the records are about the incident's workloads"
 	ReasonNoWorkloads  = "the incident or the records name no workload"
 	ReasonSharedCause  = "the records are about another workload and the answer names a shared cause found in the incident's root cause"
+	ReasonListFull     = "the incident's list of workloads is full, so a workload that is not on it proves nothing"
 )
 
 // Decision is the final verdict on a firing: whether the incident covers it, the workloads of the records that the incident
@@ -232,7 +286,8 @@ func SharedCauseHolds(phrase string, incident map[string]any, have, extra []Work
 
 // Decide is the one path from the model's answer to the verdict: the answer names an incident (a.Match) and Decide holds it to
 // the workloads. The answer stands when the records are about workloads the incident is about, or about others and the
-// answer names a shared cause (SharedCauseHolds); otherwise it is overruled, Match false, with ReasonWorkloadsDiffer. An
+// answer names a shared cause (SharedCauseHolds); otherwise it is overruled, Match false, with ReasonWorkloadsDiffer. A full
+// list of workloads (MaxWorkloads, or one that leaves some out) cannot say that a workload is another one: the answer stands. An
 // incident without workloads, or records that name none, are not judged: the answer stands. A model that named no
 // incident is Match false and ReasonNoIncident. The Alert is not read yet: the rule is the same for every alert.
 func Decide(alert Alert, incident map[string]any, rows []Row, a Answer) Decision {
@@ -258,29 +313,32 @@ func Decide(alert Alert, incident map[string]any, rows []Row, a Answer) Decision
 	if len(seen) == 0 {
 		return Decision{Match: true, Reason: ReasonNoWorkloads}
 	}
-	if len(extra) == 0 {
-		// The same workload failing again, but for a reason of another known kind than the incident's: a new fault, not the old one.
-		if KindsDiffer(causeText(incident), rows) {
-			return Decision{Reason: ReasonKindDiffers}
+	reason := ReasonSameWorkload
+	if len(extra) > 0 {
+		if SharedCauseHolds(a.SharedCause, incident, have, extra, rows) {
+			return Decision{Match: true, Extra: extra, Reason: ReasonSharedCause}
 		}
-		return Decision{Match: true, Reason: ReasonSameWorkload}
+		if len(have) < MaxWorkloads && moreOfIncident(incident) == 0 {
+			return Decision{Reason: ReasonWorkloadsDiffer}
+		}
+		reason = ReasonListFull
 	}
-	if SharedCauseHolds(a.SharedCause, incident, have, extra, rows) {
-		return Decision{Match: true, Extra: extra, Reason: ReasonSharedCause}
+	// The same workload failing again, but for a reason of another known kind than the incident's: a new fault, not the old one.
+	if KindsDiffer(causeText(incident), rows) {
+		return Decision{Reason: ReasonKindDiffers}
 	}
-	return Decision{Reason: ReasonWorkloadsDiffer}
+	return Decision{Match: true, Reason: reason}
 }
 
-// AddWorkloads is the annotation's text with extra added to have, at most MaxWorkloads.
-func AddWorkloads(have, extra []Workload) string {
-	all := append(append([]Workload{}, have...), extra...)
+// AddWorkloads is the text of the incident's annotation with extra added, bounded.
+func AddWorkloads(incident map[string]any, extra []Workload) string {
 	seen := map[Workload]bool{}
 	var out []Workload
-	for _, w := range all {
-		if !seen[w] && len(out) < MaxWorkloads {
+	for _, w := range append(WorkloadsOfIncident(incident), extra...) {
+		if !seen[w] {
 			seen[w] = true
 			out = append(out, w)
 		}
 	}
-	return FormatWorkloads(out)
+	return FormatWorkloads(out, moreOfIncident(incident))
 }

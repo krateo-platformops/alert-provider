@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -312,6 +313,52 @@ func TestThePlatformIncidentKnobsReachTheDeployment(t *testing.T) {
 				t.Errorf("%v: %s = %q, want %q", c.set, k, got[k], v)
 			}
 		}
+	}
+}
+
+// The wait of a deleted Alert reaches the Deployment at its default and as set, and the schema refuses what is no duration.
+// MUTATION: dropping DELETE_WAIT from the Deployment, or changing its default, fails this.
+func TestTheDeleteWaitReachesTheDeployment(t *testing.T) {
+	for _, c := range []struct {
+		set  []string
+		want string
+	}{
+		{nil, "1h"},
+		{[]string{"--set", "config.deleteWait=20m"}, "20m"},
+		{[]string{"--set-string", "config.deleteWait=0"}, "0"},
+	} {
+		dep, _ := render(t, c.set...)
+		got := "absent"
+		for _, e := range dep.Spec.Template.Spec.Containers[0].Env {
+			if e.Name == "DELETE_WAIT" {
+				got = e.Value
+			}
+		}
+		if got != c.want {
+			t.Errorf("%v: DELETE_WAIT = %q, want %q", c.set, got, c.want)
+		}
+	}
+}
+
+// The provider may read its own namespace, that one object and no other, and only read it.
+// MUTATION: dropping resourceNames, or adding a verb, fails this.
+func TestTheProviderReadsItsOwnNamespaceOnly(t *testing.T) {
+	roles, _, err := renderRBAC(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, r := range roles["krateo-alert-provider-alerts"].Rules {
+		if !slices.Contains(r.Resources, "namespaces") {
+			continue
+		}
+		n++
+		if len(r.ResourceNames) != 1 || r.ResourceNames[0] == "" || !slices.Equal(r.Verbs, []string{"get"}) || len(r.Resources) != 1 {
+			t.Errorf("rule on namespaces: %+v", r)
+		}
+	}
+	if n != 1 {
+		t.Errorf("%d rules on namespaces, want 1", n)
 	}
 }
 

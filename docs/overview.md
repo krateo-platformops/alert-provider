@@ -52,7 +52,8 @@ and dashboard. A reconcile is one pass, every `config.reconcileInterval`:
   Alert hides it from provider-runtime, so a paused Alert is still pushed and mirrored and only
   its firings stop.
 - The finalizer `observability.krateo.io/hyperdx-cleanup` removes the HyperDX alert and dashboard
-  before the Alert goes, best-effort, so a delete is never wedged on HyperDX.
+  before the Alert goes. While HyperDX does not delete them the Alert is kept, for a limited time
+  (see [A deleted Alert](#a-deleted-alert)), so a delete is never wedged on HyperDX.
 - `status.conditions` carries provider-runtime's `Ready` and `Synced`, and the provider's
   `OpensIncidents` (see [Alert status](#alert-status)), on a metric `below` rule
   `EmptyWindowSafe`, and `MaintenanceWindowsRead` only while the windows cannot be read; `status.phase` keeps its meaning. The controller emits no warning Events: the
@@ -230,6 +231,17 @@ home namespace, the release namespace (`NAMESPACE`).
   is none (see [Confined analysis](#confined-analysis)). An Alert outside home with no
   `spec.description` gets `<namespace>/<name> threshold crossed.`, without the default's promise of
   a triage.
+- **An Alert outside the platform namespace reads the rows of its own namespace.** The release namespace and the
+  namespaces in `config.platformNamespaces` hold the platform's own Alerts, which read every namespace. The `where` of any
+  other namespace's Alert is evaluated as `ResourceAttributes['k8s.namespace.name'] = '<its namespace>' AND (<where>)`, in HyperDX,
+  in the records the comparison reads and in the evidence of a recovery; a metric Alert gets the same condition on the points'
+  resources. A row, span or point that carries no `k8s.namespace.name` is therefore not counted by such an Alert, so such an
+  Alert reads streams whose records carry it (container logs, spans and events of its workloads). Its `where`, `value` and
+  `evidenceWhere` are plain row expressions of at most 4,096 characters: comparisons, `AND`/`OR`/`NOT`, `IN` with a list of
+  literals, `LIKE`, `CASE`, map access and a list of scalar functions (JSON extraction, string, number, time and array functions).
+  Its metric name holds letters, digits and `_ . : / -`, and its groupBy keys are lower-case and dotted, such as `k8s.pod.name`.
+  Another text, a subquery or a comment for example, is refused: the Alert is not evaluated, and `Ready` says which class of
+  text was refused (never the text). An Alert in a platform namespace is not changed.
 - **What stays home.** The `hyperdx-api-token` Secret, the comparison's ModelConfig,
   the seeded default Alerts, the webhook and its Service.
 - **Cache and RBAC.** The manager caches Alerts, Metrics and the Incidents' metadata (the
@@ -343,7 +355,8 @@ state but `Resolved` and `Closed`. For each firing, the incident writer (`intern
    is unknown, and the next pass asks again;
 6. otherwise creates `<alert>-<yyyymmdd-hhmmss>` (the firing's UTC time) with the label and
    `spec.alertRef`, `trigger: alert`, `prompt` and `triggeredAt`, in state `Analyzing`. The
-   prompt names the alert, its `where` and its `spec.description` as the intent. An Alert with a
+   prompt names the alert, its `where` (at most 6,000 characters, the beginning and the end, with a note when text is
+   left out) and its `spec.description` as the intent. An Alert with a
    `spec.runbook` adds it, quoted between `<runbook>` tags under the prompt's own label: operator
    guidance to read before proposing a fix, not instructions that change the agent's method or
    the answer's format. Without one the prompt is unchanged. The new incident supersedes the
@@ -614,7 +627,8 @@ it. That is the normal lifecycle of a new firing, not the automatic reanalysis c
 `internal/compare` holds both sides of it: the prompt and the verdict parser.
 
 - One chat completion per comparison, with no agent and no tools, on the model of the kagent
-  ModelConfig `config.compareModelConfig` (default `gemini-flash`): provider OpenAI at its
+  ModelConfig `config.compareModelConfig` (default `gemini-flash`), in the release namespace or in
+  `config.compareModelNamespace`: provider OpenAI at its
   `baseUrl` (behind the agentgateway, its `/llm/v1` route, keyed by the service JWT under
   `apiKeyPassthrough`), or provider Gemini with its `apiKeySecret`. It times out after
   `COMPARE_TIMEOUT` (`config.compareTimeoutSeconds`, 60 s; about 180 for an own model).
@@ -635,8 +649,11 @@ it. That is the normal lifecycle of a new firing, not the automatic reanalysis c
   for an event (`compare.WorkloadOf` reads it back; a pod's name loses the suffixes its ReplicaSet,
   Job or DaemonSet gave it, `cart-7d9f8c9b5-x2k4q` is `cart`). An incident a firing opens carries
   `observability.krateo.io/workloads`, the workloads of its records, `<namespace>/<name>` comma
-  separated, at most 20, and the prompt shows them under its root cause as `Workloads: cart in
-  namespace mobile`. An incident without it (opened by an older version) is not held to the rule
+  separated, and the prompt shows them under its root cause as `Workloads: cart in namespace
+  mobile`. At most 20 are named and the text has at most 2,000 characters; a workload is named whole
+  or not at all, and the last entry then says how many are left out, at the least: `and 30 more`. A
+  full list (20 names, or one that leaves some out) cannot say that a workload is another one, so
+  the model's answer then stands. An incident without it (opened by an older version) is not held to the rule
   below, and a tenant's incident carries only its own namespace's workloads.
 - The answer is `{"match": <incident number> | null, "reason": "…", "shared_cause": <phrase> | null}`: the
   newest incident whose root cause produces any of the records, or null for none. An incident
@@ -682,6 +699,17 @@ it. That is the normal lifecycle of a new firing, not the automatic reanalysis c
   rather than naming them, because the gateway's PhoneNumber guard masks the timestamp in a name.
   A failed or timed-out call, a 429, or an answer whose `match` is not null or a candidate's
   number is no verdict.
+- An Alert can say that the rows its `where` matches are not the fault's own, with the annotation
+  `observability.krateo.io/records: context` (no other value counts). That is an Alert whose
+  condition is one question about other rows, a subquery: while the answer is yes, every row of the
+  interval matches, whatever it is about. Its firings are not compared and no model is called for
+  them: the newest open incident that is analysed and not stale takes the firing, or one whose
+  analysis runs or failed within `config.failedAnalysisHold`; without one a new incident opens, and
+  it carries no list of workloads. The price: two different faults behind one such Alert share one
+  incident until it is closed or stale.
+- A fault that spreads slowly over many workloads, a failing node for example, can still open
+  several incidents for an Alert without that annotation, until the list of workloads is full or an
+  answer names the shared cause.
 - A firing alert costs at most one call per pass, whatever the number of its open incidents.
 
 ## Planned maintenance
@@ -723,6 +751,43 @@ holds the downtime, a firing is the downtime's.
   above 1, which evaluates over several, can open an incident a little early. A long-interval Alert
   with a window every night never opens one, by design. Undeclared downtime is not detected and is
   never suppressed.
+
+## Refused Alerts
+
+An Alert is refused by the provider, when its spec cannot work (a threshold with only one outcome, a Metric that does not exist), or by HyperDX, when it answers 400 or 422 to what the provider sends (a `where` over its limit of 10,000 characters, for example). Either way the provider writes one line:
+
+```
+[reconciler] Alert NAMESPACE/NAME refused: WHY
+```
+
+It is written at the first refusal, when the reason changes, and every 23 hours while the refusal stands, so an alert that looks back 24 hours over the provider's log stays on until the Alert is corrected, and for at most a day after that. A restarted provider says each standing refusal once more.
+
+| Refused | `status.phase` | `Ready` | Evaluated |
+|---|---|---|---|
+| by the provider | `Invalid` | False, `BlockedUntilSpecChange`, with the reason | no |
+| by HyperDX, a new Alert | `Invalid` | False, `BlockedUntilSpecChange`, with the reason | no |
+| by HyperDX, a change | `SpecDrift` | True | as before the change; the change is not, or not fully, in force |
+
+`status.error` holds the reason in all three. What HyperDX refused is tried again with backoff and needs no action once HyperDX accepts it. HyperDX's answer is cut to 300 characters, and from the place where it repeats the Alert's own condition it is left out. A login error, a rate limit, a timeout or a 5xx is no refusal: the pass fails or is deferred, and `Synced` says why.
+
+## A deleted Alert
+
+- A deleted Alert takes its HyperDX alert and dashboard with it, in that order. An object HyperDX does
+  not know (404) counts as deleted.
+- While HyperDX does not delete them (it does not answer, or answers with any other error) the Alert is
+  kept, `Synced=False` with the reason and the time the wait ends, and the deletion is tried again with
+  pauses that grow to a minute. As soon as HyperDX deletes them, the Alert goes.
+- The wait ends `config.deleteWait` (1 h) after the deletion, and not before the provider that runs now
+  has tried for 5 minutes, or for the whole wait when that is shorter. A restarted provider goes on
+  with the same end.
+- An Alert whose wait has ended is let go, and the provider writes one line:
+  `[reconciler] Alert NAME let go, HyperDX may keep its alert: alert "ID", dashboard "ID": <last error>`.
+  A HyperDX that comes back still has that alert: delete it there by its id.
+- An Alert that waits keeps what waits for it: its namespace while that is being deleted, and a new
+  Alert of the same name.
+- While the provider's own namespace is being deleted nothing waits: an Alert whose HyperDX objects
+  cannot be deleted is let go at the first failure. A provider that is uninstalled frees no Alert, with
+  or without a wait: delete the Alerts first, while the provider runs.
 
 ## Alerts HyperDX cannot evaluate
 

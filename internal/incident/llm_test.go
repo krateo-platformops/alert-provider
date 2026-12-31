@@ -33,6 +33,12 @@ type completion struct {
 // chat-completions endpoint answering with content, or with status.
 func llmCase(t *testing.T, spec func(url string) map[string]any, status int, content string, objs ...runtime.Object) (*Comparer, *[]completion) {
 	t.Helper()
+	return llmCaseIn(t, ns, spec, status, content, objs...)
+}
+
+// llmCaseIn is llmCase with the ModelConfig in the namespace in, and only there.
+func llmCaseIn(t *testing.T, in string, spec func(url string) map[string]any, status int, content string, objs ...runtime.Object) (*Comparer, *[]completion) {
+	t.Helper()
 	var got []completion
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
@@ -46,9 +52,9 @@ func llmCase(t *testing.T, spec func(url string) map[string]any, status int, con
 	}))
 	t.Cleanup(srv.Close)
 	mc := &unstructured.Unstructured{Object: map[string]any{"apiVersion": "kagent.dev/v1alpha2", "kind": "ModelConfig",
-		"metadata": map[string]any{"name": "gemini-flash", "namespace": ns}, "spec": spec(srv.URL)}}
+		"metadata": map[string]any{"name": "gemini-flash", "namespace": in}, "spec": spec(srv.URL)}}
 	reader := fake.NewClientBuilder().WithRuntimeObjects(append(objs, mc)...).Build()
-	return &Comparer{Reader: reader, Namespace: ns, ModelConfig: "gemini-flash", Timeout: time.Second,
+	return &Comparer{Reader: reader, Namespace: in, ModelConfig: "gemini-flash", Timeout: time.Second,
 		JWT: func(context.Context) string { return "service-jwt" }}, &got
 }
 
@@ -142,6 +148,75 @@ func TestAKeySecretTheRoleDoesNotCoverSaysSoAndNamesTheValue(t *testing.T) {
 	for _, want := range []string{"no access to the key Secret", `"k"`, "config.compareModelSecretName"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("reason %q lacks %q", err.Error(), want)
+		}
+	}
+}
+
+// assistants is a namespace that is not the provider's own.
+const assistants = "krateo-assistants"
+
+func keyed(url string) map[string]any {
+	return map[string]any{"provider": "OpenAI", "model": "m", "apiKeySecret": "k", "apiKeySecretKey": "apiKey",
+		"openAI": map[string]any{"baseUrl": url}}
+}
+
+func keyIn(namespace, value string) *corev1.Secret {
+	return &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "k", Namespace: namespace}, Data: map[string][]byte{"apiKey": []byte(value)}}
+}
+
+// The ModelConfig and its key Secret are read in the comparison model's namespace, and a Secret of
+// the same name in the provider's own namespace is not the one used. The same objects with the
+// provider's own namespace set: not found, and the reason names where it looked.
+// MUTATION: reading the Secret, or the ModelConfig, anywhere but in Namespace fails this.
+func TestTheModelAndItsKeyAreReadInTheirNamespace(t *testing.T) {
+	c, got := llmCaseIn(t, assistants, keyed, 0, `{"match": 2, "reason": "r"}`, keyIn(assistants, "theirs"), keyIn(ns, "ours"))
+	c.Elsewhere = true
+	answer, err := c.Compare(context.Background(), "p", names)
+	if err != nil || answer.Match != "b" || len(*got) != 1 {
+		t.Fatalf("match %q, err %v, %d calls, want b with one call", answer.Match, err, len(*got))
+	}
+	if auth := (*got)[0].auth; auth != "Bearer theirs" {
+		t.Errorf("the call carried %q, want the key of the Secret beside the ModelConfig", auth)
+	}
+
+	c.Namespace, c.Elsewhere = ns, false
+	_, err = c.Compare(context.Background(), "p", names)
+	if !compare.IsNoVerdict(err) || !strings.HasPrefix(err.Error(), "the call failed: ModelConfig "+ns+"/gemini-flash: ") || !strings.HasSuffix(err.Error(), "not found") {
+		t.Fatalf("err = %v, want the call failed: ModelConfig %s/gemini-flash: ... not found", err, ns)
+	}
+	eq(t, "calls after it", len(*got), 1)
+
+	c, _ = llmCaseIn(t, assistants, keyed, 0, "", keyIn(ns, "ours"))
+	c.Elsewhere = true
+	if _, err = c.Compare(context.Background(), "p", names); err == nil || !strings.HasPrefix(err.Error(), "the call failed: the key Secret "+assistants+"/k: ") {
+		t.Fatalf("err = %v, want the key Secret %s/k not found", err, assistants)
+	}
+}
+
+// modelDenied is a Reader that may not read ModelConfigs.
+type modelDenied struct{ client.Reader }
+
+func (r modelDenied) Get(_ context.Context, key client.ObjectKey, _ client.Object, _ ...client.GetOption) error {
+	return apierrors.NewForbidden(schema.GroupResource{Group: "kagent.dev", Resource: "modelconfigs"}, key.Name, errors.New("no rule covers it"))
+}
+
+// Without the right in the other namespace the reason names the object, the namespace and the right,
+// and never the value that has no effect there.
+// MUTATION: the text of the release namespace, or the Forbidden error as it came, fails this.
+func TestAMissingRightInTheOtherNamespaceIsNamed(t *testing.T) {
+	c, _ := llmCaseIn(t, assistants, keyed, 0, "", keyIn(assistants, "theirs"))
+	c.Elsewhere = true
+	all := c.Reader
+	for _, tc := range []struct {
+		reader client.Reader
+		want   string
+	}{
+		{modelDenied{all}, `the call failed: no access to ModelConfig "gemini-flash" in the namespace krateo-assistants: a Role there must grant the provider get on it`},
+		{secretDenied{all}, `the call failed: no access to the key Secret "k" in the namespace krateo-assistants: a Role there must grant the provider get on it`},
+	} {
+		c.Reader = tc.reader
+		if _, err := c.Compare(context.Background(), "p", names); !compare.IsNoVerdict(err) || err.Error() != tc.want {
+			t.Errorf("err = %v, want %s", err, tc.want)
 		}
 	}
 }

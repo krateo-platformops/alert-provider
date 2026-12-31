@@ -33,11 +33,14 @@ type Comparer struct {
 	// Reader reads the ModelConfig and its key Secret, past any cache.
 	Reader client.Reader
 	// Namespace and ModelConfig name the kagent ModelConfig whose model judges which open incident
-	// covers a firing.
+	// covers a firing. The Secret with the ModelConfig's key is in the same namespace.
 	Namespace   string
 	ModelConfig string
-	Timeout     time.Duration
-	JWT         func(context.Context) string
+	// Elsewhere says that Namespace is not the provider's own, so the right to read the two objects
+	// comes from a Role of that namespace, not from this chart.
+	Elsewhere bool
+	Timeout   time.Duration
+	JWT       func(context.Context) string
 	// Transport carries the chat-completions call; nil is http.DefaultTransport. With tracing on it
 	// is wrapped for a client span, which propagates the trace only to an in-cluster baseUrl: a
 	// Gemini or OpenAI host gets no traceparent (tracing.WrapTransport).
@@ -52,7 +55,10 @@ func (c *Comparer) endpoint(ctx context.Context) (string, any, string, error) {
 	mc := &unstructured.Unstructured{}
 	mc.SetGroupVersionKind(modelConfigGVK)
 	if err := c.Reader.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: c.ModelConfig}, mc); err != nil {
-		return "", nil, "", err
+		if c.Elsewhere && apierrors.IsForbidden(err) {
+			return "", nil, "", fmt.Errorf("no access to ModelConfig %q in the namespace %s: a Role there must grant the provider get on it", c.ModelConfig, c.Namespace)
+		}
+		return "", nil, "", fmt.Errorf("ModelConfig %s/%s: %w", c.Namespace, c.ModelConfig, err)
 	}
 	spec, _ := mc.Object["spec"].(map[string]any)
 	var url string
@@ -75,11 +81,14 @@ func (c *Comparer) endpoint(ctx context.Context) (string, any, string, error) {
 	} else if name, _ := spec["apiKeySecret"].(string); name != "" {
 		secret := &corev1.Secret{}
 		if err := c.Reader.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: name}, secret); err != nil {
+			if c.Elsewhere && apierrors.IsForbidden(err) {
+				return "", nil, "", fmt.Errorf("no access to the key Secret %q in the namespace %s: a Role there must grant the provider get on it", name, c.Namespace)
+			}
 			if apierrors.IsForbidden(err) {
 				// The Role reads no Secret but the one config.compareModelSecretName names.
 				return "", nil, "", fmt.Errorf("no access to the key Secret %q of ModelConfig %s: set config.compareModelSecretName to %q", name, c.ModelConfig, name)
 			}
-			return "", nil, "", err
+			return "", nil, "", fmt.Errorf("the key Secret %s/%s: %w", c.Namespace, name, err)
 		}
 		k := pyfmt.Str(spec["apiKeySecretKey"])
 		v, ok := secret.Data[k]

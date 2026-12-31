@@ -6,6 +6,7 @@ package hyperdxtest
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -31,6 +32,8 @@ type API struct {
 	Fail func(method, kind, id string) int
 	// FailHeader are the headers of a Fail answer, a 429's Retry-After say.
 	FailHeader http.Header
+	// FailBody is the body of a Fail answer: what HyperDX says about the refusal.
+	FailBody string
 	// Gate, when set, is called before each request is served, outside the fake's lock: a test
 	// holds a request in flight by blocking in it.
 	Gate func(method, kind, id string)
@@ -148,6 +151,7 @@ func (a *API) serve(w http.ResponseWriter, r *http.Request) {
 				w.Header()[k] = v
 			}
 			w.WriteHeader(code)
+			_, _ = io.WriteString(w, a.FailBody)
 			return
 		}
 	}

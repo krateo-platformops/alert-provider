@@ -21,7 +21,8 @@ pass fires alerts.
 ## Comparison contract
 
 `internal/compare` holds both sides of it. Each firing is one OpenAI chat-completions call
-(`<baseUrl>/chat/completions`) on the model of the ModelConfig `config.compareModelConfig`, with
+(`<baseUrl>/chat/completions`) on the model of the ModelConfig `config.compareModelConfig`
+(in the release namespace, or in `config.compareModelNamespace`), with
 `compare.System` and the prompt. The answer is one object `{"match": <incident number> | null,
 "reason": "<one sentence>"}`, the number in prompt order. Anything else, a failed call, a 429, or no record matching the alert is no verdict. See
 [overview](overview.md#incident-comparison).

@@ -33,7 +33,24 @@ const (
 	rowChars             = 300
 	descriptionChars     = 1000
 	reasonChars          = 300
+	// MaxWhere is how many characters of an alert's condition a prompt quotes (see ShortWhere).
+	MaxWhere = 6000
 )
+
+// ShortWhere is the condition as a prompt quotes it, and what the prompt says after it. A condition
+// of at most MaxWhere characters is quoted whole and nothing is said. Of a longer one the beginning and
+// the end are quoted, half each: a condition often begins with what it leaves out and ends with the
+// text it looks for. The note says that the middle is missing, since such a text is no query to run.
+// Only the text for the model is short; HyperDX and the Alert keep the whole condition.
+func ShortWhere(where string) (text, note string) {
+	r := []rune(where)
+	if len(r) <= MaxWhere {
+		return where, ""
+	}
+	const half = MaxWhere / 2
+	return string(r[:half]) + " … " + string(r[len(r)-half:]), fmt.Sprintf(" (the first %d and the last %d of %d characters; "+
+		"the middle is left out here, so do not run it as it stands: the whole condition is spec.where of the Alert)", half, half, len(r))
+}
 
 // RowGroup is one HyperDX groupBy expression: a line per distinct record, naming its object. A k8s
 // event names its involvedObject, reason and message; any other log only its service and pod, so
@@ -176,7 +193,7 @@ func incidentBlock(number int, incident map[string]any) string {
 		"Root cause: " + cut(cause, descriptionChars),
 	}
 	if ws := WorkloadsOfIncident(incident); len(ws) > 0 {
-		lines = append(lines, workloadsLine(ws))
+		lines = append(lines, workloadsLine(ws, moreOfIncident(incident)))
 	}
 	// The scripts stay out: whether an incident's root cause produces the records is decided by the
 	// cause, and each script added most of the call's time (see DefaultMaxCandidates).
@@ -239,8 +256,9 @@ func Prompt(a Alert, incidents []map[string]any, rows []Row) string {
 	if thresholdType == "" {
 		thresholdType = "above"
 	}
-	return fmt.Sprintf("Alert \"%s\" counts the %s matching `%s` over the last %s and fires "+
-		"when that count is %s %s.%s\n\n", name, Records(a.Source), a.Where, interval, thresholdType, a.Threshold, intent) +
+	where, note := ShortWhere(a.Where)
+	return fmt.Sprintf("Alert \"%s\" counts the %s matching `%s`%s over the last %s and fires "+
+		"when that count is %s %s.%s\n\n", name, Records(a.Source), where, note, interval, thresholdType, a.Threshold, intent) +
 		"It fires now. The records it matches, by count:\n" + rowsText(rows) + "\n\n" +
 		"Its open incidents, newest first:\n\n" +
 		Incidents(incidents) +

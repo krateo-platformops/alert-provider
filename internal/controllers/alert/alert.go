@@ -69,6 +69,9 @@ type Options struct {
 	// its Incidents are analysed unconfined; the Alerts of every other namespace are HyperDX-named
 	// <namespace>/<name>, and open their Incidents in their own namespace, with a confined analysis.
 	Namespace string
+	// PlatformNamespaces are further namespaces, besides Namespace, whose Alerts read the rows of every namespace; the Alerts
+	// of any other namespace read their own namespace's rows only (see scope).
+	PlatformNamespaces []string
 	// HyperDX is the HyperDX API the alerts are pushed to.
 	HyperDX func() *hyperdx.Client
 	// Webhook names the shared generic webhook, the HyperDX alerts' channel, and where it posts.
@@ -84,6 +87,9 @@ type Options struct {
 	// Evaluating are the rules of the platform incident (evaluating.go): zero After or no Platform leaves only the
 	// Evaluating condition of each Alert.
 	Evaluating EvaluatingOptions
+	// DeleteWait is how long after its deletion an Alert is kept while HyperDX does not delete its alert (deletion.go); zero
+	// lets it go at the first failure.
+	DeleteWait time.Duration
 }
 
 // MaxThrottle is the longest a HyperDX rate-limit refusal holds the Alerts back: a Retry-After
@@ -113,11 +119,13 @@ func Setup(mgr ctrl.Manager, o Options) error {
 	}
 
 	events := prevent.NewAPIRecorder(recorder)
-	f := &firings{home: o.Namespace, interval: o.Controller.PollInterval, fire: o.Writer.Fire, fireAggregated: o.Writer.FireAggregated, ctx: o.FiringContext,
+	sc := newScope(o.Namespace, o.PlatformNamespaces)
+	f := &firings{home: o.Namespace, scope: sc, interval: o.Controller.PollInterval, fire: o.Writer.Fire, fireAggregated: o.Writer.FireAggregated, ctx: o.FiringContext,
 		recoveredAfter: o.Writer.RecoveredAfter(), recovered: func(ctx context.Context, r incident.Recovered) { o.Writer.CloseRecovered(ctx, r) },
 		hdx: o.HyperDX, log: log, last: map[types.UID]time.Time{}, run: func(f func()) { go f() }, events: events}
 	c := &connector{
 		home:     o.Namespace,
+		scope:    sc,
 		kube:     mgr.GetClient(),
 		hdx:      o.HyperDX,
 		key:      o.HyperDX().RateLimitKey(),
@@ -128,6 +136,8 @@ func Setup(mgr ctrl.Manager, o Options) error {
 		windows:  windowSource{kube: mgr.GetClient(), served: o.Windows},
 		log:      log,
 		eval:     newEvaluating(o.Evaluating, o.Controller.PollInterval, log),
+		// The API reader: a cached read of one Namespace would list and watch them all.
+		deletions: deletions{wait: o.DeleteWait, home: o.Namespace, kube: mgr.GetAPIReader()},
 	}
 	r := newReconciler(mgr, c, o.Controller.PollInterval,
 		reconciler.WithLogger(log),
@@ -309,9 +319,10 @@ var changed = predicate.Funcs{
 }
 
 type connector struct {
-	home string // the home namespace, see HyperDXName
-	kube client.Client
-	hdx  func() *hyperdx.Client
+	home  string // the home namespace, see HyperDXName
+	scope scope  // which Alerts read their own namespace only
+	kube  client.Client
+	hdx   func() *hyperdx.Client
 	// key is HyperDX's rate-limit key (RateLimitKey); interval the poll interval, the wait a
 	// refusal that names no time asks for.
 	key      string
@@ -323,6 +334,10 @@ type connector struct {
 	log      logging.Logger
 	// eval counts the Alerts HyperDX could not evaluate; nil judges nothing.
 	eval *evaluating
+	// refusals is when each refusal was last logged.
+	refusals refusalLog
+	// deletions bounds how long deleted Alerts wait for HyperDX.
+	deletions deletions
 
 	// winErr is the failure of the last read of the windows, as last logged.
 	winMu  sync.Mutex
@@ -402,7 +417,7 @@ func (c *connector) Connect(ctx context.Context, mg resource.Managed) (reconcile
 	}
 	hdx := c.hdx()
 	hdx.OnWrite, hdx.ThrottleDefault = c.alerts.invalidate, c.interval
-	e := &external{home: c.home, kube: c.kube, hdx: hdx, alerts: c.alerts, firings: c.firings, eval: c.eval, log: c.log.WithValues("alert", a.Namespace+"/"+a.Name)}
+	e := &external{home: c.home, scope: c.scope, kube: c.kube, hdx: hdx, alerts: c.alerts, firings: c.firings, eval: c.eval, refusals: &c.refusals, deletions: &c.deletions, log: c.log.WithValues("alert", a.Namespace+"/"+a.Name)}
 	if meta.WasDeleted(a) {
 		return e, nil // removing the HyperDX objects needs neither
 	}
@@ -487,12 +502,15 @@ func (p plan) String() string {
 
 type external struct {
 	home      string
+	scope     scope
 	kube      client.Client
 	hdx       *hyperdx.Client
 	alerts    *alertsList
 	throttled error // Connect's calls were refused for the rate limit
 	firings   *firings
 	eval      *evaluating
+	refusals  *refusalLog
+	deletions *deletions
 	// maint is the windows and the instant this pass judges at.
 	maint maintenance
 	// log is bound to no context: each line binds the ctx of the span it runs in
@@ -610,12 +628,13 @@ func (e *external) describe(a *v1alpha1.Alert) {
 
 // refuse is the observation of an Alert refused with why: nothing is pushed, and Update writes the
 // refusal to the status, once.
-func (e *external) refuse(a *v1alpha1.Alert, why string) reconciler.ExternalObservation {
+func (e *external) refuse(ctx context.Context, a *v1alpha1.Alert, why string) reconciler.ExternalObservation {
 	// Ready on every successful Observe (provider-runtime v1.8.0): a refused Alert is not
 	// evaluating anything, and says why, until its spec is fixed. The shared BlockedUntilSpecChange, not
 	// Unavailable: Unavailable means converging, and nothing here converges until the spec changes.
 	setRefused(a, why)
 	if a.Status.Phase == v1alpha1.PhaseInvalid && a.Status.Error == why {
+		e.sayRefused(ctx, a, why) // nothing is written again but the line, once a day
 		return reconciler.ExternalObservation{ResourceExists: true, ResourceUpToDate: true}
 	}
 	e.plan.invalid = why
@@ -650,9 +669,9 @@ const MetricWait = 5 * time.Minute
 // so it survives a restart, and a changed metricRef (a different message) starts it again. After
 // MetricWait it is refused, with the refusal it always had. An Alert already refused for this very
 // reason stays refused without waiting again.
-func (e *external) waitForMetric(a *v1alpha1.Alert, why string) reconciler.ExternalObservation {
+func (e *external) waitForMetric(ctx context.Context, a *v1alpha1.Alert, why string) reconciler.ExternalObservation {
 	if a.Status.Phase == v1alpha1.PhaseInvalid && a.Status.Error == why {
-		return e.refuse(a, why)
+		return e.refuse(ctx, a, why)
 	}
 	msg := "waiting for Metric " + strings.TrimSuffix(strings.TrimPrefix(why, "metricRef "), ": no such Metric.")
 	at := clock()
@@ -660,7 +679,7 @@ func (e *external) waitForMetric(a *v1alpha1.Alert, why string) reconciler.Exter
 		at = c.LastTransitionTime.Time
 	}
 	if clock().Sub(at) >= MetricWait {
-		return e.refuse(a, why)
+		return e.refuse(ctx, a, why)
 	}
 	setWaiting(a, msg, at)
 	e.plan.waiting, e.plan.waitingAt = msg, at
@@ -679,10 +698,21 @@ func (e *external) tile(ctx context.Context, a *v1alpha1.Alert) (string, error) 
 		if err != nil {
 			return "", err
 		}
-		sel := hyperdx.CountSelect(a.Spec.Where)
+		// An Alert outside the platform namespaces reads the rows of its own namespace (see scope).
+		where, why := e.scope.where(a.Namespace, a.Spec.Where)
+		if why != "" {
+			return why, nil
+		}
+		for _, f := range [...]struct{ name, text string }{{"value", a.Spec.Value}, {"evidenceWhere", a.Spec.EvidenceWhere}} {
+			if why := e.scope.field(a.Namespace, f.name, f.text); why != "" {
+				return why, nil
+			}
+		}
+		sel := hyperdx.CountSelect(where)
 		if a.Aggregated() {
-			var why string
-			if sel, why = ValueSelect(a.Spec); why != "" {
+			spec := a.Spec
+			spec.Where = where
+			if sel, why = ValueSelect(spec); why != "" {
 				return why, nil
 			}
 		}
@@ -701,9 +731,20 @@ func (e *external) tile(ctx context.Context, a *v1alpha1.Alert) (string, error) 
 		}
 		return "", err
 	}
+	if why := e.scope.metricName(a.Namespace, m.Spec.MetricName); why != "" {
+		return why, nil
+	}
+	if why := e.scope.groupKeys(a.Namespace, a.Spec.GroupBy); why != "" {
+		return why, nil
+	}
 	sel, why := MetricSelect(a.Spec, m.Spec)
 	if why != "" {
 		return why, nil
+	}
+	// The points of its own namespace's resources (see scope).
+	sel.Where = e.scope.generated(a.Namespace, sel.Where)
+	if sel.Ratio != nil {
+		sel.Ratio.Where = e.scope.generated(a.Namespace, sel.Ratio.Where)
 	}
 	if !e.empty.shortfall {
 		sel.Formula = ""
@@ -780,8 +821,13 @@ func failed(a *v1alpha1.Alert, err error) error {
 }
 
 // specDrift records a push that failed: the live alert does not match the Alert. The state is
-// still mirrored, so a firing alert stays visible.
+// still mirrored, so a firing alert stays visible, and Ready stands: the live alert goes on being
+// evaluated. Content that HyperDX refused is also said as a refusal.
 func (e *external) specDrift(ctx context.Context, a *v1alpha1.Alert, err error) error {
+	err = e.answered(a, err)
+	if why := contentRefusal(err); why != "" {
+		e.sayRefused(ctx, a, why+" (the changed spec is not, or not fully, in force)")
+	}
 	a.Status.Phase, a.Status.Error = v1alpha1.PhaseSpecDrift, pyfmt.Cut(err.Error(), 300)
 	logging.WithContext(e.log, ctx).Info(fmt.Sprintf("[reconciler] Alert %s: spec push failed, phase=SpecDrift (%s)", hyperdxName(e.home, a), err))
 	return err
@@ -863,7 +909,7 @@ func (e *external) observe(ctx context.Context, mg resource.Managed) (reconciler
 	// question.
 	if !a.Aggregated() {
 		if why := Tautology(threshold(a.Spec), a.Spec.ThresholdType); why != "" {
-			return e.refuse(a, why), nil
+			return e.refuse(ctx, a, why), nil
 		}
 	}
 	why, err := e.tile(ctx, a)
@@ -876,9 +922,9 @@ func (e *external) observe(ctx context.Context, mg resource.Managed) (reconciler
 	}
 	if why != "" {
 		if why == e.plan.missingMetric {
-			return e.waitForMetric(a, why), nil
+			return e.waitForMetric(ctx, a, why), nil
 		}
-		return e.refuse(a, why), nil
+		return e.refuse(ctx, a, why), nil
 	}
 
 	// The list the passes of this poll interval share: at most one interval old, and never older
@@ -920,8 +966,11 @@ func (e *external) observe(ctx context.Context, mg resource.Managed) (reconciler
 				e.plan.taken[t] = true
 			}
 		}
-		// Ready on every successful Observe (provider-runtime v1.8.0): Update creates it next.
-		a.SetConditions(prv1.Creating())
+		// Ready on every successful Observe (provider-runtime v1.8.0): Update creates it next. A spec
+		// HyperDX has refused keeps saying so while the create is tried again.
+		if !refusedByHyperDX(a) {
+			a.SetConditions(prv1.Creating())
+		}
 		return reconciler.ExternalObservation{ResourceExists: true, ResourceUpToDate: false, Diff: e.plan.String()}, nil
 	}
 
@@ -982,7 +1031,7 @@ func (e *external) observe(ctx context.Context, mg resource.Managed) (reconciler
 				}
 				return reconciler.ExternalObservation{}, reconciler.ReadyAssessed(e.specDrift(ctx, a, err))
 			}
-			e.plan.where = found && liveWhere != a.Spec.Where
+			e.plan.where = found && liveWhere != e.sel.Where
 			// A tile that aggregated (an Alert switched back to counting), or that reads the other
 			// source (an Alert switched between logs and traces), can hold the same `where`: it is
 			// rewritten whole.
@@ -1011,6 +1060,7 @@ func (e *external) observe(ctx context.Context, mg resource.Managed) (reconciler
 	}
 	// An empty error clears a SpecDrift's message once the spec matches.
 	a.Status.Phase, a.Status.Error = v1alpha1.PhaseSynced, ""
+	e.refusals.forget(a.UID)
 	// A pass with a push reads the groups after it (Update), so a failed read never holds a push
 	// back. The live state was read, so Ready stands on a failed one.
 	if err := e.groups(ctx, a); err != nil {
@@ -1108,7 +1158,7 @@ func (e *external) update(ctx context.Context, mg resource.Managed) error {
 	if why := e.plan.invalid; why != "" {
 		a.Status.Phase, a.Status.Error = v1alpha1.PhaseInvalid, why
 		setRefused(a, why)
-		logging.WithContext(e.log, ctx).Info(fmt.Sprintf("[reconciler] Alert %s refused: %s", hyperdxName(e.home, a), why))
+		e.sayRefused(ctx, a, why)
 		return nil
 	}
 	if id := e.plan.deleteShared; id != "" {
@@ -1130,11 +1180,11 @@ func (e *external) update(ctx context.Context, mg resource.Managed) error {
 func (e *external) create(ctx context.Context, a *v1alpha1.Alert) error {
 	dash, tile, err := e.hdx.EnsureTile(ctx, dashboardName(e.home, a), e.tileSource, e.sel, e.plan.taken)
 	if err != nil {
-		return failed(a, err)
+		return e.notCreated(ctx, a, err)
 	}
 	res, err := e.hdx.EnsureAlert(ctx, hyperdxName(e.home, a), dash, tile, e.webhookID, e.fields(a))
 	if err != nil {
-		return failed(a, err)
+		return e.notCreated(ctx, a, err)
 	}
 	st := pyfmt.Str(res["state"])
 	a.Status.HyperdxAlertID, a.Status.HyperdxDashboardID = pyfmt.Str(res["id"]), dash
@@ -1157,6 +1207,7 @@ func (e *external) create(ctx context.Context, a *v1alpha1.Alert) error {
 	// An empty error clears a refusal (an Alert created before its Metric) or an earlier failure:
 	// this pass's status write is the one that says the Alert is Synced.
 	a.Status.State, a.Status.Phase, a.Status.Error = st, v1alpha1.PhaseSynced, ""
+	e.refusals.forget(a.UID)
 	a.SetConditions(prv1.Available())
 	// The condition follows the anchor just set, in this same status write.
 	e.describe(a)
@@ -1188,6 +1239,7 @@ func (e *external) push(ctx context.Context, a *v1alpha1.Alert) error {
 		changed = append(changed, e.plan.drift...)
 	}
 	a.Status.Phase, a.Status.Error = v1alpha1.PhaseSynced, ""
+	e.refusals.forget(a.UID)
 	if len(changed) > 0 {
 		// The state HyperDX holds may be the one from before the push: it is trusted again once an
 		// evaluation that began after the push has passed (status.lastPushedAt, Alert.EvaluatedAfter).
@@ -1198,24 +1250,22 @@ func (e *external) push(ctx context.Context, a *v1alpha1.Alert) error {
 	return nil
 }
 
-// Delete removes the HyperDX alert and dashboard, best-effort: a failure still lets the Alert go,
-// so a delete is never wedged on HyperDX. Its attributes go on provider-runtime's delete span
-// (annotate).
+// Delete removes the HyperDX alert and dashboard. While HyperDX does not delete them the Alert is
+// kept, for a limited time (deletion.go), so a delete is never wedged on HyperDX. Its attributes go
+// on provider-runtime's delete span (annotate).
 func (e *external) Delete(ctx context.Context, mg resource.Managed) error {
 	a, ok := mg.(*v1alpha1.Alert)
 	if !ok {
 		return errNotAlert
 	}
 	defer annotate(ctx, mg)
-	if id := a.Status.HyperdxAlertID; id != "" {
-		_ = e.hdx.DeleteAlert(ctx, id)
-	}
-	if id := a.Status.HyperdxDashboardID; id != "" {
-		_ = e.hdx.DeleteDashboard(ctx, id)
-	}
-	a.Status.HyperdxAlertID, a.Status.HyperdxDashboardID = "", ""
 	e.firings.forget(a.UID)
 	e.eval.forget(a.UID)
+	e.refusals.forget(a.UID)
+	if err := e.remove(ctx, a); err != nil {
+		return e.notRemoved(ctx, a, err)
+	}
+	e.deletions.done(a.UID)
 	logging.WithContext(e.log, ctx).Info(fmt.Sprintf("[reconciler] finalized Alert %s (removed HyperDX alert+dashboard)", hyperdxName(e.home, a)))
 	return nil
 }
@@ -1226,6 +1276,7 @@ func (e *external) Delete(ctx context.Context, mg resource.Managed) error {
 // the writer; a tenant's Incident opens in the tenant's namespace and its analysis is confined there.
 type firings struct {
 	home     string // the home namespace: the one whose incidents are analysed unconfined
+	scope    scope  // which Alerts read their own namespace only: the provider's own reads of their rows follow it
 	interval time.Duration
 	fire     func(context.Context, incident.Alert, incident.Records)
 	// fireAggregated hands the firing of an aggregated Alert with spec.opensIncident to the writer:
@@ -1329,7 +1380,7 @@ func (f *firings) start(ctx context.Context, a *v1alpha1.Alert, source map[strin
 		}
 		return
 	}
-	alert := incident.Alert{Namespace: a.Namespace, References: a.References(f.home), HumanAnalysis: a.Labels[incident.LabelAnalysis] == incident.AnalysisHuman, Alert: compare.Alert{
+	alert := incident.Alert{Namespace: a.Namespace, References: a.References(f.home), HumanAnalysis: a.Labels[incident.LabelAnalysis] == incident.AnalysisHuman, RecordsAreContext: a.RecordsAreContext(), Alert: compare.Alert{
 		Name: a.Name, DisplayName: a.Spec.DisplayName, Where: a.Spec.Where, Interval: a.Spec.Interval,
 		Threshold: pyfmt.NumberStr(threshold(a.Spec)), ThresholdType: a.Spec.ThresholdType, Description: a.Spec.Description,
 		Runbook: a.Spec.Runbook, Source: a.Spec.Source,
@@ -1347,7 +1398,12 @@ func (f *firings) start(ctx context.Context, a *v1alpha1.Alert, source map[strin
 	}
 	hdx, sourceID, group := f.hdx(), hyperdx.ID(source), compare.GroupOf(a.Spec.Source)
 	records := func(ctx context.Context, where string, seconds int) ([]compare.Row, error) {
-		return hdx.RecordCounts(ctx, sourceID, where, seconds, group)
+		// The same condition the HyperDX alert evaluates.
+		scoped, why := f.scope.where(a.Namespace, where)
+		if why != "" {
+			return nil, errors.New(why)
+		}
+		return hdx.RecordCounts(ctx, sourceID, scoped, seconds, group)
 	}
 	fireCtx := tracing.Detach(f.ctx, ctx)
 	f.run(func() { f.fire(fireCtx, alert, records) })
