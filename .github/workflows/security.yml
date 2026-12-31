@@ -21,4 +21,4 @@ concurrency:
 
 jobs:
   security:
-    uses: krateo-platformops/.github/.github/workflows/security.yml@ce36739d7816d33c3169a60e0b806981116dcdbd # 3.17.0
+    uses: krateo-platformops/.github/.github/workflows/security.yml@4b8b94435baffc071bab4578099b6e14605bd46f # 3.20.0
