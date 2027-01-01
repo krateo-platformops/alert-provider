@@ -191,9 +191,9 @@ func TestAnOutageARateLimitAndALoginErrorAreNoRefusal(t *testing.T) {
 	eq(t, "a 400 without a body", contentRefusal(&httpx.StatusError{Code: 400}), "HyperDX answered 400")
 }
 
-// The answer is cut, and the Alert's own condition is left out of it wherever it is written: the log, the status and the
+// A refusal names the field and the rule. The Alert's own condition is in none of the log, the status and the
 // conditions, provider-runtime's own lines included.
-func TestTheAnswerIsCutAndNeverRepeatsTheCondition(t *testing.T) {
+func TestTheRefusalNeverRepeatsTheCondition(t *testing.T) {
 	const where = `ServiceName = 'shop-number-four' AND Body LIKE '%"order"%'`
 	for name, body := range map[string]string{
 		"as written":   `bad where: ` + where,
@@ -230,18 +230,11 @@ func TestTheAnswerIsCutAndNeverRepeatsTheCondition(t *testing.T) {
 					t.Errorf("%s: the condition is repeated: %q", name, s)
 				}
 			}
-			if l := firstLine(refusals()); !strings.Contains(l, "bad where") {
+			if l := firstLine(refusals()); !strings.Contains(l, "HyperDX answered 400: a rule this provider does not know") {
 				t.Errorf("%s: the reason is gone: %q", name, l)
 			}
 		}
 	}
-	e := &external{}
-	long := e.answered(alertCR(k, "SeverityText = 'error'", v1alpha1.AlertStatus{}), &httpx.StatusError{Code: 400, Body: strings.Repeat("é", 2000)})
-	var se *httpx.StatusError
-	if !errors.As(long, &se) || len([]rune(se.Body)) != maxAnswer {
-		t.Errorf("the answer is not cut to %d characters: %v", maxAnswer, long)
-	}
-	eq(t, "an answer that repeats nothing", withoutTexts(tooLong, "SeverityText = 'error'", "", "w"), tooLong)
 }
 
 // The provider's own refusal is said once a day too, and once more by a restarted provider.

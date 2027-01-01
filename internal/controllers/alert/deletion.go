@@ -106,7 +106,7 @@ func (e *external) remove(ctx context.Context, a *v1alpha1.Alert) error {
 			continue
 		}
 		if err := o.del(ctx, *o.id); err != nil && httpx.Code(err) != http.StatusNotFound {
-			return e.answered(a, err)
+			return err
 		}
 		*o.id = ""
 	}

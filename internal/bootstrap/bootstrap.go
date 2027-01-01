@@ -29,7 +29,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/cookiejar"
+	"net/url"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -132,8 +134,35 @@ func (s *session) waitForHyperDX(ctx context.Context) (bool, error) {
 	return false, fmt.Errorf("HyperDX /api/installation never became ready")
 }
 
-func excerpt(data []byte, n int) string {
-	return pyfmt.Repr(pyfmt.Cut(string(data), n))
+// errorCode is the code HyperDX's login page takes: authFail, teamAlreadyExists.
+var errorCode = regexp.MustCompile(`^[A-Za-z]{1,40}$`)
+
+// redirect is the path a response redirects to and its error code, "none" without a redirect. The
+// rest of the query, like the body, is not logged.
+func redirect(resp *http.Response) string {
+	u, err := url.Parse(resp.Header.Get("Location"))
+	if err != nil || u.Path == "" {
+		return "none"
+	}
+	if code := u.Query().Get("err"); errorCode.MatchString(code) {
+		return u.Path + "?err=" + code
+	}
+	return u.Path
+}
+
+// fields are the names of an answer's top-level fields, for an answer that lacks the one it should
+// have; not their values.
+func fields(v any) string {
+	m, ok := v.(map[string]any)
+	if !ok {
+		return "the answer is not an object"
+	}
+	names := make([]string, 0, len(m))
+	for k := range m {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	return "its fields: " + pyfmt.Cut(strings.Join(names, ", "), 200)
 }
 
 // register creates the first admin and team, and returns the successful response.
@@ -145,7 +174,7 @@ func (s *session) register(ctx context.Context) *http.Response {
 		return nil
 	}
 	if !authOK(resp) {
-		s.cfg.Logf("[register] %d loc=%s body=%s", resp.StatusCode, pyfmt.Repr(resp.Header.Get("Location")), excerpt(data, 300))
+		s.cfg.Logf("[register] %d loc=%s body of %d characters", resp.StatusCode, redirect(resp), pyfmt.Len(string(data)))
 		return nil
 	}
 	return resp
@@ -163,7 +192,7 @@ func (s *session) login(ctx context.Context) *http.Response {
 		if authOK(resp) {
 			return resp
 		}
-		s.cfg.Logf("[login] %d loc=%s body=%s", resp.StatusCode, pyfmt.Repr(resp.Header.Get("Location")), excerpt(data, 150))
+		s.cfg.Logf("[login] %d loc=%s body of %d characters", resp.StatusCode, redirect(resp), pyfmt.Len(string(data)))
 	}
 	return nil
 }
@@ -181,7 +210,7 @@ func (s *session) apiKeys(ctx context.Context, sid string) (string, string, erro
 		return "", "", err
 	}
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
-		return "", "", fmt.Errorf("/api/team redirected to %s — not authenticated", pyfmt.Repr(resp.Header.Get("Location")))
+		return "", "", fmt.Errorf("/api/team redirected to %s — not authenticated", redirect(resp))
 	}
 	if err := httpx.CheckBody(resp, data); err != nil {
 		return "", "", err
@@ -199,7 +228,7 @@ func (s *session) apiKeys(ctx context.Context, sid string) (string, string, erro
 	team, _ := v.(map[string]any)
 	teamKey, _ := team["apiKey"].(string)
 	if teamKey == "" {
-		return "", "", fmt.Errorf("no apiKey in /api/team response: %s", pyfmt.Cut(pyfmt.Dumps(v), 200))
+		return "", "", fmt.Errorf("no apiKey in /api/team response (%s)", fields(v))
 	}
 
 	resp, data, err = s.do(ctx, http.MethodGet, "/api/me", nil, headers, 30*time.Second)
@@ -219,7 +248,7 @@ func (s *session) apiKeys(ctx context.Context, sid string) (string, string, erro
 	me, _ := v.(map[string]any)
 	userKey, _ := me["accessKey"].(string)
 	if userKey == "" {
-		s.cfg.Logf("[warn] no accessKey in /api/me response (HyperDX < 2.28?): %s", pyfmt.Cut(pyfmt.Dumps(v), 200))
+		s.cfg.Logf("[warn] no accessKey in /api/me response (HyperDX < 2.28?); %s", fields(v))
 	}
 	return teamKey, userKey, nil
 }

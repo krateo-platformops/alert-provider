@@ -288,8 +288,8 @@ func (w *Writer) FireAggregated(ctx context.Context, alert Alert) {
 		}
 		created, _, err := w.openOrCover(ctx, ns, one, prompt, w.now(), time.Duration(grace)*time.Second, nil)
 		if err != nil { // a failed write loses this group's firing, not the next one
-			log.Info(fmt.Sprintf("[err] alert %s group %s: firing not recorded (%s)", key, sel.hash, err))
-			span.SetStatus(codes.Error, err.Error())
+			log.Info(fmt.Sprintf("[err] alert %s group %s: firing not recorded (%s)", key, sel.hash, errText(err)))
+			span.SetStatus(codes.Error, errText(err))
 			continue
 		}
 		if created == nil {

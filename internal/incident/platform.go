@@ -2,7 +2,6 @@ package incident
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"time"
 
@@ -91,7 +90,7 @@ func (p *Platform) Open(ctx context.Context, alertName, alertNS string) (bool, e
 		return false, err
 	}
 	if alertName == "" {
-		return false, errors.New("no Alert to point the incident at")
+		return false, said("no Alert to point the incident at")
 	}
 	if alertNS == "" {
 		alertNS = p.Namespace

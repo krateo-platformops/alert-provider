@@ -100,8 +100,19 @@ func (c *Comparer) endpoint(ctx context.Context) (string, any, string, error) {
 	return strings.TrimRight(url, "/"), spec["model"], key, nil
 }
 
+// failed is a comparison whose call failed, by the class of the failure (see errText): the HTTP
+// status, a timeout, a refused connection. The model service's own words are not in it.
 func failed(err error) error {
-	return &compare.NoVerdict{Reason: "the call failed: " + pyfmt.Cut(err.Error(), 200)}
+	if t := errText(err); t != callFailed {
+		return &compare.NoVerdict{Reason: callFailed + ": " + t}
+	}
+	return &compare.NoVerdict{Reason: callFailed}
+}
+
+// notConfigured is a comparison without an endpoint: err names the ModelConfig or the Secret, and
+// what is missing.
+func notConfigured(err error) error {
+	return &compare.NoVerdict{Reason: callFailed + ": " + pyfmt.Cut(err.Error(), 200)}
 }
 
 // Compare is one chat completion, compare.System then prompt, and its verdict (compare.ParseAnswer): the matched name,
@@ -110,7 +121,7 @@ func failed(err error) error {
 func (c *Comparer) Compare(ctx context.Context, prompt string, names []string) (compare.Answer, error) {
 	url, model, key, err := c.endpoint(ctx)
 	if err != nil {
-		return compare.Answer{}, failed(err)
+		return compare.Answer{}, notConfigured(err)
 	}
 	body, err := json.Marshal(map[string]any{"model": model, "messages": []any{
 		map[string]any{"role": "system", "content": compare.System},
@@ -154,21 +165,21 @@ func (c *Comparer) Compare(ctx context.Context, prompt string, names []string) (
 func completionText(data []byte) (string, error) {
 	v, err := pyfmt.Decode(data)
 	if err != nil {
-		return "", err
+		return "", said("the completion is not JSON")
 	}
 	m, _ := v.(map[string]any)
 	choices, ok := m["choices"].([]any)
 	if !ok || len(choices) == 0 {
-		return "", fmt.Errorf("the completion has no choices")
+		return "", said("the completion has no choices")
 	}
 	choice, _ := choices[0].(map[string]any)
 	msg, ok := choice["message"].(map[string]any)
 	if !ok {
-		return "", fmt.Errorf("the completion has no message")
+		return "", said("the completion has no message")
 	}
 	content, ok := msg["content"]
 	if !ok {
-		return "", fmt.Errorf("'content'")
+		return "", said("the completion's message has no content")
 	}
 	s, _ := content.(string)
 	return s, nil

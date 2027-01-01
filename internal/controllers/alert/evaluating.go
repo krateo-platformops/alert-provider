@@ -3,7 +3,6 @@ package alert
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/url"
@@ -255,7 +254,7 @@ func (t *evaluating) say(what string, err error) {
 	t.lastErr = err.Error()
 	t.mu.Unlock()
 	if !same {
-		t.log.Info(fmt.Sprintf("[platform] %s: %v", what, err))
+		t.log.Info("[platform] " + incident.Because(what, err))
 	}
 }
 

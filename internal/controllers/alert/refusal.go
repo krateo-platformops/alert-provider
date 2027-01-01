@@ -2,7 +2,6 @@ package alert
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -19,7 +18,6 @@ import (
 
 	"github.com/krateo-platformops/alert-provider/apis/alert/v1alpha1"
 	"github.com/krateo-platformops/alert-provider/internal/httpx"
-	"github.com/krateo-platformops/alert-provider/internal/pyfmt"
 )
 
 // An Alert is refused by the provider (its spec cannot work) or by HyperDX (it answers 400 or 422 to
@@ -30,9 +28,6 @@ import (
 // refusalRepeat is how often a standing refusal is said again: once a day. An hour less than one,
 // so an alert that looks back 24 hours over the line does not turn OK between two of them.
 const refusalRepeat = 23 * time.Hour
-
-// maxAnswer is how many characters of HyperDX's answer a refusal carries.
-const maxAnswer = 300
 
 // hyperdxAnswered begins the reason of a refusal by HyperDX.
 const hyperdxAnswered = "HyperDX answered "
@@ -92,6 +87,7 @@ func (e *external) sayRefused(ctx context.Context, a *v1alpha1.Alert, why string
 
 // contentRefusal is why HyperDX refused what it was sent, "" when err is anything else. Only 400 and
 // 422 speak of the content: a login error, a rate limit, a timeout or a 5xx says nothing about the Alert.
+// The reason names the field and the rule (hyperdx.Client).
 func contentRefusal(err error) string {
 	var se *httpx.StatusError
 	if !errors.As(err, &se) || se.Throttled || (se.Code != http.StatusBadRequest && se.Code != http.StatusUnprocessableEntity) {
@@ -115,7 +111,6 @@ func refusedByHyperDX(a *v1alpha1.Alert) bool {
 // and error say why. The error is still returned, so the create is tried again: another HyperDX may
 // accept it.
 func (e *external) notCreated(ctx context.Context, a *v1alpha1.Alert, err error) error {
-	err = e.answered(a, err)
 	why := contentRefusal(err)
 	if why == "" {
 		return failed(a, err)
@@ -124,65 +119,4 @@ func (e *external) notCreated(ctx context.Context, a *v1alpha1.Alert, err error)
 	setRefused(a, why)
 	e.sayRefused(ctx, a, why)
 	return err
-}
-
-// answered is err with HyperDX's answer cut to maxAnswer and without the Alert's own condition,
-// which spec.where has already: the error goes to the log, the status and the conditions.
-func (e *external) answered(a *v1alpha1.Alert, err error) error {
-	var se *httpx.StatusError
-	if !errors.As(err, &se) || se.Body == "" {
-		return err
-	}
-	texts := []string{a.Spec.Where, a.Spec.Value, e.sel.Where, e.sel.ValueExpression, e.sel.Formula}
-	if e.sel.Ratio != nil {
-		texts = append(texts, e.sel.Ratio.Where)
-	}
-	c := *se
-	c.Body = pyfmt.Cut(withoutTexts(se.Body, texts...), maxAnswer)
-	return &c
-}
-
-// repeats is the shortest run of characters that counts as a repetition of a text. A shorter text
-// counts whole, down to shortText.
-const (
-	repeats   = 16
-	shortText = 4
-)
-
-// withoutTexts is answer up to the first place where it repeats a part of one of texts, as written or
-// as JSON writes it (once, or inside a quoted document).
-func withoutTexts(answer string, texts ...string) string {
-	cut := len(answer)
-	for _, t := range texts {
-		once := quoted(t)
-		for _, form := range [...]string{t, once, quoted(once)} {
-			n := min(repeats, len(form))
-			if n < shortText {
-				continue
-			}
-			parts := map[string]struct{}{}
-			for i := 0; i+n <= len(form); i++ {
-				parts[form[i:i+n]] = struct{}{}
-			}
-			for i := 0; i+n <= cut; i++ {
-				if _, ok := parts[answer[i:i+n]]; ok {
-					cut = i
-					break
-				}
-			}
-		}
-	}
-	if cut == len(answer) {
-		return answer
-	}
-	return strings.ToValidUTF8(answer[:cut], "") + "(the rest repeats the alert's condition and is left out)"
-}
-
-// quoted is s as it stands between the quotes of a JSON string.
-func quoted(s string) string {
-	b, err := json.Marshal(s)
-	if err != nil {
-		return s
-	}
-	return string(b[1 : len(b)-1])
 }

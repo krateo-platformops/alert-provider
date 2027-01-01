@@ -98,9 +98,15 @@ const System = "You deduplicate incidents of a Kubernetes platform's alerts. Giv
 
 // NoVerdict is no usable answer: the call failed or was rate-limited, or it carried no verdict
 // object.
-type NoVerdict struct{ Reason string }
+type NoVerdict struct {
+	Reason string
+	// Err is what kept the verdict away, for a caller that has to know; nil when Reason says it all.
+	Err error
+}
 
 func (e *NoVerdict) Error() string { return e.Reason }
+
+func (e *NoVerdict) Unwrap() error { return e.Err }
 
 // IsNoVerdict says err is, or wraps, a NoVerdict.
 func IsNoVerdict(err error) bool {

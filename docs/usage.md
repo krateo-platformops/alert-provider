@@ -209,6 +209,10 @@ An incident's root-cause analysis is one call to the analysis agent. `config.ana
 
 The retry line in the provider's log says why the call failed: `connection refused`, `DNS lookup failed`, `HTTP status <code>`, `timed out after <d>`, an empty answer, or an answer that was only the model's error. It never carries the prompt or the answer.
 
+The assistants' log lines and incidents name the field and the rule, not the value: `rootCause.category (4 characters) is not one of ...`, `verify, line 2: a jq program of 31 characters does not parse (jq-syntax)`, `the API answered 422 Invalid: status.rootCause.category FieldValueNotSupported`. The script itself, with the parser's message, goes only to the assistant that corrects it.
+
+The prompt for a new analysis names the checks' results: the script, its exit code and since when. What a check printed is not in it, nor in `status.reanalysis`.
+
 Raise the value when the model is slow (a CPU-only model can take longer than 30 minutes). `"0"` removes the bound: an agent that never answers then keeps its incident `Analyzing`, holding a slot, until the provider restarts. Quote it in a values file, or pass `--set-string config.analysisTimeout=0`.
 
 ## Pause an alert

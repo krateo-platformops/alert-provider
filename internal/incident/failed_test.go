@@ -9,6 +9,8 @@ import (
 
 	"github.com/google/uuid"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+
+	"github.com/krateo-platformops/alert-provider/internal/httpx"
 )
 
 // --- failed analyses are closed, never left Open ---
@@ -537,13 +539,13 @@ func TestAFailedCorrectionKeepsTheFirstAnswer(t *testing.T) {
 		if n == 0 {
 			return answer(block(withScript("verify", "kubectl get nodes.core n1 || exit 2"))), nil
 		}
-		return "", errors.New("503")
+		return "", &httpx.StatusError{Code: 503}
 	}
 	c.fire(fireOpt{})
 	s := st(c.kube.only(ns))
 	eq(t, "state", s["state"], "Closed")
 	e := pyfmtStr(s["error"])
-	if !strings.Contains(e, "nodes.core") || !strings.Contains(e, "its call failed: 503") {
+	if !strings.Contains(e, "a core kind with a .core suffix") || !strings.Contains(e, "its call failed (HTTP status 503)") {
 		t.Errorf("error %q", e)
 	}
 }

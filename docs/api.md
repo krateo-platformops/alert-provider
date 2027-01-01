@@ -162,7 +162,7 @@ whole status write:
 | `ownerEvidence[]` | at most 8 `{kind, ref, note}`: an item whose `kind` is not `component`, `config`, `trace` or `log`, or whose `ref` is empty or over 512 characters, is dropped; a `note` over 300 characters is cut to 300 |
 
 Each coercion is logged at info (`[a2a] <ns>/<name>: rootCause fitted to the Incident CRD: ...`),
-quoting the coerced value cut at 64 characters and nothing else the model wrote. An older Incident
+naming the field, the rule and the length of the value, and quoting nothing the model wrote. An older Incident
 CRD has no `owner` or `ownerEvidence`; the apiserver prunes them from the write, and the provider
 never reads them back.
 

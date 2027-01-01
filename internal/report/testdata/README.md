@@ -14,7 +14,7 @@ Each case is an object with these fields:
 | `ledger` | The tool results lifted off the A2A stream, the second input of `Parse` (`null` when there are none): a list of `{name, payload, failed}`. |
 | `prose` | The prose `Parse` is expected to return: **the current behavior**. |
 | `v2` | The fields `Parse` is expected to return: **the current behavior**. |
-| `departure` | Only on a case whose expectation departs from the Python implementation's output: why, in one line. Two reasons are joined with `; `. |
+| `departure` | Only on a case whose expectation departs from the Python implementation's output: why, in one line. Several reasons are joined with `; `. |
 | `python` | Only with `departure`: `{prose, v2}`, what the Python implementation gave for the same input, kept so the provenance is not lost. |
 
 The test reads every expectation from this file and from nothing else. To port the expected outputs, read
@@ -24,11 +24,15 @@ The test reads every expectation from this file and from nothing else. To port t
 
 | Reason | Cases | What differs from `python` |
 |---|---|---|
-| `rootCause.category fitted to the Incident CRD enum (lowercased, or other)` | 247 | `rootCause.category` is lowercased when it is in the enum and `other` when it is not (the Incident CRD's category is an enum). |
-| `non-finite rootCause.confidence dropped (Python clamped an infinity and kept nan)` | 11 | `rootCause.confidence` is left out, with `evidence.declaredConfidence` and the banner's "Confidence bounded to" clause that it takes along. |
-| both of the above, joined with `; ` | 21 | Both. |
+| `rootCause.category fitted to the Incident CRD enum (lowercased, or other)` | 209 | `rootCause.category` is lowercased when it is in the enum and `other` when it is not (the Incident CRD's category is an enum). |
+| `non-finite rootCause.confidence dropped (Python clamped an infinity and kept nan)` | 10 | `rootCause.confidence` is left out, with `evidence.declaredConfidence` and the banner's "Confidence bounded to" clause that it takes along. |
+| both of the above, joined with `; ` | 20 | Both. |
+| `unusable applyAction.verb named by its length, not quoted` | 81 | What `missingContext` says of an unusable `applyAction.verb`: its length, or that it is missing or no text, and not the verb itself. |
+| the first and the verb's | 38 | Both. |
+| the second and the verb's | 1 | Both. |
+| all three | 1 | All three. |
 
-That is 279 cases of 1568. The set is closed: `documentedDepartures` in `golden_test.go` pins each reason and its
+That is 360 cases of 1568. The set is closed: `documentedDepartures` in `golden_test.go` pins each reason and its
 count, and a case with a `departure` must differ from its `python`, and one without must not carry `python`. A new
 departure is a change to the corpus, to that table and to this file.
 

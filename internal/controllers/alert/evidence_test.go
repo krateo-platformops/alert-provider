@@ -2,12 +2,12 @@ package alert
 
 import (
 	"context"
-	"errors"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/krateo-platformops/alert-provider/apis/alert/v1alpha1"
+	"github.com/krateo-platformops/alert-provider/internal/httpx"
 	"github.com/krateo-platformops/alert-provider/internal/hyperdx"
 )
 
@@ -71,7 +71,7 @@ func TestLogEvidenceIsTheWholeSourceInEveryPiece(t *testing.T) {
 		{"a piece that reads zero", append(pieces(start, end.Add(-15*time.Minute), 15*time.Minute, 5), hyperdx.Bucket{Start: end.Add(-15 * time.Minute), Value: 0, Has: true}), nil, "no rows from 2026-12-22T11:45:00Z"},
 		{"a piece with no value", append(pieces(start, end.Add(-15*time.Minute), 15*time.Minute, 5), hyperdx.Bucket{Start: end.Add(-15 * time.Minute)}), nil, "no rows from 2026-12-22T11:45:00Z"},
 		{"no buckets at all", nil, nil, "no rows from"},
-		{"the question fails", nil, errors.New("hyperdx 502"), "the question to HyperDX failed (hyperdx 502)"},
+		{"the question fails", nil, &httpx.StatusError{Code: 502, Body: "near 'x'"}, "the question to HyperDX failed (HTTP status 502)"},
 		{"the question times out", nil, context.DeadlineExceeded, "the question to HyperDX failed"},
 	} {
 		t.Run(c.name, func(t *testing.T) {

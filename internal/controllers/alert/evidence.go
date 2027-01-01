@@ -2,12 +2,14 @@ package alert
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/krateo-platformops/alert-provider/apis/alert/v1alpha1"
 	"github.com/krateo-platformops/alert-provider/internal/hyperdx"
+	"github.com/krateo-platformops/alert-provider/internal/incident"
 )
 
 // An Alert reads OK when the thing it watches is fine, and also when nobody is measuring it: a
@@ -163,7 +165,7 @@ func (q *evidenceQuery) checkSince(ctx context.Context, from, at, since time.Tim
 	start, end, n := q.window(from, at)
 	buckets, err := q.read.GroupBuckets(ctx, q.source, q.sel, q.granularity, start, end)
 	if err != nil {
-		return fmt.Errorf("the question to HyperDX failed (%v)", err)
+		return errors.New(incident.Because("the question to HyperDX failed", err))
 	}
 	have := map[time.Time]hyperdx.Bucket{}
 	for _, b := range buckets {
@@ -217,7 +219,7 @@ func (q *evidenceQuery) checkSeries(ctx context.Context, from, at, since time.Ti
 	start, end, n := q.window(from, at)
 	buckets, err := q.read.GroupBuckets(ctx, q.source, q.sel, q.granularity, start, end)
 	if err != nil {
-		return fmt.Errorf("the question to HyperDX about the series failed (%v)", err)
+		return errors.New(incident.Because("the question to HyperDX about the series failed", err))
 	}
 	have := map[string]map[time.Time]bool{}
 	for _, b := range buckets {
