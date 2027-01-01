@@ -13,6 +13,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strconv"
@@ -1174,10 +1175,8 @@ func (w *Writer) finish(ctx context.Context, ns, name string, st map[string]any,
 		if err != nil {
 			return err
 		}
-		body := make(map[string]any, len(st)+1)
-		for k, v := range st {
-			body[k] = v
-		}
+		body := map[string]any{}
+		maps.Copy(body, st)
 		if open && analyzingOrUnset(incident) && !closedInSpec(incident) {
 			body["state"] = "Open"
 		}
