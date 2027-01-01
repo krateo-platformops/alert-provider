@@ -94,6 +94,12 @@ config:
   # agent keeps its incident Analyzing and its slot until the provider restarts. This is not
   # A2A's idle read timeout, which ends a stream that goes quiet.
   analysisTimeout: 30m
+  # An answer without scripts that can run is sent back once. true asks for the changed howToFix fields alone and merges
+  # them into the first report; a patch that cannot be used is followed by one request for the whole report. false always
+  # asks for the whole report. The whole report is also asked for when the patch call is answered with an HTTP error
+  # status, as by a router in front of the agent that holds every answer to the report contract: false saves that call.
+  # A patch call that gets no answer ends the correction, and the incident is closed as a failed analysis.
+  correctionPatch: true
   # The platform incident "hyperdx-not-evaluating": opened from Kubernetes alone (no ClickHouse, no analysis) when MOST Alerts
   # (more than half, at least notEvaluatingMinAlerts) say that HyperDX's last database query for them failed, on a first pass and
   # on a later one at least this long after it (a Go duration, at least 5m; "0" turns the incident off and leaves each Alert's

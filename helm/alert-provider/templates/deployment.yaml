@@ -321,6 +321,9 @@ spec:
             # A Go duration: bounds one analysis call; "0" sets no bound.
             - name: ANALYSIS_TIMEOUT
               value: {{ .Values.config.analysisTimeout | quote }}
+            # An answer without scripts that run is corrected by a patch of howToFix, or by a whole new report.
+            - name: CORRECTION_PATCH
+              value: {{ .Values.config.correctionPatch | quote }}
             # The platform incident for Alerts HyperDX cannot evaluate (a Go duration; "0" = condition only).
             - name: NOT_EVALUATING_AFTER
               value: {{ .Values.config.notEvaluatingAfter | quote }}

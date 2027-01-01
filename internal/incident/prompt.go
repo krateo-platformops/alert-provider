@@ -58,7 +58,7 @@ func guidance(runbook string) string {
 
 // CorrectionPrompt is the message that sends an answer without scripts that can run back to the
 // agent, in the thread that holds its investigation: what is wrong with it, and the rules those
-// problems break. It asks for the whole structured block again, not a patch of it.
+// problems break. It asks for the whole structured block again; PatchPrompt asks for a patch of it.
 func CorrectionPrompt(problems []string) string {
 	var b strings.Builder
 	b.WriteString("Your answer cannot be stored: its howToFix would leave the incident with no scripts that run. What is wrong with it:\n")
@@ -71,6 +71,28 @@ func CorrectionPrompt(problems []string) string {
 		"and `[[ -n $v ]] || exit 0` on the next line. Name core kinds by their plural alone (nodes, pods), never with a .core suffix. " +
 		"Every jq program must parse: pass text with --arg. Read the cluster again only for a value a script needs and you " +
 		"have not read.")
+	return b.String()
+}
+
+// PatchPrompt is CorrectionPrompt asking for the changed howToFix fields alone (report.Patch), not
+// for the report again.
+func PatchPrompt(problems []string) string {
+	var b strings.Builder
+	b.WriteString("Your answer cannot be stored: its howToFix would leave the incident with no scripts that run. What is wrong with it:\n")
+	for _, p := range problems {
+		b.WriteString("\n- " + p)
+	}
+	b.WriteString("\n\nDo not write the report again. Answer with exactly ONE fenced ```json block holding only the howToFix " +
+		"fields you change, each under its own name: \"precondition\", \"apply\", \"verify\", \"rollback\" (each the whole " +
+		"corrected script as one string) or \"applyAction\" (the whole object, or null to remove it). When you change apply, " +
+		"give applyAction and rollback too, and when you change applyAction, give apply too, also where one of them stays as " +
+		"it is: apply and applyAction make the same change, and rollback undoes it. This block is not a report: put no other " +
+		"key in it. Leave out every other field that stays as it is; the rest of your report is kept as it is. The rules you were given for these " +
+		"scripts still hold. Precondition and verify test the root-cause object; they read the Alert CR " +
+		"(alerts.observability.krateo.io) only when it is the root cause, and then guarded: --ignore-not-found into a " +
+		"variable, and `[[ -n $v ]] || exit 0` on the next line. Name core kinds by their plural alone (nodes, pods), never " +
+		"with a .core suffix. Every jq program must parse: pass text with --arg. Read the cluster again only for a value a " +
+		"script needs and you have not read.")
 	return b.String()
 }
 

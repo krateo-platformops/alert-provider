@@ -137,6 +137,34 @@ empty result), and no kind carries a `.core` suffix (see
 the same way, after the answer went back to the agent once with the problems; a refused rollback is
 left out alone.
 
+### The correction patch
+
+With `config.correctionPatch` (default `true`) the answer to that correction is not a report but one
+fenced `json` object with the `howToFix` fields that change: `precondition`, `apply`, `verify`,
+`rollback` (each the whole script as one string), `applyAction` (the whole object, or `null` to
+remove it). The writer merges it into the first report's block and parses and checks the result as
+any answer. It is not used, and the whole report is asked for once, when it:
+
+- is not exactly one fenced block (`json` or no language) holding a non-empty JSON object;
+- holds any other key (a `howToFix` wrapper included);
+- changes a field no problem is about (a problem with `apply` is about `applyAction` and `rollback`
+  too, one with `howToFix` as a whole about every field). A field repeated as it is changes nothing;
+- gives a script that is not a non-empty string of at most 16384 characters, or an `applyAction`
+  that the parser would leave out;
+- changes `apply`, and leaves out the `applyAction` (an object or `null`) or the `rollback` that the
+  report has; or changes `applyAction` to another object and leaves out `apply`. The field that stays
+  as it is is then repeated;
+- leaves the merged report without scripts that run.
+
+The writer checks that the fields come together, not that `applyAction` makes the change `apply`
+makes: `apply` is a free script. When a patch changed `apply`, `missingContext` says that the scripts
+were corrected after the report was written.
+
+The whole report is also asked for when the patch call is answered with an HTTP error status. A router
+in front of the agent that holds every answer to `rca-answer.schema.json` may refuse a patch that way:
+each correction then costs one call more, and `config.correctionPatch: false` saves it. A patch call
+that fails in any other way (no answer in time, no connection) ends the correction.
+
 `howToFix.applyAction` is optional: apply as one Kubernetes API write, when it is one. The portal's
 Apply button sends it as the person who clicks, with their RBAC, then sets `spec.applied`.
 

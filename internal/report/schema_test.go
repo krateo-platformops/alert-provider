@@ -863,7 +863,8 @@ func propsOf(t *testing.T, doc map[string]any, path ...string) []string {
 
 func TestSchemaPropertiesAreTheFieldsTheSanitizerReads(t *testing.T) {
 	doc := schemaDoc(t)
-	pf := readsOf(t, "ParseFix", "data")
+	// ParseFix reads the block's fields itself (retrieval) and through blockFields (all the others).
+	pf, bf := readsOf(t, "ParseFix", "data"), readsOf(t, "blockFields", "data")
 	// ignoredByTheParser are the schema properties the sanitizer does not read: the prompt asks
 	// for them and the parser recomputes them.
 	ignored := []string{"step"}
@@ -872,8 +873,8 @@ func TestSchemaPropertiesAreTheFieldsTheSanitizerReads(t *testing.T) {
 		schema []string
 		reads  []string
 	}{
-		{"top level", propsOf(t, doc), union(sortedSet(pf.index))},
-		{"analyzedResources[]", propsOf(t, doc, "properties", "analyzedResources", "items"), sortedSet(pf.calls)},
+		{"top level", propsOf(t, doc), union(sortedSet(pf.index), sortedSet(bf.index))},
+		{"analyzedResources[]", propsOf(t, doc, "properties", "analyzedResources", "items"), union(sortedSet(pf.calls), sortedSet(bf.calls))},
 		{"sources[]", propsOf(t, doc, "properties", "sources", "items"),
 			union(sortedSet(readsOf(t, "sources", "").index), sortedSet(readsOf(t, "sources").calls))},
 		{"retrieval[]", propsOf(t, doc, "properties", "retrieval", "items"),
