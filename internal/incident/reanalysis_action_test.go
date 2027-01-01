@@ -237,7 +237,7 @@ func TestAReanalysisPromptSaysACheckGaveNoVerdict(t *testing.T) {
 	feedback := "verify: exit 2: jq: error (at <stdin>:136): Cannot index string with string \"spec\""
 	got := ReanalysisPrompt("BASE PROMPT"+report.Instructions, promptIncident(t, nil), feedback, CauseCheckNoVerdict)
 	want := "BASE PROMPT" +
-		"\n\n## This is a reanalysis\n\nA check of the previous analysis gave no verdict on its first run: it exited 2, " +
+		"\n\n## This is a reanalysis\n\nA check of the previous analysis gave no verdict on its first run (neither exit 0 nor exit 1), " +
 		"so the incident controller can never tell whether the problem holds or the fix worked. The previous analysis " +
 		"is below, with the exit code of that run. Write checks that run against this cluster and answer 0 or 1." +
 		" Diagnose again from the live cluster rather than restating it, and write scripts that run. " +

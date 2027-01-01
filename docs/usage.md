@@ -211,7 +211,7 @@ The retry line in the provider's log says why the call failed: `connection refus
 
 The assistants' log lines and incidents name the field and the rule, not the value: `rootCause.category (4 characters) is not one of ...`, `verify, line 2: a jq program of 31 characters does not parse (jq-syntax)`, `the API answered 422 Invalid: status.rootCause.category FieldValueNotSupported`. The script itself, with the parser's message, goes only to the assistant that corrects it. A correction patch that is not used is logged the same way: `[a2a] NS/NAME: correction patch not used (applyAction: not given although apply changes); asking for the whole report`. A patch call that fails is logged by its class: `[a2a] NS/NAME: correction patch call failed (HTTP status 422); asking for the whole report`.
 
-The prompt for a new analysis names the checks' results: the script, its exit code and since when. What a check printed is not in it, nor in `status.reanalysis`.
+The prompt for a new analysis names the checks' results: the script, its exit code and since when. When the request names a listed reason code, the prompt also holds the provider's sentence for it. What a check printed is not in it, nor in `status.reanalysis`.
 
 Raise the value when the model is slow (a CPU-only model can take longer than 30 minutes). `"0"` removes the bound: an agent that never answers then keeps its incident `Analyzing`, holding a slot, until the provider restarts. Quote it in a values file, or pass `--set-string config.analysisTimeout=0`.
 

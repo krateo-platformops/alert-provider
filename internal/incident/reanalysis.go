@@ -187,7 +187,7 @@ func withCondition(conds any, c map[string]any) []any {
 
 // A reanalysis request's cause: a person (the portal's Re-run analysis; also when absent), or
 // incident-provider: when the cluster stops serving what the applyAction targets
-// (ApplyActionStale), or when a check's first run gave no verdict (CheckNoVerdict: exit 2; the
+// (ApplyActionStale), or when a check's first run gave no verdict (CheckNoVerdict: not exit 0 or 1; the
 // request's feedback names the check).
 const (
 	CausePerson           = "Person"
@@ -237,20 +237,29 @@ func ReanalysisPrompt(original string, incident map[string]any, feedback, cause 
 			"serves. Re-resolve the fix against the served version. The previous analysis is below.")
 		feedbackTitle = "Why the analysis is requested again:"
 	case CauseCheckNoVerdict:
-		b.WriteString("A check of the previous analysis gave no verdict on its first run: it exited 2, so the incident " +
+		b.WriteString("A check of the previous analysis gave no verdict on its first run (neither exit 0 nor exit 1), so the incident " +
 			"controller can never tell whether the problem holds or the fix worked. The previous analysis is below, " +
 			"with the exit code of that run. Write checks that run against this cluster and answer 0 or 1.")
 		feedbackTitle = "Why the analysis is requested again:"
 	default:
 		b.WriteString("A person asked for a new analysis of this incident. The previous one is below; it may be wrong.")
 	}
-	b.WriteString(" Diagnose again from the live cluster rather than restating it, and write scripts that run. " +
-		"A script whose last run gave no verdict (an exit other than 0 or 1) is broken: run its reads yourself to see why.")
+	reason := ""
 	if cause == CauseCheckNoVerdict {
 		feedback = checkResults(feedback)
+		_, reason = noVerdictReason(feedback)
+	}
+	b.WriteString(" Diagnose again from the live cluster rather than restating it, and write scripts that run. ")
+	if reason == "" {
+		b.WriteString("A script whose last run gave no verdict (an exit other than 0 or 1) is broken: run its reads yourself to see why.")
+	} else {
+		b.WriteString("Why the check gave no verdict is said below; run its reads yourself before you change it.")
 	}
 	if feedback != "" {
 		b.WriteString("\n\n" + feedbackTitle + "\n\n```text\n" + feedback + "\n```")
+	}
+	if reason != "" {
+		b.WriteString("\n\nWhy the check gave no verdict: " + reason + ".")
 	}
 	if rc, _ := st["rootCause"].(map[string]any); str(rc, "statement") != "" {
 		b.WriteString("\n\nPrevious root cause: " + str(rc, "statement"))
@@ -329,12 +338,45 @@ func condition(st map[string]any, t string) (map[string]any, bool) {
 // follows is what the check printed.
 var checkResult = regexp.MustCompile(`(?m)^(precondition|verify): exit [0-9]{1,3}\b`)
 
+// noVerdictReasons are the reason codes a CheckNoVerdict request may name, each with the sentence a new
+// analysis reads for it. Only a code listed here is kept; the sentence is ours, never the request's.
+var noVerdictReasons = map[string]string{
+	"check-not-prepared": "the check could not be prepared in its pod; the script did not run, " +
+		"so the script itself is not proven wrong",
+	"api-server-no-answer": "the API server did not answer before the script ran; the script did not run, " +
+		"so the script itself is not proven wrong",
+	"call-not-answered": "a kubectl call of the script got no answer from the cluster " +
+		"(connection error, refusal, or a kind that isn't served)",
+	"cluster-not-asked":    "the script asked the cluster nothing",
+	"pod-logs-not-allowed": "the script may not read pods' logs in that namespace",
+}
+
+// checkReason is a check's line naming a reason: the code in brackets right after the exit code, then a
+// colon or the end of the line.
+var checkReason = regexp.MustCompile(`^(?:precondition|verify): exit [0-9]{1,3} \(reason: ([a-z-]+)\)(?::|$)`)
+
+// noVerdictReason is the listed reason code of a CheckNoVerdict request's feedback and its sentence,
+// both "" when there is none. Only the first line is read: later lines can be what the check printed.
+func noVerdictReason(feedback string) (code, sentence string) {
+	line, _, _ := strings.Cut(feedback, "\n")
+	m := checkReason.FindStringSubmatch(line)
+	if m == nil || noVerdictReasons[m[1]] == "" {
+		return "", ""
+	}
+	return m[1], noVerdictReasons[m[1]]
+}
+
 // checkResults is a CheckNoVerdict request's feedback without what the checks printed: each check and
-// its exit code, "" when it names none.
+// its exit code, with the first line's listed reason code (noVerdictReason); "" when it names none.
+// Its own result passes through it unchanged, so the status keeps what a rerun needs.
 func checkResults(feedback string) string {
 	var out []string
 	for _, r := range checkResult.FindAllString(feedback, -1) {
 		out = appendNew(out, r)
+	}
+	// A reason is read only from a first line that is a check's, so it belongs to out[0].
+	if code, _ := noVerdictReason(feedback); code != "" {
+		out[0] += " (reason: " + code + ")"
 	}
 	return strings.Join(out, "\n")
 }

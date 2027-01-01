@@ -607,14 +607,31 @@ request, and:
 
 1. clears the analysis, `howToFix`, `lastChecks`, `verifyingSince` and the `Reproduced`
    condition, records the request in `status.reanalysis` (`at`, `feedback`, `count`, `cause`; of a
-   `CheckNoVerdict` request's feedback, the check and its exit code) and sets `Analyzing`, in one status write conditioned on the incident's resourceVersion;
+   `CheckNoVerdict` request's feedback, the check, its exit code and a listed reason code) and sets `Analyzing`, in one status write conditioned on the incident's resourceVersion;
 2. removes `spec.reanalysis`, only after step 1 landed: incident-provider files an
    `ApplyActionStale` request only while no consumed request covers the stale episode, judged by
    `status.reanalysis.at`, so removing the request first could have it filed again;
 3. runs the RCA on a thread of its own (`<name>#reanalysis-<count>`), with the original prompt
    plus the previous root cause or error, each previous script with the exit code of its last
    run (not what the run printed), the previous applyAction, and the feedback (of a `CheckNoVerdict`
-   request, the check and its exit code); then writes it as in step 7 above.
+   request, the check, its exit code and a listed reason code); then writes it as in step 7 above.
+
+A `CheckNoVerdict` request may name why there was no verdict, as in
+`verify: exit 70 (reason: pod-logs-not-allowed): ...`. Only these codes are kept, and each adds a
+fixed sentence after the feedback, `Why the check gave no verdict: <sentence>.`:
+
+| Code | Sentence |
+|---|---|
+| `check-not-prepared` | the check could not be prepared in its pod; the script did not run, so the script itself is not proven wrong |
+| `api-server-no-answer` | the API server did not answer before the script ran; the script did not run, so the script itself is not proven wrong |
+| `call-not-answered` | a kubectl call of the script got no answer from the cluster (connection error, refusal, or a kind that isn't served) |
+| `cluster-not-asked` | the script asked the cluster nothing |
+| `pod-logs-not-allowed` | the script may not read pods' logs in that namespace |
+
+With a reason the prompt no longer calls the script broken: it asks to run the script's reads before
+changing it. The code is read from the feedback's first line only, right after the exit code and before a colon or
+the end of the line. Any other code, place or form is dropped and the exit code stays. The other text
+of the request reaches neither the prompt nor the status.
 
 After the previous scripts, a previous `howToFix.applyAction` is its own section, titled exactly
 `Previous applyAction:`, with a ```` ```json ```` block of one line: `verb`, `apiVersion`,
