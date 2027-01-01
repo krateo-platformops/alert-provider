@@ -147,15 +147,23 @@ any answer. It is not used, and the whole report is asked for once, when it:
 
 - is not exactly one fenced block (`json` or no language) holding a non-empty JSON object;
 - holds any other key (a `howToFix` wrapper included);
-- changes a field no problem is about (`applyAction` goes with `apply`; a problem with `howToFix` as
-  a whole is about every field). A field repeated as it is changes nothing;
+- changes a field no problem is about (a problem with `apply` is about `applyAction` and `rollback`
+  too, one with `howToFix` as a whole about every field). A field repeated as it is changes nothing;
 - gives a script that is not a non-empty string of at most 16384 characters, or an `applyAction`
   that the parser would leave out;
-- changes `apply`, the report has an `applyAction`, and the patch has none (an object or `null`);
+- changes `apply`, and leaves out the `applyAction` (an object or `null`) or the `rollback` that the
+  report has; or changes `applyAction` to another object and leaves out `apply`. The field that stays
+  as it is is then repeated;
 - leaves the merged report without scripts that run.
 
-A router in front of the agent that holds every answer to `rca-answer.schema.json` counts a patch as
-a failed answer.
+The writer checks that the fields come together, not that `applyAction` makes the change `apply`
+makes: `apply` is a free script. When a patch changed `apply`, `missingContext` says that the scripts
+were corrected after the report was written.
+
+The whole report is also asked for when the patch call is answered with an HTTP error status. A router
+in front of the agent that holds every answer to `rca-answer.schema.json` may refuse a patch that way:
+each correction then costs one call more, and `config.correctionPatch: false` saves it. A patch call
+that fails in any other way (no answer in time, no connection) ends the correction.
 
 `howToFix.applyAction` is optional: apply as one Kubernetes API write, when it is one. The portal's
 Apply button sends it as the person who clicks, with their RBAC, then sets `spec.applied`.

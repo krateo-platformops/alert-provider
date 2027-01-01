@@ -85,8 +85,9 @@ func PatchPrompt(problems []string) string {
 	b.WriteString("\n\nDo not write the report again. Answer with exactly ONE fenced ```json block holding only the howToFix " +
 		"fields you change, each under its own name: \"precondition\", \"apply\", \"verify\", \"rollback\" (each the whole " +
 		"corrected script as one string) or \"applyAction\" (the whole object, or null to remove it). When you change apply, " +
-		"give applyAction too, so both make the same change. This block is not a report: put no other key in it. Leave out " +
-		"every field that stays as it is; the rest of your report is kept as it is. The rules you were given for these " +
+		"give applyAction and rollback too, and when you change applyAction, give apply too, also where one of them stays as " +
+		"it is: apply and applyAction make the same change, and rollback undoes it. This block is not a report: put no other " +
+		"key in it. Leave out every other field that stays as it is; the rest of your report is kept as it is. The rules you were given for these " +
 		"scripts still hold. Precondition and verify test the root-cause object; they read the Alert CR " +
 		"(alerts.observability.krateo.io) only when it is the root cause, and then guarded: --ignore-not-found into a " +
 		"variable, and `[[ -n $v ]] || exit 0` on the next line. Name core kinds by their plural alone (nodes, pods), never " +

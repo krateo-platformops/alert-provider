@@ -27,6 +27,7 @@ import (
 	"github.com/krateo-platformops/provider-runtime/pkg/logging"
 
 	"github.com/krateo-platformops/alert-provider/internal/compare"
+	"github.com/krateo-platformops/alert-provider/internal/httpx"
 	"github.com/krateo-platformops/alert-provider/internal/pyfmt"
 	"github.com/krateo-platformops/alert-provider/internal/report"
 	"github.com/krateo-platformops/alert-provider/internal/scriptcheck"
@@ -76,7 +77,9 @@ const (
 	AnnotationRecoveries = "observability.krateo.io/analysis-recoveries"
 	maxRecoveries        = 1
 	// correctionTurns is how many times an answer without scripts that can run goes back to the
-	// agent, in the same kagent thread, with what is wrong with it.
+	// agent, in the same kagent thread, with what is wrong with it. With Config.CorrectionPatch one
+	// turn is up to two calls (see correction), so an analysis is at most 1 + AnalysisRetries + 2
+	// calls, each bounded by AnalysisTimeout.
 	correctionTurns = 1
 	// coverStampsPerWindow bounds the cover-time writes: an incident's cover time is rewritten only
 	// once it is older than CoverWindow/coverStampsPerWindow, so an alert that fires every pass
@@ -183,7 +186,7 @@ type Config struct {
 	// incident stays Analyzing meanwhile.
 	AnalysisRetries    int
 	AnalysisRetryDelay time.Duration
-	// AnalysisTimeout bounds ONE analysis call (each attempt, each correction turn), not the retry
+	// AnalysisTimeout bounds ONE analysis call (each attempt, each correction call), not the retry
 	// loop. A call it cuts is a transient failure ("timed out after <d>"). 0 sets no bound.
 	AnalysisTimeout time.Duration
 	// CorrectionPatch asks a correction for the changed howToFix fields alone and merges them into
@@ -1488,8 +1491,7 @@ func (w *Writer) RunAnalysis(ctx context.Context, ns, name, prompt, key string) 
 	if r.transient != "" {
 		span.SetStatus(codes.Error, r.transient) // e.g. "connection refused"; the A2A client span has the error
 	}
-	turns := 0
-	for ; turns < correctionTurns && !r.unconfined && r.transient == "" && len(r.correct) > 0; turns++ {
+	for turns := 0; turns < correctionTurns && !r.unconfined && r.transient == "" && len(r.correct) > 0; turns++ {
 		r = w.correction(ctx, ns, name, r)
 		if r.unconfined {
 			break
@@ -1505,7 +1507,7 @@ func (w *Writer) RunAnalysis(ctx context.Context, ns, name, prompt, key string) 
 		log.Info(fmt.Sprintf("[incident] %s/%s: analysis discarded, it could not be confined to %s", ns, name, ns))
 		return
 	}
-	span.SetAttributes(attrCorrections.Int(turns))
+	span.SetAttributes(attrCorrections.Int(r.corrections))
 	r.st["completedAt"] = pyfmt.Isoformat(w.now())
 	if r.st["howToFix"] == nil {
 		closed, err := w.giveUp(ctx, ns, name, r.st, r.transient != "")
@@ -1560,6 +1562,8 @@ type result struct {
 	raw   string
 	asked []string
 	rules []string
+	// corrections is how many correction calls were made for it.
+	corrections int
 	// unconfined says the agent did not confine a tenant's analysis: nothing of it is kept.
 	unconfined bool
 }
@@ -1605,28 +1609,35 @@ func (w *Writer) analysis(ctx context.Context, ns, name, prompt, contextID strin
 // With Config.CorrectionPatch it asks first for the changed howToFix fields alone (PatchPrompt),
 // merged into the first answer (report.Patch) and checked as any answer. A patch that cannot be
 // merged, or whose result has no scripts that run, is followed once by the request for the whole
-// report. A call that fails is not followed by another. Each call has its own slot and timeout.
+// report. So is a patch call answered with an HTTP error status: a router in front of the agent may
+// refuse a patch and pass a report. Any other failed call (no answer in time, no connection, a
+// shutdown) is not followed by another. It is two calls at most, each with its own slot and timeout.
 func (w *Writer) correction(ctx context.Context, ns, name string, first result) result {
 	log := logging.WithContext(w.log, ctx)
 	log.Info(fmt.Sprintf("[a2a] %s/%s: no scripts that can run (%d problems); asking for a correction", ns, name, len(first.correct)))
 	// The corrected report describes the same investigation: the earlier turns' reads count too.
 	reads := append([]report.ToolResult{}, first.ledger...)
-	// turn is one correction call; done is the result when it ends the correction.
-	turn := func(prompt, what string) (raw string, done *result) {
+	calls := 0
+	// turn is one correction call.
+	turn := func(prompt, what string) (string, error) {
+		calls++
 		w.slots <- struct{}{}
 		raw, ledger, err := w.ask(ctx, ns, prompt, first.contextID)
 		<-w.slots
-		if errors.Is(err, ErrNotConfined) {
-			return "", &result{st: map[string]any{}, unconfined: true, contextID: first.contextID}
-		}
 		if err != nil {
-			// The class of the failure: its own text can carry the model service's answer.
-			r := notCorrected(first, Because("its call failed", err)+".")
-			return "", &r
+			return "", err
 		}
 		log.Info(fmt.Sprintf("[a2a] %s/%s: %s, %d chars, %d tool results", ns, name, what, pyfmt.Len(raw), len(ledger)))
 		reads = append(reads, ledger...)
 		return raw, nil
+	}
+	// failed is the result of a correction that ends with a failed call.
+	failed := func(err error) result {
+		if errors.Is(err, ErrNotConfined) {
+			return result{st: map[string]any{}, unconfined: true, contextID: first.contextID}
+		}
+		// The class of the failure: its own text can carry the model service's answer.
+		return notCorrected(first, calls, Because("its call failed", err)+".")
 	}
 	// accept is answer evaluated, and whether it has scripts: then it is the corrected result.
 	accept := func(answer string) (result, bool) {
@@ -1635,42 +1646,59 @@ func (w *Writer) correction(ctx context.Context, ns, name string, first result) 
 		if r.st["howToFix"] == nil {
 			return r, false
 		}
-		r.contextID, r.ledger = first.contextID, reads
+		r.contextID, r.ledger, r.corrections = first.contextID, reads, calls
 		return r, true
 	}
 	if w.cfg.CorrectionPatch && len(first.asked) > 0 && report.Patchable(first.raw) {
-		raw, done := turn(PatchPrompt(first.correct), "correction patch")
-		if done != nil {
-			return *done
+		raw, err := turn(PatchPrompt(first.correct), "correction patch")
+		switch {
+		case err != nil && (httpx.Code(err) == 0 || ctx.Err() != nil):
+			log.Info(fmt.Sprintf("[a2a] %s/%s: %s; not asking again", ns, name, Because("correction patch call failed", err)))
+			return failed(err)
+		case err != nil:
+			log.Info(fmt.Sprintf("[a2a] %s/%s: %s; asking for the whole report", ns, name, Because("correction patch call failed", err)))
+		default:
+			merged, changed, err := report.Patch(first.raw, raw, first.asked)
+			why := ""
+			if err != nil {
+				why = err.Error()
+			} else if r, ok := accept(merged); ok {
+				log.Info(fmt.Sprintf("[a2a] %s/%s: correction patch merged (changed: %s)", ns, name, strings.Join(changed, ", ")))
+				if slices.Contains(changed, "apply") {
+					r.st["missingContext"] = withGap(r.st["missingContext"], applyCorrected)
+				}
+				return r
+			} else if why = strings.Join(r.rules, "; "); why == "" {
+				why = "howToFix: none left"
+			}
+			log.Info(pyfmt.Cut(fmt.Sprintf("[a2a] %s/%s: correction patch not used (%s); asking for the whole report", ns, name, why), 2000))
 		}
-		merged, changed, err := report.Patch(first.raw, raw, first.asked)
-		why := ""
-		if err != nil {
-			why = err.Error()
-		} else if r, ok := accept(merged); ok {
-			log.Info(fmt.Sprintf("[a2a] %s/%s: correction patch merged (changed: %s)", ns, name, strings.Join(changed, ", ")))
-			return r
-		} else if why = strings.Join(r.rules, "; "); why == "" {
-			why = "howToFix: none left"
-		}
-		log.Info(pyfmt.Cut(fmt.Sprintf("[a2a] %s/%s: correction patch not used (%s); asking for the whole report", ns, name, why), 2000))
 	}
-	raw, done := turn(CorrectionPrompt(first.correct), "correction")
-	if done != nil {
-		return *done
+	raw, err := turn(CorrectionPrompt(first.correct), "correction")
+	if err != nil {
+		return failed(err)
 	}
 	r, ok := accept(raw)
 	if ok {
 		return r
 	}
-	return notCorrected(first, pyfmt.Str(r.st["error"]))
+	return notCorrected(first, calls, pyfmt.Str(r.st["error"]))
 }
 
-// notCorrected is first, closed to further corrections, its error saying why there was none.
-func notCorrected(first result, why string) result {
-	first.st["error"] = fmt.Sprintf("%s It was sent back once with these problems, and the correction gave none either: %s",
-		pyfmt.Str(first.st["error"]), why)
-	first.correct = nil
+// applyCorrected is the missingContext line of a report whose apply a patch changed: the prose is
+// the first answer's and may describe the earlier apply.
+const applyCorrected = "The fix scripts were corrected after the report was written: where the two differ, the scripts are what counts."
+
+// notCorrected is first after calls correction calls, closed to further ones, its error saying why
+// there was no correction.
+func notCorrected(first result, calls int, why string) result {
+	times := "once"
+	if calls > 1 {
+		times = "twice"
+	}
+	first.st["error"] = fmt.Sprintf("%s It was sent back %s with these problems, and the correction gave none either: %s",
+		pyfmt.Str(first.st["error"]), times, why)
+	first.correct, first.corrections = nil, calls
 	return first
 }
 
@@ -1765,11 +1793,12 @@ func unusable(problems []string) (asked, rules []string) {
 	return asked, rules
 }
 
-// asks is asked with script, and with applyAction when script is apply: the two make one change.
+// asks is asked with script, and with applyAction and rollback when script is apply: applyAction
+// makes the change apply makes, and rollback undoes it.
 func asks(asked []string, script string) []string {
 	asked = appendNew(asked, script)
 	if script == "apply" {
-		asked = appendNew(asked, "applyAction")
+		asked = appendNew(appendNew(asked, "applyAction"), "rollback")
 	}
 	return asked
 }

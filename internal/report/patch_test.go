@@ -13,6 +13,9 @@ const (
 	newApply  = "#!/usr/bin/env bash\n# pin chart 1.1.11\ntrue\n"
 	oldVerify = "#!/usr/bin/env bash\nexit 0\n"
 	newVerify = "#!/usr/bin/env bash\n# 0 fixed, 1 not fixed, 2 unknown\nexit 0\n"
+
+	oldRollback = "#!/usr/bin/env bash\n# back to chart 1.1.8\ntrue\n"
+	newRollback = "#!/usr/bin/env bash\n# back to chart 1.1.9\ntrue\n"
 )
 
 func action(name string) map[string]any {
@@ -34,6 +37,14 @@ func first(withAction bool) string {
 		"rootCause": map[string]any{"statement": "chart 1.1.9 is missing", "confidence": 0.8},
 		"howToFix":  fix,
 	}) + "\n\nAfterwards."
+}
+
+// firstWithRollback is an answer whose howToFix has a rollback and no applyAction.
+func firstWithRollback() string {
+	return "## Cause\n\n" + fenced(map[string]any{
+		"rootCause": map[string]any{"statement": "chart 1.1.9 is missing", "confidence": 0.8},
+		"howToFix":  map[string]any{"precondition": "exit 1\n", "apply": oldApply, "verify": oldVerify, "rollback": oldRollback},
+	})
 }
 
 func fixOf(t *testing.T, answer string) (string, map[string]any) {
@@ -97,6 +108,59 @@ func TestPatchChangesApplyWithItsAction(t *testing.T) {
 	}
 }
 
+// An applyAction changes together with apply, which may be repeated as it is; its removal needs no
+// apply.
+// MUTATION: refusing a repeated apply, or a removal, fails this; taking an applyAction alone fails
+// TestPatchRefusals.
+func TestPatchChangesAnActionWithItsApply(t *testing.T) {
+	asked := []string{"apply", "applyAction"}
+	merged, changed, err := Patch(first(true), fenced(map[string]any{"apply": oldApply, "applyAction": action("web-2")}), asked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(changed, []string{"applyAction"}) {
+		t.Errorf("changed %v", changed)
+	}
+	if _, fix := fixOf(t, merged); fix["apply"] != oldApply || fix["applyAction"].(map[string]any)["name"] != "web-2" {
+		t.Errorf("howToFix %v", fix)
+	}
+	for name, none := range map[string]any{"null": nil, "an empty object": map[string]any{}} {
+		merged, _, err = Patch(first(true), fenced(map[string]any{"applyAction": none}), asked)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if _, fix := fixOf(t, merged); fix["applyAction"] != nil || fix["apply"] != oldApply {
+			t.Errorf("%s: howToFix %v", name, fix)
+		}
+	}
+}
+
+// apply changes together with the rollback that undoes it, which may be repeated as it is.
+// MUTATION: refusing a repeated rollback, or asking for one the first answer has not, fails this.
+func TestPatchChangesApplyWithItsRollback(t *testing.T) {
+	asked := []string{"apply", "applyAction", "rollback"}
+	for name, c := range map[string]struct {
+		first    string
+		patch    map[string]any
+		rollback any
+	}{
+		"changed":              {firstWithRollback(), map[string]any{"apply": newApply, "rollback": newRollback}, newRollback},
+		"repeated":             {firstWithRollback(), map[string]any{"apply": newApply, "rollback": oldRollback}, oldRollback},
+		"none before or now":   {first(false), map[string]any{"apply": newApply}, nil},
+		"none before, one now": {first(false), map[string]any{"apply": newApply, "rollback": newRollback}, newRollback},
+	} {
+		t.Run(name, func(t *testing.T) {
+			merged, _, err := Patch(c.first, fenced(c.patch), asked)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, fix := fixOf(t, merged); fix["apply"] != newApply || fix["rollback"] != c.rollback {
+				t.Errorf("howToFix %v", fix)
+			}
+		})
+	}
+}
+
 // Every refusal names the field and the rule, and quotes no value.
 // MUTATION: removing any one check of Patch fails its case.
 func TestPatchRefusals(t *testing.T) {
@@ -109,6 +173,12 @@ func TestPatchRefusals(t *testing.T) {
 	}{
 		{"apply without its applyAction", first(true), fenced(map[string]any{"apply": newApply}), all,
 			PatchError{"applyAction", "not given although apply changes"}},
+		{"apply without its rollback", firstWithRollback(), fenced(map[string]any{"apply": newApply}), all,
+			PatchError{"rollback", "not given although apply changes"}},
+		{"an applyAction without its apply", first(true), fenced(map[string]any{"applyAction": action("web-2")}), all,
+			PatchError{"apply", "not given although applyAction changes"}},
+		{"a first applyAction without apply", first(false), fenced(map[string]any{"applyAction": action("web-2")}), all,
+			PatchError{"apply", "not given although applyAction changes"}},
 		{"a field not asked for", first(true), fenced(map[string]any{"verify": newVerify, "precondition": "exit 0 # " + secret}), []string{"verify"},
 			PatchError{"precondition", "changed, and no change to it was asked for"}},
 		{"an applyAction not asked for", first(true), fenced(map[string]any{"applyAction": nil}), []string{"verify"},

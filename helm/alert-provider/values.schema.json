@@ -193,7 +193,7 @@
         "correctionPatch": {
           "type": "boolean",
           "title": "Correct by patch",
-          "description": "An answer without scripts that can run is sent back once. True asks for the changed howToFix fields alone and merges them into the first report, and asks for the whole report when the patch cannot be used. False always asks for the whole report. A router in front of the agent that holds every answer to the report contract counts a patch as a failed answer.",
+          "description": "An answer without scripts that can run is sent back once. True asks for the changed howToFix fields alone and merges them into the first report, and asks for the whole report when the patch cannot be used. False always asks for the whole report. The whole report is also asked for when the patch call is answered with an HTTP error status, as by a router in front of the agent that holds every answer to the report contract; false saves that call. A patch call that gets no answer ends the correction, and the incident is closed as a failed analysis.",
           "default": true
         },
         "notEvaluatingAfter": {

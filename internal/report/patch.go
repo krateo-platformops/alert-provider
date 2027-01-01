@@ -29,9 +29,13 @@ func Patchable(first string) bool {
 
 // Patch is first, an agent's answer, with the howToFix fields of patch, the agent's next answer,
 // put into its structured block, and the names of the fields that differ. asked are the fields the
-// agent was asked to correct: any other may be repeated as it is, and not changed. An apply that
-// changes while there is an applyAction must come with one (or null, which removes it), so that the
-// two do not make different changes. The error is a *PatchError.
+// agent was asked to correct: any other may be repeated as it is, and not changed.
+//
+// apply, its applyAction and its rollback belong to one change, so a patch that changes one says
+// what the others are, be it the same again: an apply that changes comes with the applyAction (or
+// null, which removes it) and the rollback, where the first answer has them, and an applyAction that
+// changes comes with the apply. Whether the two then make the same change is not checked: apply is
+// a free script. The error is a *PatchError.
 func Patch(first, patch string, asked []string) (string, []string, error) {
 	text := pyfmt.Strip(first)
 	c, ok := reportBlock(text)
@@ -100,8 +104,21 @@ func Patch(first, patch string, asked []string) (string, []string, error) {
 			fix[k] = value
 		}
 	}
-	if _, given := fields[howToFixAction]; !given && slices.Contains(changed, "apply") && actionJSON(old[howToFixAction]) != nil {
-		return "", nil, &PatchError{howToFixAction, "not given although apply changes"}
+	if slices.Contains(changed, "apply") {
+		if _, given := fields[howToFixAction]; !given && actionJSON(old[howToFixAction]) != nil {
+			return "", nil, &PatchError{howToFixAction, "not given although apply changes"}
+		}
+		if _, given := fields[howToFixRollback]; !given {
+			if _, why := script(old[howToFixRollback]); why == "" {
+				return "", nil, &PatchError{howToFixRollback, "not given although apply changes"}
+			}
+		}
+	}
+	// A removed applyAction leaves nothing that could differ from apply.
+	if slices.Contains(changed, howToFixAction) && actionJSON(fix[howToFixAction]) != nil {
+		if _, given := fields["apply"]; !given {
+			return "", nil, &PatchError{"apply", "not given although applyAction changes"}
+		}
 	}
 	data := map[string]any{}
 	for k, v := range c.data {

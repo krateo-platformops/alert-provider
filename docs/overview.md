@@ -397,11 +397,16 @@ state but `Resolved` and `Closed`. For each firing, the incident writer (`intern
 - With `config.correctionPatch` (default `true`) the agent is asked for the `howToFix` fields it
   changes, not for the report again, and they are merged into the first report; its prose stays.
   The patch is taken whole or not at all. It is not used when it is not one fenced `json` object,
-  holds another key, changes a field that no problem is about, changes `apply` without saying what
-  the `applyAction` beside it becomes, or when the merged report still has no scripts that run.
-  Then the whole report is asked for, once, and the log line names the field and the rule, not the
-  value. A first answer without a report is asked for the whole report at once. Each of the two
-  calls is bounded by `config.analysisTimeout`; a call that fails is not followed by another.
+  holds another key, changes a field that no problem is about, changes `apply` without the
+  `applyAction` and `rollback` beside it, changes `applyAction` without `apply`, or when the merged
+  report still has no scripts that run. Then the whole report is asked for, once, and the log line
+  names the field and the rule, not the value. The same happens when the patch call is answered with
+  an HTTP error status; a patch call that gets no answer is not followed by another. A first answer
+  without a report is asked for the whole report at once.
+- One analysis is at most 1 + `config.analysisRetries` + 2 calls (5 by default; 4 without the
+  patch): the first, its retries, the patch and the whole report. Each is bounded by
+  `config.analysisTimeout`. With the defaults that is at most 150 minutes of calls and 6 minutes of
+  waits between retries, and the time the calls wait for a slot comes on top.
 - An RCA that still fails, or still has no scripts that can run, is a failed analysis. The
   incident is closed, never left `Open` with nothing to check: one object patch sets
   `spec.closed: true` and the annotation `observability.krateo.io/closed-reason: analysis-failed`,
