@@ -89,7 +89,22 @@ type evidenceQuery struct {
 
 // evidence is the question for a.
 func (e *external) evidence(a *v1alpha1.Alert) *evidenceQuery {
-	return newEvidenceQuery(e.hdx, a, e.tileSource, e.sel)
+	q := newEvidenceQuery(e.hdx, a, e.tileSource, e.sel)
+	if !e.scope.forced(a.Namespace) {
+		return q
+	}
+	// The evidence of an Alert outside the platform namespaces is the rows or points of its own namespace. With a refused
+	// text there is none, so the incident stays open.
+	if a.IsMetric() {
+		q.sel.Where = e.scope.generated(a.Namespace, "")
+		return q
+	}
+	if where, why := e.scope.where(a.Namespace, a.Spec.EvidenceWhere); why == "" {
+		q.sel.Where = where
+	} else {
+		q.sel.Where = "1 = 0"
+	}
+	return q
 }
 
 // newEvidenceQuery builds the question for a, whose tile aggregates tile over source: a metric

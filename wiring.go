@@ -38,6 +38,10 @@ type controllerSet struct {
 	Windows bool
 	// Evaluating are the rules of the platform incident (NOT_EVALUATING_AFTER); After zero leaves only the condition.
 	Evaluating alert.EvaluatingOptions
+	// DeleteWait is how long a deleted Alert is kept while HyperDX does not delete its alert (DELETE_WAIT).
+	DeleteWait time.Duration
+	// PlatformNamespaces are further namespaces whose Alerts read the rows of every namespace (config.platformNamespaces).
+	PlatformNamespaces []string
 	// KindCheck is how often the watcher asks again for the kind while it is not served.
 	KindCheck time.Duration
 	Log       logging.Logger
@@ -70,14 +74,16 @@ func setupControllers(ctx context.Context, mgr ctrl.Manager, c controllerSet) er
 				Options: controllerOptions,
 				Timeout: 2 * time.Minute,
 			},
-			Namespace:     c.Namespace,
-			HyperDX:       c.HyperDX,
-			WebhookName:   c.WebhookName,
-			WebhookTarget: c.WebhookTarget,
-			Writer:        c.Writer,
-			FiringContext: ctx,
-			Windows:       c.Windows,
-			Evaluating:    c.Evaluating,
+			Namespace:          c.Namespace,
+			PlatformNamespaces: c.PlatformNamespaces,
+			HyperDX:            c.HyperDX,
+			WebhookName:        c.WebhookName,
+			WebhookTarget:      c.WebhookTarget,
+			Writer:             c.Writer,
+			FiringContext:      ctx,
+			Windows:            c.Windows,
+			Evaluating:         c.Evaluating,
+			DeleteWait:         c.DeleteWait,
 		}); err != nil {
 			return fmt.Errorf("cannot set up the Alert controller: %w", err)
 		}

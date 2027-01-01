@@ -17,11 +17,18 @@ config:
   # reanalysis runs. With a URL nobody answers, every firing instead opens an incident that fails
   # and closes.
   autopilotA2aUrl: http://incident-agent.krateo-system.svc:8080/
-  # kagent ModelConfig, in the release namespace, whose model judges which open incident of a
+  # kagent ModelConfig, in compareModelNamespace, whose model judges which open incident of a
   # firing alert covers the alert's current records (internal/compare): one chat-completions call per
   # firing, no agent. Provider OpenAI (its baseUrl; with apiKeyPassthrough the key is the service
   # JWT) or Gemini. A firing no open incident covers opens a new incident.
   compareModelConfig: gemini-flash
+  # The namespace of that ModelConfig and of the key Secret it names. Empty (default): the release
+  # namespace. The assistants can run in a namespace of their own; name it here then. This chart
+  # renders nothing there: the chart that brings the ModelConfig also brings the Role and RoleBinding
+  # that let the ServiceAccount krateo-alert-provider of this release `get` that one ModelConfig and
+  # that one Secret, by name. Install those first, then set this value, with the same ModelConfig
+  # name in both. compareModelSecretName has no effect then.
+  compareModelNamespace: ""
   # The Secret, in the release namespace, that holds the comparison ModelConfig's key (its
   # apiKeySecret): the one Secret the pod may read, by name (a Role rule with resourceNames, `get`
   # only). Empty (default) grants no Secret at all, which is right for a ModelConfig with
@@ -38,6 +45,10 @@ config:
   # needs about 60; an own model on a small machine takes about 180 for ten incidents. The service JWT
   # outlives it (a longer value only asks for a longer one).
   compareTimeoutSeconds: 60
+  # Namespaces, besides this release's, whose Alerts read the rows of every namespace (a platform chart installed
+  # elsewhere that alerts across namespaces). The Alerts of any other namespace read only the rows of
+  # their own namespace, and their where, value and evidenceWhere must be plain row expressions.
+  platformNamespaces: []
   # How long an open, analyzed incident keeps covering its alert's firings after it opened or last
   # covered one (a Go duration: 90m, 24h). Past it the incident is stale: no comparison weighs it,
   # so a firing it would have covered opens a new incident with a fresh RCA, which names it in the
@@ -90,6 +101,11 @@ config:
   # passes with most Alerts evaluated again. An Alert a declared maintenance window explains is not counted as failing.
   notEvaluatingAfter: 15m
   notEvaluatingMinAlerts: 3
+  # How long after its deletion an Alert is kept while HyperDX does not delete its alert (a Go duration). The deletion is
+  # tried again with pauses that grow to a minute; as soon as HyperDX answers, both are gone. After it the Alert is let go
+  # and the provider's log says so: "[reconciler] Alert NAME let go, HyperDX may keep its alert". While the release namespace
+  # itself is being deleted nothing waits. "0" lets an Alert go at the first failure.
+  deleteWait: 1h
   # Intra-service auth (Option A). Base URL of the authn service. When set, the handler exchanges its
   # projected SA token (audience "authn") at <authnUrl>/serviceaccount/login for a Krateo JWT and
   # presents it on the A2A calls (the RCA and the comparisons), so the gated agents accept them; a

@@ -116,6 +116,9 @@ type Alert struct {
 	Namespace string
 	// HumanAnalysis is the Alert's LabelAnalysis saying AnalysisHuman.
 	HumanAnalysis bool
+	// RecordsAreContext is the Alert's declaration that the rows its condition matches are not the fault's own
+	// (v1alpha1.AnnotationRecords): they are not compared, and say nothing about what the incident is about.
+	RecordsAreContext bool
 	// Severity is the Alert's spec.severity ("" when it has none): copied once onto an incident
 	// this firing opens, never onto one it only joins.
 	Severity string
@@ -620,6 +623,15 @@ func (w *Writer) pick(ctx context.Context, alert Alert, ns string, items []map[s
 		}
 		return nil, nil, nil
 	}
+	if alert.RecordsAreContext {
+		// The rows do not tell one fault from another: the newest open incident that is analyzed and not stale, or whose
+		// analysis runs or failed within the hold, takes the firing. Without one, the rules below go on as for any alert.
+		for _, i := range open {
+			if (compare.Comparable(i) && !w.stale(i, at)) || (!compare.Comparable(i) && holdsFirings(i, at, w.cfg.FailedAnalysisHold)) {
+				return i, nil, nil
+			}
+		}
+	}
 	var noVerdict error
 	var candidates []map[string]any
 	var stale []string
@@ -821,7 +833,7 @@ func (w *Writer) addWorkloads(ctx context.Context, ns string, incident map[strin
 		return
 	}
 	name := str(metadata(incident), "name")
-	text := compare.AddWorkloads(compare.WorkloadsOfIncident(incident), ws)
+	text := compare.AddWorkloads(incident, ws)
 	if err := w.kube.Patch(ctx, ns, name, map[string]any{"metadata": map[string]any{
 		"annotations": map[string]any{compare.AnnotationWorkloads: text}}}); err != nil {
 		logging.WithContext(w.log, ctx).Info(fmt.Sprintf("[incident] %s/%s: workloads not recorded (%s)", ns, name, err))
@@ -978,12 +990,12 @@ func (w *Writer) openOrCover(ctx context.Context, ns string, alert Alert, prompt
 	if digest != "" {
 		ann[AnnotationAlertRule] = digest
 	}
-	if alert.group == nil && rows != nil && !w.noModel(alert) {
+	if alert.group == nil && rows != nil && !w.noModel(alert) && !alert.RecordsAreContext {
 		// What the incident is about, for the next comparison; the records unreadable now leave it unstated, which holds
 		// nothing against a later firing.
 		if r, err := rows(); err == nil {
-			if ws := w.ownWorkloads(ns, compare.WorkloadsOf(r, "", compare.MaxWorkloads*4)); len(ws) > 0 {
-				ann[compare.AnnotationWorkloads] = compare.FormatWorkloads(ws[:min(len(ws), compare.MaxWorkloads)])
+			if ws := w.ownWorkloads(ns, compare.WorkloadsOf(r, "", len(r))); len(ws) > 0 {
+				ann[compare.AnnotationWorkloads] = compare.FormatWorkloads(ws, 0)
 			}
 		}
 	}

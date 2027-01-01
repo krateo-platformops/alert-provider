@@ -48,12 +48,17 @@ func (l *Logs) Write(p []byte) (int, error) {
 	return l.buf.Write(p)
 }
 
+// Raw is everything written so far, every field of every record.
+func (l *Logs) Raw() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.String()
+}
+
 // Lines are the records written so far.
 func (l *Logs) Lines() []Line {
 	l.t.Helper()
-	l.mu.Lock()
-	raw := l.buf.String()
-	l.mu.Unlock()
+	raw := l.Raw()
 	var out []Line
 	sc := bufio.NewScanner(strings.NewReader(raw))
 	sc.Buffer(make([]byte, 0, 64*1024), 1<<20)

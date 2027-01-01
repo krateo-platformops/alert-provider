@@ -15,6 +15,7 @@ import (
 
 	"github.com/krateo-platformops/provider-runtime/pkg/logging"
 
+	"github.com/krateo-platformops/alert-provider/internal/compare"
 	"github.com/krateo-platformops/alert-provider/internal/pyfmt"
 	"github.com/krateo-platformops/alert-provider/internal/report"
 	"github.com/krateo-platformops/alert-provider/internal/tracing"
@@ -157,7 +158,8 @@ func GroupText(g map[string]string, keys []string) string {
 func BuildAggregatedPrompt(alertName, rule, group, value, since, where, description, runbook string) string {
 	scope := "\n\nIt compares an aggregated value, not a count of rows, so there are no rows to start from: " + rule + "."
 	if where != "" {
-		scope += " The value is read from the log rows matching `" + where + "`."
+		text, note := compare.ShortWhere(where)
+		scope += " The value is read from the log rows matching `" + text + "`" + note + "."
 	}
 	if group != "" {
 		scope += " The group in ALERT is `" + group + "`"

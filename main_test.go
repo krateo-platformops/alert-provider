@@ -343,6 +343,41 @@ func TestTheAnalysisClientAsksForTheAnalysisTimeout(t *testing.T) {
 	}
 }
 
+// The comparison model's namespace is COMPARE_MODEL_NAMESPACE; unset, empty, blank or the release namespace it is the
+// release namespace, and the provider's own.
+func TestTheComparisonModelsNamespace(t *testing.T) {
+	made := func() string {
+		c := newComparer(nil, "krateo-system", time.Minute, nil)
+		return fmt.Sprintf("%s/%s elsewhere=%v timeout=%s", c.Namespace, c.ModelConfig, c.Elsewhere, c.Timeout)
+	}
+	own := "krateo-system/gemini-flash elsewhere=false timeout=1m0s"
+	if got := made(); got != own {
+		t.Errorf("unset: %s, want %s", got, own)
+	}
+	for in, want := range map[string]string{"": own, " ": own, "krateo-system": own,
+		"krateo-assistants": "krateo-assistants/gemini-flash elsewhere=true timeout=1m0s"} {
+		t.Setenv("COMPARE_MODEL_NAMESPACE", in)
+		if got := made(); got != want {
+			t.Errorf("%q: %s, want %s", in, got, want)
+		}
+	}
+}
+
+// run compares with what newComparer makes, and builds no Comparer of its own.
+func TestRunTakesTheComparerFromNewComparer(t *testing.T) {
+	raw, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(raw)
+	if n := strings.Count(src, "comparer := newComparer(mgr.GetAPIReader(), namespace, compareTimeout, compareJWT)"); n != 1 {
+		t.Errorf("run calls newComparer with the uncached reader and the release namespace %d times, want once", n)
+	}
+	if n := strings.Count(src, "incident.Comparer{"); n != 1 {
+		t.Errorf("%d Comparers are built in main.go, want the one of newComparer", n)
+	}
+}
+
 // run hands the analysis timeout from its Config to serviceAuth, not a constant.
 func TestRunBindsTheAnalysisClientToTheAnalysisTimeout(t *testing.T) {
 	fset := token.NewFileSet()

@@ -408,7 +408,8 @@ its namespace and bind the viewer role there, so the tenant reads only its own:
 kubectl create rolebinding krateo-alert-viewer -n team-a --clusterrole=krateo-alert-viewer --group=team-a
 ```
 
-Only the platform creates them: the tenant needs no write on Alerts. A tenant's Alert is pushed to
+Only the platform creates them: the tenant needs no write on Alerts. An Alert outside the platform namespace reads the rows of its own
+namespace, and its `where` is a plain row expression (see [Namespaces](overview.md#namespaces)). A tenant's Alert is pushed to
 HyperDX as `<namespace>/<name>` and mirrors its state (`status.state`, `status.phase`). A firing
 opens its Incident in the tenant's namespace, so the tenant reads it where it reads its Alerts
 (the incident-provider's `krateo-incident-viewer`, bound in the namespace). The analysis is

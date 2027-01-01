@@ -24,14 +24,19 @@ import (
 func BuildPrompt(alertName, alertState, where, description, runbook, source string) string {
 	scope := ""
 	if where != "" {
-		scope = "\n\nIt fired on " + compare.Records(source) + " matching `" + where + "`"
+		text, note := compare.ShortWhere(where)
+		scope = "\n\nIt fired on " + compare.Records(source) + " matching `" + text + "`" + note
 		if source == compare.Traces {
 			scope += " in the traces source (otel_traces)"
 		}
 		if description != "" {
 			scope += " — intent: " + description
 		}
-		scope += ". That query is your entry point, and the workload those rows name is what you diagnose."
+		entry := "That query is"
+		if note != "" {
+			entry = "The rows it matches are"
+		}
+		scope += ". " + entry + " your entry point, and the workload those rows name is what you diagnose."
 	}
 	return fmt.Sprintf("The HyperDX alert \"%s\" has fired (state %s) on this Krateo PlatformOps cluster.", alertName, alertState) +
 		scope + guidance(runbook) +

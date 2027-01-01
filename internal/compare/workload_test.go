@@ -1,6 +1,8 @@
 package compare
 
 import (
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -52,10 +54,10 @@ func TestWorkloadOfReadsEveryLabelForm(t *testing.T) {
 func TestWorkloadsOfKeepsTheOrderTheNamespaceAndTheBound(t *testing.T) {
 	rows := []Row{{Record: "service a in namespace x: e"}, {Record: "service b in namespace y: e"}, {Record: "service a in namespace x: f"},
 		{Record: "unlabelled"}, {Record: "service c in namespace x: e"}}
-	eq(t, "all", FormatWorkloads(WorkloadsOf(rows, "", 10)), "x/a,y/b,x/c")
-	eq(t, "x only", FormatWorkloads(WorkloadsOf(rows, "x", 10)), "x/a,x/c")
-	eq(t, "bounded", FormatWorkloads(WorkloadsOf(rows, "", 2)), "x/a,y/b")
-	eq(t, "round trip", FormatWorkloads(ParseWorkloads("x/a, y/b,bad,/z,w/")), "x/a,y/b")
+	eq(t, "all", FormatWorkloads(WorkloadsOf(rows, "", 10), 0), "x/a,y/b,x/c")
+	eq(t, "x only", FormatWorkloads(WorkloadsOf(rows, "x", 10), 0), "x/a,x/c")
+	eq(t, "bounded", FormatWorkloads(WorkloadsOf(rows, "", 2), 0), "x/a,y/b")
+	eq(t, "round trip", FormatWorkloads(ParseWorkloads("x/a, y/b,bad,/z,w/"), 0), "x/a,y/b")
 }
 
 func eq(t *testing.T, what string, got, want any) {
@@ -112,14 +114,14 @@ func TestASharedCauseFoundInTheRootCauseLetsAnotherWorkloadStand(t *testing.T) {
 	phrase := "database password in the shared credentials Secret was rotated"
 	d := Decide(Alert{}, inc, rows, Answer{Match: "i-1", SharedCause: phrase})
 	extra := d.Extra
-	if !d.Match || FormatWorkloads(extra) != "mobile/ledger" || d.Reason != ReasonSharedCause {
+	if !d.Match || FormatWorkloads(extra, 0) != "mobile/ledger" || d.Reason != ReasonSharedCause {
 		t.Fatalf("%+v", d)
 	}
 	// case and spacing do not matter
 	if d := Decide(Alert{}, inc, rows, Answer{Match: "i-1", SharedCause: "  The Database   password in the shared credentials secret was rotated "}); !d.Match {
 		t.Error("a quote that differs in case and spacing is refused")
 	}
-	eq(t, "added", AddWorkloads(WorkloadsOfIncident(inc), extra), "mobile/cart,mobile/ledger")
+	eq(t, "added", AddWorkloads(inc, extra), "mobile/cart,mobile/ledger")
 }
 
 // MUTATION: dropping the substring check, the length check or the name check fails the row of it.
@@ -149,15 +151,97 @@ func TestWithoutWorkloadsOrLabelsNothingIsJudged(t *testing.T) {
 	}
 }
 
-func TestAddWorkloadsIsBoundedAndDeduplicated(t *testing.T) {
-	var have, extra []Workload
-	for i := 0; i < MaxWorkloads; i++ {
-		have = append(have, Workload{"n", string(rune('a' + i))})
+func madeUpWorkloads(n int, name string) []Workload {
+	ws := make([]Workload, n)
+	for i := range ws {
+		ws[i] = Workload{"team", fmt.Sprintf("%s-%d", name, i)}
 	}
-	extra = append(extra, Workload{"n", "a"}, Workload{"n", "zz"})
-	got := ParseWorkloads(AddWorkloads(have, extra))
-	if len(got) != MaxWorkloads || got[0].Name != "a" {
-		t.Errorf("got %d: %v", len(got), got)
+	return ws
+}
+
+func annotated(text string) map[string]any {
+	inc := incidentAbout(dbCause)
+	inc["metadata"].(map[string]any)["annotations"] = map[string]any{AnnotationWorkloads: text}
+	return inc
+}
+
+// MUTATION: joining every workload in FormatWorkloads fails the rows with more than 20.
+func TestTheWorkloadsAreCutAtAWholeEntryAndSayHowManyMore(t *testing.T) {
+	long := strings.Repeat("n", 240)
+	for _, c := range []struct {
+		n     int
+		name  string
+		named int
+	}{{1, "w", 1}, {20, "w", 20}, {21, "w", 20}, {50, "w", 20}, {5000, "w", 20}, {1, long, 1}, {50, long, 7}, {5000, long, 7}} {
+		ws := madeUpWorkloads(c.n, c.name)
+		text := FormatWorkloads(ws, 0)
+		if len(text) > MaxWorkloadsText {
+			t.Errorf("%d workloads: %d bytes", c.n, len(text))
+		}
+		got := ParseWorkloads(text)
+		if !slices.Equal(got, ws[:c.named]) {
+			t.Errorf("%d workloads: %d named, want the first %d whole", c.n, len(got), c.named)
+		}
+		line := workloadsLine(got, moreOfIncident(annotated(text)))
+		if len(line) > MaxWorkloadsText+500 {
+			t.Errorf("%d workloads: the prompt's line has %d bytes", c.n, len(line))
+		}
+		marker := fmt.Sprintf("and %d more", c.n-c.named)
+		if cut := c.n > c.named; strings.HasSuffix(text, ","+marker) != cut || strings.HasSuffix(line, "; "+marker) != cut ||
+			strings.Contains(text, " more") != cut {
+			t.Errorf("%d workloads: want %q only when some are left out: ...%s", c.n, marker, text[max(0, len(text)-40):])
+		}
+	}
+	// A name that does not fit leaves room for the others.
+	eq(t, "one too long", FormatWorkloads([]Workload{{"x", strings.Repeat("n", 3000)}, {"x", "a"}}, 0), "x/a,and 1 more")
+	// An annotation someone made longer is bounded in the prompt too.
+	parts := make([]string, 5000)
+	for i, w := range madeUpWorkloads(5000, "w") {
+		parts[i] = w.String()
+	}
+	if p := Prompt(Alert{Name: "a", Where: "1=1"}, []map[string]any{annotated(strings.Join(parts, ","))}, nil); !strings.Contains(p, "; and 4980 more") ||
+		strings.Contains(p, "w-20 in namespace") {
+		t.Error("the prompt's line is not bounded")
+	}
+}
+
+func TestAddWorkloadsIsBoundedAndDeduplicated(t *testing.T) {
+	ws := madeUpWorkloads(MaxWorkloads+3, "w")
+	inc := annotated(FormatWorkloads(ws[:MaxWorkloads-1], 0))
+	eq(t, "known", AddWorkloads(inc, ws[:2]), FormatWorkloads(ws[:MaxWorkloads-1], 0))
+	full := AddWorkloads(inc, ws[2:])
+	eq(t, "full", full, FormatWorkloads(ws[:MaxWorkloads], 0)+",and 3 more")
+	// The same records again do not raise the number, and fewer do not lower it.
+	eq(t, "again", AddWorkloads(annotated(full), ws[2:]), full)
+	eq(t, "fewer", AddWorkloads(annotated(full), ws[MaxWorkloads:MaxWorkloads+1]), full)
+}
+
+// A workload on the list is known. One that is not on it is another workload only when the list is complete: a full list, or
+// one that leaves some out, cannot say so, and the answer stands.
+func TestOnlyACompleteListSaysThatAWorkloadIsAnotherOne(t *testing.T) {
+	long := strings.Repeat("n", 240)
+	for _, c := range []struct {
+		name     string
+		n        int
+		workload string
+		record   string
+		match    bool
+		reason   string
+	}{
+		{"complete, on it", MaxWorkloads - 1, "w", "w-3", true, ReasonSameWorkload},
+		{"complete, not on it", MaxWorkloads - 1, "w", "other", false, ReasonWorkloadsDiffer},
+		{"full, on it", MaxWorkloads, "w", "w-3", true, ReasonSameWorkload},
+		{"full, not on it", MaxWorkloads, "w", "other", true, ReasonListFull},
+		{"cut at the number, on it", 5000, "w", "w-3", true, ReasonSameWorkload},
+		{"cut at the number, not on it", 5000, "w", "other", true, ReasonListFull},
+		{"cut at the length, on it", 50, long, long + "-3", true, ReasonSameWorkload},
+		{"cut at the length, not on it", 50, long, "other", true, ReasonListFull},
+	} {
+		inc := annotated(FormatWorkloads(madeUpWorkloads(c.n, c.workload), 0))
+		d := Decide(Alert{}, inc, []Row{{Record: "service " + c.record + " in namespace team: boom"}}, Answer{Match: "inc"})
+		if d.Match != c.match || d.Reason != c.reason || len(d.Extra) != 0 {
+			t.Errorf("%s: %+v", c.name, d)
+		}
 	}
 }
 

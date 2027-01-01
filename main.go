@@ -178,7 +178,6 @@ func run(log logging.Logger) error {
 		NoAgent:               a2a.URL == "",
 		TenantTools:           envList("TENANT_ANALYSIS_TOOLS"),
 	}
-	compareModelConfig := getenv("COMPARE_MODEL_CONFIG", "gemini-flash")
 	compareTimeout := time.Duration(envInt("COMPARE_TIMEOUT", 60, 0)) * time.Second
 	var compareJWT func(context.Context) string
 	a2a.JWT, compareJWT = serviceAuth(jwt, writerConfig.AnalysisTimeout, compareTimeout)
@@ -209,8 +208,7 @@ func run(log logging.Logger) error {
 		return fmt.Errorf("cannot create controller manager: %w", err)
 	}
 
-	comparer := &incident.Comparer{Reader: mgr.GetAPIReader(), Namespace: namespace, ModelConfig: compareModelConfig,
-		Timeout: compareTimeout, JWT: compareJWT}
+	comparer := newComparer(mgr.GetAPIReader(), namespace, compareTimeout, compareJWT)
 	disc, err := discovery.NewDiscoveryClientForConfig(cfg)
 	if err != nil {
 		return fmt.Errorf("cannot create the discovery client: %w", err)
@@ -225,7 +223,8 @@ func run(log logging.Logger) error {
 
 	set := controllerSet{Namespace: namespace, Interval: interval, WebhookName: getenv("WEBHOOK_NAME", "krateo-alert-provider"),
 		WebhookTarget: getenv("WEBHOOK_TARGET_URL", "http://krateo-alert-provider.krateo-system.svc:8080/webhook"),
-		DefaultAlerts: getenv("DEFAULT_ALERTS_JSON", ""), Writer: writer, Windows: windows, KindCheck: interval, Log: log,
+		DefaultAlerts: getenv("DEFAULT_ALERTS_JSON", ""), PlatformNamespaces: strings.Split(getenv("PLATFORM_NAMESPACES", ""), ","), Writer: writer, Windows: windows, KindCheck: interval, Log: log,
+		DeleteWait: envDuration("DELETE_WAIT", "1h"),
 		Evaluating: alert.EvaluatingOptions{After: envDuration("NOT_EVALUATING_AFTER", "15m"), MinAlerts: envInt("NOT_EVALUATING_MIN_ALERTS", 3, 1),
 			Platform: &incident.Platform{Namespace: namespace, Kube: incident.NewKube(mgr.GetAPIReader(), mgr.GetClient()), Log: log}}}
 	reconcilerEnabled := strings.ToLower(getenv("RECONCILER_ENABLED", "true")) == "true"
@@ -242,15 +241,28 @@ func run(log logging.Logger) error {
 	if writerConfig.NoAgent {
 		rca = "none (no agent: one open incident per alert, for a person)"
 	}
-	log.Info(fmt.Sprintf("krateo-alert-provider listening on %s → RCA %s, compare ModelConfig %s/%s", addr, rca, namespace, compareModelConfig))
+	log.Info(fmt.Sprintf("krateo-alert-provider listening on %s → RCA %s, compare ModelConfig %s/%s", addr, rca, comparer.Namespace, comparer.ModelConfig))
 	return startProvider(ctx, mgr, set, addr, log)
+}
+
+// newComparer is the comparison model. Its ModelConfig, and the key Secret that one names, are in
+// COMPARE_MODEL_NAMESPACE, or in the release namespace when that is unset or empty. reader is the
+// uncached one: a Role with resourceNames grants get, never the list and watch a cache needs.
+func newComparer(reader client.Reader, release string, timeout time.Duration, jwt func(context.Context) string) *incident.Comparer {
+	ns := strings.TrimSpace(getenv("COMPARE_MODEL_NAMESPACE", ""))
+	if ns == "" {
+		ns = release
+	}
+	return &incident.Comparer{Reader: reader, Namespace: ns, Elsewhere: ns != release,
+		ModelConfig: getenv("COMPARE_MODEL_CONFIG", "gemini-flash"), Timeout: timeout, JWT: jwt}
 }
 
 // cacheOptions caches the Alerts, and the Metrics their metricRef names, in every namespace: a
 // tenant's Alerts live in its own namespace, where Kubernetes RBAC decides who reads them. So are
 // the Incidents' metadata (the reanalysis controller's watch): a tenant's Incidents open in its
-// namespace. All else (Secrets, the ModelConfig) is cached in the release namespace only, which
-// the namespaced Role covers; the chart's ClusterRoles grant the rest cluster-wide.
+// namespace. All else is cached in the release namespace only, which the namespaced Role covers (the
+// comparison's ModelConfig and its key Secret are read past the cache, see newComparer); the chart's
+// ClusterRoles grant the rest cluster-wide.
 //
 // The MaintenanceWindows, which are cluster-scoped, are cached when their CRD is served (windows).
 func cacheOptions(namespace string, incidentCRD, windows bool) cache.Options {
