@@ -209,7 +209,7 @@ An incident's root-cause analysis is one call to the analysis agent. `config.ana
 
 The retry line in the provider's log says why the call failed: `connection refused`, `DNS lookup failed`, `HTTP status <code>`, `timed out after <d>`, an empty answer, or an answer that was only the model's error. It never carries the prompt or the answer.
 
-The assistants' log lines and incidents name the field and the rule, not the value: `rootCause.category (4 characters) is not one of ...`, `verify, line 2: a jq program of 31 characters does not parse (jq-syntax)`, `the API answered 422 Invalid: status.rootCause.category FieldValueNotSupported`. The script itself, with the parser's message, goes only to the assistant that corrects it.
+The assistants' log lines and incidents name the field and the rule, not the value: `rootCause.category (4 characters) is not one of ...`, `verify, line 2: a jq program of 31 characters does not parse (jq-syntax)`, `the API answered 422 Invalid: status.rootCause.category FieldValueNotSupported`. The script itself, with the parser's message, goes only to the assistant that corrects it. A correction patch that is not used is logged the same way: `[a2a] NS/NAME: correction patch not used (applyAction: not given although apply changes); asking for the whole report`.
 
 The prompt for a new analysis names the checks' results: the script, its exit code and since when. What a check printed is not in it, nor in `status.reanalysis`.
 

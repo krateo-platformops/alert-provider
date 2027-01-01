@@ -137,6 +137,26 @@ empty result), and no kind carries a `.core` suffix (see
 the same way, after the answer went back to the agent once with the problems; a refused rollback is
 left out alone.
 
+### The correction patch
+
+With `config.correctionPatch` (default `true`) the answer to that correction is not a report but one
+fenced `json` object with the `howToFix` fields that change: `precondition`, `apply`, `verify`,
+`rollback` (each the whole script as one string), `applyAction` (the whole object, or `null` to
+remove it). The writer merges it into the first report's block and parses and checks the result as
+any answer. It is not used, and the whole report is asked for once, when it:
+
+- is not exactly one fenced block (`json` or no language) holding a non-empty JSON object;
+- holds any other key (a `howToFix` wrapper included);
+- changes a field no problem is about (`applyAction` goes with `apply`; a problem with `howToFix` as
+  a whole is about every field). A field repeated as it is changes nothing;
+- gives a script that is not a non-empty string of at most 16384 characters, or an `applyAction`
+  that the parser would leave out;
+- changes `apply`, the report has an `applyAction`, and the patch has none (an object or `null`);
+- leaves the merged report without scripts that run.
+
+A router in front of the agent that holds every answer to `rca-answer.schema.json` counts a patch as
+a failed answer.
+
 `howToFix.applyAction` is optional: apply as one Kubernetes API write, when it is one. The portal's
 Apply button sends it as the person who clicks, with their RBAC, then sets `spec.applied`.
 

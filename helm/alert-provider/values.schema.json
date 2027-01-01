@@ -190,6 +190,12 @@
           "description": "Go duration (e.g. 30m, 2h) that bounds one analysis call. A call past it is cancelled and is a transient failure (\"timed out after <d>\"), retried analysisRetries times; then the incident is closed as a failed analysis and the slot is freed. \"0\" disables the bound.",
           "default": "30m"
         },
+        "correctionPatch": {
+          "type": "boolean",
+          "title": "Correct by patch",
+          "description": "An answer without scripts that can run is sent back once. True asks for the changed howToFix fields alone and merges them into the first report, and asks for the whole report when the patch cannot be used. False always asks for the whole report. A router in front of the agent that holds every answer to the report contract counts a patch as a failed answer.",
+          "default": true
+        },
         "notEvaluatingAfter": {
           "type": "string",
           "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$",

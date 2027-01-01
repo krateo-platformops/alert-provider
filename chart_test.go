@@ -216,9 +216,9 @@ func TestTheRCAConcurrencyAndRetriesReachTheDeployment(t *testing.T) {
 		set  []string
 		want map[string]string
 	}{
-		{nil, map[string]string{"MAX_CONCURRENT_ANALYSES": "2", "ANALYSIS_RETRIES": "2", "ANALYSIS_RETRY_DELAY": "120", "ANALYSIS_TIMEOUT": "30m"}},
-		{[]string{"--set", "config.maxConcurrentAnalyses=4,config.analysisRetries=5,config.analysisRetryDelay=30", "--set-string", "config.analysisTimeout=0"},
-			map[string]string{"MAX_CONCURRENT_ANALYSES": "4", "ANALYSIS_RETRIES": "5", "ANALYSIS_RETRY_DELAY": "30", "ANALYSIS_TIMEOUT": "0"}},
+		{nil, map[string]string{"MAX_CONCURRENT_ANALYSES": "2", "ANALYSIS_RETRIES": "2", "ANALYSIS_RETRY_DELAY": "120", "ANALYSIS_TIMEOUT": "30m", "CORRECTION_PATCH": "true"}},
+		{[]string{"--set", "config.maxConcurrentAnalyses=4,config.analysisRetries=5,config.analysisRetryDelay=30,config.correctionPatch=false", "--set-string", "config.analysisTimeout=0"},
+			map[string]string{"MAX_CONCURRENT_ANALYSES": "4", "ANALYSIS_RETRIES": "5", "ANALYSIS_RETRY_DELAY": "30", "ANALYSIS_TIMEOUT": "0", "CORRECTION_PATCH": "false"}},
 	} {
 		dep, _ := render(t, c.set...)
 		got := map[string]string{}
@@ -344,6 +344,18 @@ func TestTheDelayOfAnAlertsOwnIncidentReachesTheDeployment(t *testing.T) {
 	}
 	if !strings.Contains(string(src), `AlertAfter: envDuration("ALERT_NOT_EVALUATING_AFTER", "30m")`) {
 		t.Error("main.go does not read ALERT_NOT_EVALUATING_AFTER")
+	}
+}
+
+// The switch of the correction patch reaches the process (the chart's value is checked beside the other RCA knobs).
+// MUTATION: reading another variable, or another default, fails this.
+func TestMainReadsTheCorrectionSwitch(t *testing.T) {
+	src, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(src), `getenv("CORRECTION_PATCH", "true") != "false"`) {
+		t.Error("main.go does not read CORRECTION_PATCH")
 	}
 }
 

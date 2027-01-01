@@ -186,6 +186,9 @@ type Config struct {
 	// AnalysisTimeout bounds ONE analysis call (each attempt, each correction turn), not the retry
 	// loop. A call it cuts is a transient failure ("timed out after <d>"). 0 sets no bound.
 	AnalysisTimeout time.Duration
+	// CorrectionPatch asks a correction for the changed howToFix fields alone and merges them into
+	// the first answer (see correction). False asks for the whole report again.
+	CorrectionPatch bool
 	// NoAgent says there is no analysis agent to call. Every alert is then handled as one a person
 	// analyses (AnalysisHuman): one open incident per alert takes its firings, no model is called,
 	// and no reanalysis runs. Its incidents do not carry LabelAnalysis, so once there is an agent
@@ -1450,7 +1453,7 @@ func (w *Writer) Fire(ctx context.Context, alert Alert, records Records) {
 //     the first and twice as long after each next one, each in a thread of its own.
 //   - An answer without scripts that can run (no structured block, an unusable howToFix, or scripts
 //     scriptcheck refuses) goes back to the agent correctionTurns times, in the same thread, with
-//     what is wrong with it.
+//     what is wrong with it (see correction).
 //   - An analysis with scripts is written in state Open, with error cleared. One without is closed
 //     as a failed analysis, with error saying why (see giveUp): never left Open with nothing to run.
 //
@@ -1552,6 +1555,11 @@ type result struct {
 	contextID string
 	ledger    []report.ToolResult
 	coerced   []string
+	// raw is the answer itself, which a correction patch is merged into; asked are the howToFix
+	// fields correct is about; rules are correct by field and rule, without a word of the answer.
+	raw   string
+	asked []string
+	rules []string
 	// unconfined says the agent did not confine a tenant's analysis: nothing of it is kept.
 	unconfined bool
 }
@@ -1587,36 +1595,79 @@ func (w *Writer) analysis(ctx context.Context, ns, name, prompt, contextID strin
 	log.Info(fmt.Sprintf("[a2a] %s/%s: %d chars, %d tool results", ns, name, pyfmt.Len(raw), len(ledger)))
 	r := w.evaluateIn(ctx, ns, raw, ledger)
 	logCoerced(log, ns, name, r)
-	r.contextID, r.ledger = contextID, ledger
+	r.raw, r.contextID, r.ledger = raw, contextID, ledger
 	return r
 }
 
 // correction sends first's problems back to the agent in first's thread, and is the corrected
 // answer when it has scripts. Otherwise first stands, its error saying the correction failed too.
+//
+// With Config.CorrectionPatch it asks first for the changed howToFix fields alone (PatchPrompt),
+// merged into the first answer (report.Patch) and checked as any answer. A patch that cannot be
+// merged, or whose result has no scripts that run, is followed once by the request for the whole
+// report. A call that fails is not followed by another. Each call has its own slot and timeout.
 func (w *Writer) correction(ctx context.Context, ns, name string, first result) result {
 	log := logging.WithContext(w.log, ctx)
 	log.Info(fmt.Sprintf("[a2a] %s/%s: no scripts that can run (%d problems); asking for a correction", ns, name, len(first.correct)))
-	w.slots <- struct{}{}
-	raw, ledger, err := w.ask(ctx, ns, CorrectionPrompt(first.correct), first.contextID)
-	<-w.slots
-	why := ""
-	if errors.Is(err, ErrNotConfined) {
-		return result{st: map[string]any{}, unconfined: true, contextID: first.contextID}
-	}
-	if err != nil {
-		// The class of the failure: its own text can carry the model service's answer.
-		why = Because("its call failed", err) + "."
-	} else {
-		log.Info(fmt.Sprintf("[a2a] %s/%s: correction, %d chars, %d tool results", ns, name, pyfmt.Len(raw), len(ledger)))
-		// The corrected block describes the same investigation: the first turn's reads count too.
-		r := w.evaluateIn(ctx, ns, raw, append(append([]report.ToolResult{}, first.ledger...), ledger...))
-		logCoerced(log, ns, name, r)
-		if r.st["howToFix"] != nil {
-			r.contextID, r.ledger = first.contextID, append(first.ledger, ledger...)
-			return r
+	// The corrected report describes the same investigation: the earlier turns' reads count too.
+	reads := append([]report.ToolResult{}, first.ledger...)
+	// turn is one correction call; done is the result when it ends the correction.
+	turn := func(prompt, what string) (raw string, done *result) {
+		w.slots <- struct{}{}
+		raw, ledger, err := w.ask(ctx, ns, prompt, first.contextID)
+		<-w.slots
+		if errors.Is(err, ErrNotConfined) {
+			return "", &result{st: map[string]any{}, unconfined: true, contextID: first.contextID}
 		}
-		why = pyfmt.Str(r.st["error"])
+		if err != nil {
+			// The class of the failure: its own text can carry the model service's answer.
+			r := notCorrected(first, Because("its call failed", err)+".")
+			return "", &r
+		}
+		log.Info(fmt.Sprintf("[a2a] %s/%s: %s, %d chars, %d tool results", ns, name, what, pyfmt.Len(raw), len(ledger)))
+		reads = append(reads, ledger...)
+		return raw, nil
 	}
+	// accept is answer evaluated, and whether it has scripts: then it is the corrected result.
+	accept := func(answer string) (result, bool) {
+		r := w.evaluateIn(ctx, ns, answer, reads)
+		logCoerced(log, ns, name, r)
+		if r.st["howToFix"] == nil {
+			return r, false
+		}
+		r.contextID, r.ledger = first.contextID, reads
+		return r, true
+	}
+	if w.cfg.CorrectionPatch && len(first.asked) > 0 && report.Patchable(first.raw) {
+		raw, done := turn(PatchPrompt(first.correct), "correction patch")
+		if done != nil {
+			return *done
+		}
+		merged, changed, err := report.Patch(first.raw, raw, first.asked)
+		why := ""
+		if err != nil {
+			why = err.Error()
+		} else if r, ok := accept(merged); ok {
+			log.Info(fmt.Sprintf("[a2a] %s/%s: correction patch merged (changed: %s)", ns, name, strings.Join(changed, ", ")))
+			return r
+		} else if why = strings.Join(r.rules, "; "); why == "" {
+			why = "howToFix: none left"
+		}
+		log.Info(pyfmt.Cut(fmt.Sprintf("[a2a] %s/%s: correction patch not used (%s); asking for the whole report", ns, name, why), 2000))
+	}
+	raw, done := turn(CorrectionPrompt(first.correct), "correction")
+	if done != nil {
+		return *done
+	}
+	r, ok := accept(raw)
+	if ok {
+		return r
+	}
+	return notCorrected(first, pyfmt.Str(r.st["error"]))
+}
+
+// notCorrected is first, closed to further corrections, its error saying why there was none.
+func notCorrected(first result, why string) result {
 	first.st["error"] = fmt.Sprintf("%s It was sent back once with these problems, and the correction gave none either: %s",
 		pyfmt.Str(first.st["error"]), why)
 	first.correct = nil
@@ -1684,7 +1735,43 @@ func parsed(prose string, v2 map[string]any, fixProblems []string, served *scrip
 	if len(fixProblems) == 1 && fixProblems[0] == report.FixNone {
 		return result{st: st}
 	}
-	return result{st: st, correct: []string{"howToFix is unusable: " + strings.Join(fixProblems, "; ") + "."}}
+	asked, rules := unusable(fixProblems)
+	return result{st: st, correct: []string{"howToFix is unusable: " + strings.Join(fixProblems, "; ") + "."},
+		asked: asked, rules: rules}
+}
+
+// unusable is what the parser's or the confinement's howToFix problems ask to have corrected, and
+// the problems by field and rule. A problem that names one script asks for that script; any other
+// ("not an object", outside the namespace) is about howToFix as a whole, so asks for every field.
+func unusable(problems []string) (asked, rules []string) {
+	whole := false
+	for _, p := range problems {
+		field, rule, _ := strings.Cut(p, " ")
+		switch {
+		case slices.Contains(scriptcheck.Scripts, field):
+			asked = asks(asked, field)
+			rules = append(rules, field+": "+rule)
+		case field == "howToFix": // report.Confine's line names a namespace: that stays out
+			whole = true
+			rules = append(rules, "howToFix: outside the incident's namespace")
+		default:
+			whole = true
+			rules = append(rules, "howToFix: "+p)
+		}
+	}
+	if whole {
+		return report.FixFields, rules
+	}
+	return asked, rules
+}
+
+// asks is asked with script, and with applyAction when script is apply: the two make one change.
+func asks(asked []string, script string) []string {
+	asked = appendNew(asked, script)
+	if script == "apply" {
+		asked = appendNew(asked, "applyAction")
+	}
+	return asked
 }
 
 // refuse applies scriptcheck's problems to an analysis with scripts: none, and it stands with
@@ -1695,8 +1782,9 @@ func parsed(prose string, v2 map[string]any, fixProblems []string, served *scrip
 // Only the correction quotes the script (Problem.String). error and missingContext name the script,
 // the line and the rule (Problem.Brief).
 func refuse(st, fix map[string]any, problems []scriptcheck.Problem) result {
-	var lines, all, others []string
+	var lines, all, others, asked []string
 	for _, p := range problems {
+		asked = asks(asked, p.Script)
 		lines = append(lines, p.String())
 		all = appendNew(all, p.Brief())
 		if p.Script != "rollback" {
@@ -1725,7 +1813,7 @@ func refuse(st, fix map[string]any, problems []scriptcheck.Problem) result {
 	st["error"] = pyfmt.Cut("The analysis returned scripts that cannot run ("+why+"), so the incident has no scripts to check or fix it.", 2000)
 	st["missingContext"] = withGap(st["missingContext"], pyfmt.Cut(
 		"No usable howToFix ("+why+"): the incident has no scripts to check or fix it.", 2000))
-	return result{st: st, correct: lines}
+	return result{st: st, correct: lines, asked: asked, rules: others}
 }
 
 // appendNew is l with s, unless it holds it.

@@ -175,6 +175,7 @@ func run(log logging.Logger) error {
 		AnalysisRetries:       envInt("ANALYSIS_RETRIES", 2, 0),
 		AnalysisRetryDelay:    time.Duration(envInt("ANALYSIS_RETRY_DELAY", 120, 1)) * time.Second,
 		AnalysisTimeout:       envDuration("ANALYSIS_TIMEOUT", "30m"),
+		CorrectionPatch:       getenv("CORRECTION_PATCH", "true") != "false",
 		NoAgent:               a2a.URL == "",
 		TenantTools:           envList("TENANT_ANALYSIS_TOOLS"),
 	}

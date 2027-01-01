@@ -644,31 +644,11 @@ func Parse(text string, ledger []ToolResult) (string, map[string]any) {
 // which rootCause values were coerced to fit the Incident CRD, for the writer's log.
 func ParseFix(text string, ledger []ToolResult) (string, map[string]any, []string, []string) {
 	text = pyfmt.Strip(text)
-	for _, c := range candidateBlocks(text) {
+	if c, ok := reportBlock(text); ok {
 		data := c.data
-		srcs := sources(data["sources"])
-		fix, fixProblems, fixNotes := howToFix(data["howToFix"])
-		v2 := map[string]any{}
-		set := func(k string, v any, ok bool) {
-			if ok {
-				v2[k] = v
-			}
-		}
-		ar := objList(data["analyzedResources"], "gvr", "name", "namespace", "whatWasRead")
-		set("analyzedResources", ar, len(ar) > 0)
-		set("sources", srcs, len(srcs) > 0)
-		mc := strList(data["missingContext"], 64)
-		set("missingContext", mc, len(mc) > 0)
-		as := strList(data["assumptions"], 64)
-		set("assumptions", as, len(as) > 0)
-		tr := trace(data["reasoningTrace"], len(srcs))
-		set("reasoningTrace", tr, len(tr) > 0)
-		rc, rcNotes := rootCause(data["rootCause"])
-		set("rootCause", rc, rc != nil)
-		set("howToFix", fix, fix != nil)
-		if len(v2) == 0 {
-			continue // a JSON block with the right keys but no usable content: keep looking
-		}
+		v2, fixProblems, fixNotes, rcNotes := blockFields(data)
+		mc, _ := v2["missingContext"].([]string)
+		rc, _ := v2["rootCause"].(map[string]any)
 		prose := pyfmt.Strip(text[:c.block.start] + text[c.block.end:])
 		if prose == "" { // the agent answered JSON only; keep the report readable
 			if stmt, _ := rc["statement"].(string); stmt != "" {
@@ -691,6 +671,43 @@ func ParseFix(text string, ledger []ToolResult) (string, map[string]any, []strin
 	// The fallback stays byte-identical: the writer tells an empty answer by an empty prose and no
 	// fields, and a banner here would make an empty A2A reply look like a result.
 	return text, map[string]any{}, nil, nil
+}
+
+// blockFields is one structured block as sanitized status fields, with the howToFix problems, the
+// notes about its optional parts and the rootCause values that were coerced.
+func blockFields(data map[string]any) (v2 map[string]any, fixProblems, fixNotes, rcNotes []string) {
+	srcs := sources(data["sources"])
+	fix, fixProblems, fixNotes := howToFix(data["howToFix"])
+	v2 = map[string]any{}
+	set := func(k string, v any, ok bool) {
+		if ok {
+			v2[k] = v
+		}
+	}
+	ar := objList(data["analyzedResources"], "gvr", "name", "namespace", "whatWasRead")
+	set("analyzedResources", ar, len(ar) > 0)
+	set("sources", srcs, len(srcs) > 0)
+	mc := strList(data["missingContext"], 64)
+	set("missingContext", mc, len(mc) > 0)
+	as := strList(data["assumptions"], 64)
+	set("assumptions", as, len(as) > 0)
+	tr := trace(data["reasoningTrace"], len(srcs))
+	set("reasoningTrace", tr, len(tr) > 0)
+	rc, rcNotes := rootCause(data["rootCause"])
+	set("rootCause", rc, rc != nil)
+	set("howToFix", fix, fix != nil)
+	return v2, fixProblems, fixNotes, rcNotes
+}
+
+// reportBlock is the block of the stripped answer text that ParseFix reads: the last candidate with
+// usable content (a JSON block with the right keys but none is passed over).
+func reportBlock(text string) (candidate, bool) {
+	for _, c := range candidateBlocks(text) {
+		if v2, _, _, _ := blockFields(c.data); len(v2) > 0 {
+			return c, true
+		}
+	}
+	return candidate{}, false
 }
 
 // eqStr is Python's a == b where both must be strings to be equal.

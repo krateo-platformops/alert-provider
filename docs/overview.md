@@ -394,6 +394,14 @@ state but `Resolved` and `Closed`. For each firing, the incident writer (`intern
   scripts the [script checks](#script-checks) refuse) goes back to the agent once, on the same
   kagent thread, with what is wrong with it, and the corrected answer is checked the same way. A
   `json` block without any `howToFix` is the agent's choice and is not sent back.
+- With `config.correctionPatch` (default `true`) the agent is asked for the `howToFix` fields it
+  changes, not for the report again, and they are merged into the first report; its prose stays.
+  The patch is taken whole or not at all. It is not used when it is not one fenced `json` object,
+  holds another key, changes a field that no problem is about, changes `apply` without saying what
+  the `applyAction` beside it becomes, or when the merged report still has no scripts that run.
+  Then the whole report is asked for, once, and the log line names the field and the rule, not the
+  value. A first answer without a report is asked for the whole report at once. Each of the two
+  calls is bounded by `config.analysisTimeout`; a call that fails is not followed by another.
 - An RCA that still fails, or still has no scripts that can run, is a failed analysis. The
   incident is closed, never left `Open` with nothing to check: one object patch sets
   `spec.closed: true` and the annotation `observability.krateo.io/closed-reason: analysis-failed`,
