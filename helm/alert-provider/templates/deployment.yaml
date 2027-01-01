@@ -326,6 +326,9 @@ spec:
               value: {{ .Values.config.notEvaluatingAfter | quote }}
             - name: NOT_EVALUATING_MIN_ALERTS
               value: {{ .Values.config.notEvaluatingMinAlerts | quote }}
+            # The incident of one Alert whose query keeps failing (a Go duration; "0" = condition only).
+            - name: ALERT_NOT_EVALUATING_AFTER
+              value: {{ .Values.config.alertNotEvaluatingAfter | quote }}
             # A Go duration: how long a deleted Alert is kept while HyperDX does not delete its alert.
             - name: DELETE_WAIT
               value: {{ .Values.config.deleteWait | quote }}

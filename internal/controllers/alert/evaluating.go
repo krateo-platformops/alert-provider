@@ -23,38 +23,74 @@ import (
 // HyperDX evaluates an Alert by querying ClickHouse. When the query fails it leaves the alert's state as it was and records
 // the failure on the alert (executionErrors: type, timestamp, message) and as an ERROR history row; the failed windows are
 // evaluated again when the database answers. So an Alert that reads OK during such an outage may not have been looked at.
+// Every evaluation that finishes replaces the whole list, with an empty one when nothing failed: a failure that still stands
+// in it, however old, says that none has finished since.
 // This file reads the type and the time of those errors, never the message (it quotes the database's text), and says it on
-// the Alert (condition Evaluating) and, when most Alerts say it for long enough, in one platform incident.
+// the Alert (condition Evaluating) and, when most Alerts say it for long enough, in one platform incident. An Alert whose query
+// keeps failing while most others are evaluated is reported on its own (unevaluated.go).
 
 // queryFailureTypes are the executionErrors types that mean a database query failed (HyperDX's AlertErrorType).
 var queryFailureTypes = map[string]bool{"QUERY_ERROR": true, "QUERY_TIMEOUT": true}
+
+// unfinishedTypes are the types of an evaluation that broke off for another reason: it left the alert's state as it was too.
+var unfinishedTypes = map[string]bool{"UNKNOWN": true, "INVALID_ALERT": true}
 
 // MinEvaluatingWindow is the shortest time an execution error counts as recent.
 const MinEvaluatingWindow = 5 * time.Minute
 
 // queryFailure reads the live HyperDX alert's executionErrors: the type of the newest query failure stamped within recent
-// of at, whether there is one, and whether the response carries the field at all (reported). An empty list and any other
+// of at, its time (zero when there is none), and whether the response carries the field at all (reported). An empty list and any other
 // error type (a failed webhook) are not a failure; a response without the field says nothing either way (an older HyperDX).
-func queryFailure(live map[string]any, at time.Time, recent time.Duration) (kind string, failing, reported bool) {
+// standing: there is no such failure, and the list holds one of another time (its type) or an evaluation that broke off (UNKNOWN or
+// INVALID_ALERT), so the Alert has not been evaluated since. A failed query goes before an evaluation that broke off.
+func queryFailure(live map[string]any, at time.Time, recent time.Duration) (kind string, last time.Time, reported bool, standing string) {
 	_, reported = live["executionErrors"]
 	list, _ := live["executionErrors"].([]any)
-	var newest time.Time
 	for _, v := range list {
 		e, _ := v.(map[string]any)
 		typ, _ := e["type"].(string)
 		ts, _ := e["timestamp"].(string)
+		if unfinishedTypes[typ] {
+			if standing == "" {
+				standing = typ
+			}
+			continue
+		}
 		if !queryFailureTypes[typ] {
 			continue
 		}
 		t, err := time.Parse(time.RFC3339Nano, ts)
 		if err != nil || at.Sub(t) > recent || t.After(at.Add(time.Minute)) {
+			standing = typ
 			continue
 		}
-		if t.After(newest) {
-			newest, kind = t, typ
+		if t.After(last) {
+			last, kind = t, typ
 		}
 	}
-	return kind, kind != "", reported
+	if kind != "" {
+		standing = ""
+	}
+	return kind, last, reported, standing
+}
+
+// readEvaluation reads what live, the HyperDX alert of a, says at the instant at about its evaluation, and writes the condition
+// Evaluating. An evaluation that has not finished since teaches nothing: the reading is empty. A failed query that still stands
+// makes the condition False whatever it was before, also after a pass that did not reach HyperDX; an evaluation that broke off
+// leaves a False one as it is.
+func readEvaluation(a *v1alpha1.Alert, live map[string]any, at time.Time) reading {
+	kind, last, reported, standing := queryFailure(live, at, recentWindow(a))
+	if queryFailureTypes[standing] {
+		setEvaluating(a, standing, reported, at)
+		return reading{}
+	}
+	if standing != "" {
+		if !notEvaluating(a) {
+			a.SetConditions(unfinishedCondition())
+		}
+		return reading{}
+	}
+	return reading{kind: kind, last: last, evaluated: kind == "" && reported, since: setEvaluating(a, kind, reported, at)}
 }
 
 // evaluatingCondition is the Evaluating condition for kind (the failure type, "" for none); reported is whether the response
@@ -75,10 +111,30 @@ func evaluatingCondition(kind string, reported bool) prv1.Condition {
 	return c
 }
 
+// setEvaluating writes the Evaluating condition of a pass at the instant at, and returns since when it reads False (at when it
+// does not). Its lastTransitionTime is when its status changed: a failure of the other type is the same outage of the Alert and
+// keeps the time, so the start is on the Alert and a restart of the provider does not lose it.
+func setEvaluating(a *v1alpha1.Alert, kind string, reported bool, at time.Time) time.Time {
+	c, before := evaluatingCondition(kind, reported), a.GetCondition(v1alpha1.TypeEvaluating)
+	c.LastTransitionTime = metav1.NewTime(at)
+	if c.Status == metav1.ConditionFalse && before.Status == metav1.ConditionFalse && !before.LastTransitionTime.IsZero() {
+		c.LastTransitionTime = before.LastTransitionTime
+		at = before.LastTransitionTime.Time
+	}
+	a.SetConditions(c)
+	return at
+}
+
 // unreachableCondition is the Evaluating condition of a pass that could not reach HyperDX: nothing is known of the evaluation.
 func unreachableCondition() prv1.Condition {
 	return prv1.Condition{Type: v1alpha1.TypeEvaluating, Status: metav1.ConditionUnknown, LastTransitionTime: metav1.Now(),
 		Reason: v1alpha1.ReasonHyperDXUnreachable, Message: "HyperDX did not answer this pass (network, timeout or a server error), so whether it evaluates the Alert is not known."}
+}
+
+// unfinishedCondition is the Evaluating condition of an Alert that did not read False and whose last evaluation broke off.
+func unfinishedCondition() prv1.Condition {
+	return prv1.Condition{Type: v1alpha1.TypeEvaluating, Status: metav1.ConditionUnknown, LastTransitionTime: metav1.Now(),
+		Reason: v1alpha1.ReasonNotFinished, Message: "HyperDX's last evaluation of this Alert did not finish, so its state is the one from before."}
 }
 
 // hyperdxUnreachable says err is HyperDX not answering: the network, a timeout, a dropped connection or a 5xx. A rate-limit
@@ -125,6 +181,10 @@ type EvaluatingOptions struct {
 	MinAlerts int
 	// Platform writes the incident; nil turns it off.
 	Platform *incident.Platform
+	// AlertAfter is how long the query of one Alert must keep failing before the Alert is reported on its own (at least
+	// MinEvaluatingWindow), and Alerts writes that incident. Zero, or nil, turns it off: the condition stays.
+	AlertAfter time.Duration
+	Alerts     *incident.NotEvaluated
 }
 
 // DefaultEvaluatingAfter is After when nothing sets it.
@@ -171,6 +231,18 @@ func newEvaluating(opt EvaluatingOptions, interval time.Duration, log logging.Lo
 		opt.MinAlerts = 3
 	}
 	return &evaluating{opt: opt, interval: interval, gap: interval / 2, ttl: 3*interval + MinEvaluatingWindow, log: log, seen: map[types.UID]seenAlert{}}
+}
+
+// covers says what the platform incident means for an Alert that is not evaluated. open: it is open and answers for the Alert.
+// pending: it may be about to open, since its majority is counting towards it or this process could not look yet whether it is
+// open; nobody has been told of anything then.
+func (t *evaluating) covers() (open, pending bool) {
+	if t == nil || t.opt.After <= 0 || t.opt.Platform == nil {
+		return false, false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.openNow, !t.checked || !t.blindSince.IsZero()
 }
 
 // forget drops an Alert that was deleted.

@@ -41,31 +41,38 @@ func TestQueryFailureReadsTheTypeAndTheTimeOnly(t *testing.T) {
 		name string
 		live map[string]any
 		kind string
+		// standing: no evaluation has finished since
+		standing string
 	}{
-		{"null", map[string]any{"executionErrors": nil}, ""},
-		{"empty list", map[string]any{"executionErrors": []any{}}, ""},
-		{"a query error a minute ago", map[string]any{"executionErrors": []any{execError("QUERY_ERROR", now.Add(-time.Minute))}}, "QUERY_ERROR"},
-		{"a timeout", map[string]any{"executionErrors": []any{execError("QUERY_TIMEOUT", now.Add(-time.Minute))}}, "QUERY_TIMEOUT"},
-		{"a failed webhook is not a failed query", map[string]any{"executionErrors": []any{execError("WEBHOOK_ERROR", now)}}, ""},
-		{"an unknown error is not one", map[string]any{"executionErrors": []any{execError("UNKNOWN", now)}}, ""},
-		{"too old", map[string]any{"executionErrors": []any{execError("QUERY_ERROR", now.Add(-11*time.Minute))}}, ""},
-		{"exactly the window", map[string]any{"executionErrors": []any{execError("QUERY_ERROR", now.Add(-recent))}}, "QUERY_ERROR"},
-		{"a time that cannot be read", map[string]any{"executionErrors": []any{map[string]any{"type": "QUERY_ERROR", "timestamp": "yesterday"}}}, ""},
-		{"a time in the future", map[string]any{"executionErrors": []any{execError("QUERY_ERROR", now.Add(time.Hour))}}, ""},
+		{"null", map[string]any{"executionErrors": nil}, "", ""},
+		{"empty list", map[string]any{"executionErrors": []any{}}, "", ""},
+		{"a query error a minute ago", map[string]any{"executionErrors": []any{execError("QUERY_ERROR", now.Add(-time.Minute))}}, "QUERY_ERROR", ""},
+		{"a timeout", map[string]any{"executionErrors": []any{execError("QUERY_TIMEOUT", now.Add(-time.Minute))}}, "QUERY_TIMEOUT", ""},
+		{"a failed webhook is not a failed query", map[string]any{"executionErrors": []any{execError("WEBHOOK_ERROR", now)}}, "", ""},
+		{"an unknown error is not one", map[string]any{"executionErrors": []any{execError("UNKNOWN", now)}}, "", "UNKNOWN"},
+		{"too old", map[string]any{"executionErrors": []any{execError("QUERY_ERROR", now.Add(-11*time.Minute))}}, "", "QUERY_ERROR"},
+		{"exactly the window", map[string]any{"executionErrors": []any{execError("QUERY_ERROR", now.Add(-recent))}}, "QUERY_ERROR", ""},
+		{"a time that cannot be read", map[string]any{"executionErrors": []any{map[string]any{"type": "QUERY_ERROR", "timestamp": "yesterday"}}}, "", "QUERY_ERROR"},
+		{"a time in the future", map[string]any{"executionErrors": []any{execError("QUERY_ERROR", now.Add(time.Hour))}}, "", "QUERY_ERROR"},
 		{"the newest failure names the type", map[string]any{"executionErrors": []any{
-			execError("QUERY_ERROR", now.Add(-5*time.Minute)), execError("QUERY_TIMEOUT", now.Add(-time.Minute))}}, "QUERY_TIMEOUT"},
-		{"not a list", map[string]any{"executionErrors": "QUERY_ERROR"}, ""},
+			execError("QUERY_ERROR", now.Add(-5*time.Minute)), execError("QUERY_TIMEOUT", now.Add(-time.Minute))}}, "QUERY_TIMEOUT", ""},
+		{"not a list", map[string]any{"executionErrors": "QUERY_ERROR"}, "", ""},
+		{"an alert HyperDX calls invalid", map[string]any{"executionErrors": []any{execError("INVALID_ALERT", now)}}, "", "INVALID_ALERT"},
+		{"a new failure beside an old one", map[string]any{"executionErrors": []any{
+			execError("QUERY_ERROR", now.Add(-time.Hour)), execError("QUERY_TIMEOUT", now.Add(-time.Minute))}}, "QUERY_TIMEOUT", ""},
+		{"an old failure goes before one that broke off", map[string]any{"executionErrors": []any{
+			execError("QUERY_TIMEOUT", now.Add(-time.Hour)), execError("UNKNOWN", now)}}, "", "QUERY_TIMEOUT"},
 	} {
-		kind, failing, reported := queryFailure(c.live, now, recent)
-		if kind != c.kind || failing != (c.kind != "") || !reported {
-			t.Errorf("%s: %q %v %v, want %q", c.name, kind, failing, reported, c.kind)
+		kind, last, reported, standing := queryFailure(c.live, now, recent)
+		if kind != c.kind || last.IsZero() != (c.kind == "") || !reported || standing != c.standing {
+			t.Errorf("%s: %q %v %v %q, want %q %q", c.name, kind, last, reported, standing, c.kind, c.standing)
 		}
 	}
 	// a response without the field says nothing; an empty list says "no failure"
-	if kind, failing, reported := queryFailure(map[string]any{}, now, recent); kind != "" || failing || reported {
-		t.Errorf("no field: %q %v %v, want reported false", kind, failing, reported)
+	if kind, last, reported, _ := queryFailure(map[string]any{}, now, recent); kind != "" || !last.IsZero() || reported {
+		t.Errorf("no field: %q %v %v, want reported false", kind, last, reported)
 	}
-	if _, _, reported := queryFailure(map[string]any{"executionErrors": []any{}}, now, recent); !reported {
+	if _, _, reported, _ := queryFailure(map[string]any{"executionErrors": []any{}}, now, recent); !reported {
 		t.Error("an empty list is a report of no failure")
 	}
 }
@@ -214,6 +221,44 @@ func TestRecoveryNeedsTheAlertEvaluated(t *testing.T) {
 	}
 }
 
+// A failed query that only gets older says that no evaluation has finished since: the condition stays False with its start, and the
+// Alert stays counted, until HyperDX empties the list.
+// MUTATION: counting the Alert as evaluated in observe fails the second check, writing the condition anew the first.
+func TestAnOldFailureKeepsTheCondition(t *testing.T) {
+	now := clockAt(12, 0, 0)
+	setClock(t, &now)
+	h := newHarness(t, alertCR(k, "w", v1alpha1.AlertStatus{}))
+	h.conn.eval = newTracker(newMemKube(), 15*time.Minute)
+	h.pass(2)
+	id := h.status(k).HyperdxAlertID
+	h.api.Set("alerts", id, map[string]any{"executionErrors": []any{execError("QUERY_ERROR", now.Add(-10*time.Second))}})
+	h.pass(1)
+	first, _ := condition(h.get(k))
+	if first.Status != metav1.ConditionFalse {
+		t.Fatalf("a failing Alert: %+v", first)
+	}
+	now = now.Add(2 * time.Hour)
+	h.pass(1)
+	if c, _ := condition(h.get(k)); c.Status != metav1.ConditionFalse || !c.LastTransitionTime.Equal(&first.LastTransitionTime) {
+		t.Errorf("two hours later: %+v, want it as it was: %+v", c, first)
+	}
+	if !h.conn.eval.seen[h.get(k).UID].failing {
+		t.Error("the Alert is counted as evaluated while only an old failure stands")
+	}
+	h.api.Set("alerts", id, map[string]any{"executionErrors": []any{}})
+	h.pass(1)
+	if c, _ := condition(h.get(k)); c.Status != metav1.ConditionTrue || h.conn.eval.seen[h.get(k).UID].failing {
+		t.Errorf("after an evaluation: %+v", c)
+	}
+	// an evaluation that broke off says nothing of an Alert that was evaluated before, and it is not counted
+	h.api.Set("alerts", id, map[string]any{"executionErrors": []any{execError("UNKNOWN", now)}})
+	h.pass(1)
+	if c, _ := condition(h.get(k)); c.Status != metav1.ConditionUnknown || c.Reason != string(v1alpha1.ReasonNotFinished) ||
+		strings.Contains(c.Message, "SECRET-TEXT") || h.conn.eval.seen[h.get(k).UID].failing {
+		t.Errorf("after one that broke off: %+v", c)
+	}
+}
+
 // --- the platform incident ---
 
 // memKube is the least apiserver the platform incident needs.
@@ -221,8 +266,10 @@ type memKube struct {
 	mu    sync.Mutex
 	objs  map[string]map[string]any
 	order []string
-	// failStatus, when set, fails every status patch; closeExternally is what incident-provider does when the Alert is gone.
+	// failStatus, when set, fails every status patch, or those in the namespace failIn when that is set; closeExternally is what
+	// incident-provider does when the Alert is gone.
 	failStatus error
+	failIn     string
 }
 
 var gr = schema.GroupResource{Group: "observability.krateo.io", Resource: "incidents"}
@@ -249,13 +296,13 @@ func (m *memKube) Get(_ context.Context, ns, name string) (map[string]any, error
 func (m *memKube) List(_ context.Context, ns, selector string) ([]map[string]any, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	key, value, _ := strings.Cut(selector, "=")
+	key, value, hasValue := strings.Cut(selector, "=")
 	var out []map[string]any
 	for _, k := range m.order {
 		o := m.objs[k]
 		meta := o["metadata"].(map[string]any)
 		labels, _ := meta["labels"].(map[string]any)
-		if meta["namespace"] == ns && labels[key] == value {
+		if v, ok := labels[key]; ok && (!hasValue || v == value) && (ns == "" || meta["namespace"] == ns) {
 			out = append(out, jsonCopy(o))
 		}
 	}
@@ -279,7 +326,7 @@ func (m *memKube) Create(_ context.Context, obj map[string]any) (map[string]any,
 func (m *memKube) PatchStatus(_ context.Context, ns, name string, patch map[string]any) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.failStatus != nil {
+	if m.failStatus != nil && (m.failIn == "" || m.failIn == ns) {
 		return m.failStatus
 	}
 	o := m.objs[ns+"/"+name]

@@ -36,7 +36,8 @@ type controllerSet struct {
 	// answer). Without it no window is read, every Alert says so, and a watcher restarts the
 	// process when the kind appears.
 	Windows bool
-	// Evaluating are the rules of the platform incident (NOT_EVALUATING_AFTER); After zero leaves only the condition.
+	// Evaluating are the rules of the platform incident (NOT_EVALUATING_AFTER) and of the incident of one Alert whose query
+	// keeps failing (ALERT_NOT_EVALUATING_AFTER); both zero leave only the condition.
 	Evaluating alert.EvaluatingOptions
 	// DeleteWait is how long a deleted Alert is kept while HyperDX does not delete its alert (DELETE_WAIT).
 	DeleteWait time.Duration

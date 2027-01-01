@@ -141,8 +141,9 @@ const (
 )
 
 // TypeEvaluating is the condition on every Alert that says whether HyperDX is evaluating it: False, reason QueryFailing,
-// when HyperDX recorded a failed database query for it within two of its intervals (at least 5 minutes), True otherwise;
-// Unknown when HyperDX did not answer the pass (HyperDXUnreachable) or reports no executionErrors (NotReported).
+// when HyperDX recorded a failed database query for it within two of its intervals (at least 5 minutes), and from then on until an
+// evaluation finishes; True otherwise; Unknown when HyperDX did not answer the pass (HyperDXUnreachable), reports no
+// executionErrors (NotReported), or broke off the last evaluation of an Alert that did not read False for another reason (EvaluationNotFinished).
 // A failed query leaves the alert's state as it was, so an Alert that reads OK may simply not have been looked at.
 const (
 	TypeEvaluating prv1.ConditionType = "Evaluating"
@@ -151,6 +152,8 @@ const (
 	ReasonQueryFailing prv1.ConditionReason = "QueryFailing"
 	// ReasonNotReported: Unknown, the response carries no executionErrors field (an older HyperDX): nothing is known.
 	ReasonNotReported prv1.ConditionReason = "NotReported"
+	// ReasonNotFinished: Unknown, the last evaluation broke off for another reason than a failed query.
+	ReasonNotFinished prv1.ConditionReason = "EvaluationNotFinished"
 	// ReasonHyperDXUnreachable: Unknown, the pass could not reach HyperDX (network, timeout, 5xx).
 	ReasonHyperDXUnreachable prv1.ConditionReason = "HyperDXUnreachable"
 )

@@ -101,6 +101,12 @@ config:
   # passes with most Alerts evaluated again. An Alert a declared maintenance window explains is not counted as failing.
   notEvaluatingAfter: 15m
   notEvaluatingMinAlerts: 3
+  # An Alert whose query keeps failing is reported on its own: once HyperDX's query for it has been failing for this long (a Go
+  # duration, at least 5m; "0" turns it off and leaves the Alert's Evaluating condition), an incident opens in the Alert's
+  # namespace. It names the Alert, its severity and the type of the failure, and no analysis runs for it. Closes by itself after
+  # two passes with the query working again. At most 3 Alerts of a namespace have one each; when more fail at the same time, one
+  # incident stands for the others. Not while the platform incident above is open or its majority is counting.
+  alertNotEvaluatingAfter: 30m
   # How long after its deletion an Alert is kept while HyperDX does not delete its alert (a Go duration). The deletion is
   # tried again with pauses that grow to a minute; as soon as HyperDX answers, both are gone. After it the Alert is let go
   # and the provider's log says so: "[reconciler] Alert NAME let go, HyperDX may keep its alert". While the release namespace
