@@ -24,6 +24,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/itchyny/gojq"
 	"mvdan.cc/sh/v3/syntax"
@@ -45,18 +46,43 @@ type Problem struct {
 	Script string
 	Rule   Rule
 	// Line is the 1-based line of the script the problem is on; 0 when it has none.
-	Line   int
+	Line int
+	// Length is the length in characters of the jq program that does not parse; 0 for any other rule.
+	Length int
+	// Detail quotes the script and says how to write it.
 	Detail string
 }
 
-// String is the problem as the agent reads it in a correction request, and as status.error and
-// missingContext quote it.
-func (p Problem) String() string {
-	where := p.Script
+// String is the problem as the agent reads it in a correction request. It quotes the script, so it
+// goes nowhere else: Brief is what status.error, missingContext and a log line say.
+func (p Problem) String() string { return p.where() + ": " + p.Detail }
+
+func (p Problem) where() string {
 	if p.Line > 0 {
-		where = fmt.Sprintf("%s, line %d", p.Script, p.Line)
+		return fmt.Sprintf("%s, line %d", p.Script, p.Line)
 	}
-	return where + ": " + p.Detail
+	return p.Script
+}
+
+// Brief is the problem by its script, line and rule, without a word of
+// the script.
+func (p Problem) Brief() string {
+	var what string
+	switch p.Rule {
+	case BashSyntax:
+		what = "bash cannot parse it"
+	case JQSyntax:
+		what = fmt.Sprintf("a jq program of %d characters does not parse", p.Length)
+	case ReadsAlert:
+		what = "it reads the Alert CR without the guard"
+	case CoreSuffix:
+		what = "it names a core kind with a .core suffix, which kubectl rejects"
+	case UnservedGroup:
+		what = "it names an API group this cluster does not serve for that resource"
+	default:
+		what = "it breaks a rule"
+	}
+	return fmt.Sprintf("%s: %s (%s)", p.where(), what, p.Rule)
 }
 
 // Scripts are the howToFix scripts Check reads, in order. applyAction is not a script.
@@ -100,7 +126,7 @@ func Script(name, src string) []Problem {
 	}
 	for _, prog := range jqPrograms(f) {
 		if _, err := gojq.Parse(prog.Text); err != nil {
-			add(Problem{Script: name, Rule: JQSyntax, Line: prog.Line, Detail: fmt.Sprintf(
+			add(Problem{Script: name, Rule: JQSyntax, Line: prog.Line, Length: utf8.RuneCountInString(prog.Text), Detail: fmt.Sprintf(
 				"the jq program %s does not parse (%s). Pass text to jq with --arg instead of writing it inside the filter.",
 				quote(prog.Text), err)})
 		}

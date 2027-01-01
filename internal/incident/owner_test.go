@@ -30,8 +30,8 @@ func TestTheAnalysisWritesTheOwnerFittedToTheCRDAndLogsWhatItCoerced(t *testing.
 			map[string]any{"kind": "component", "ref": "core.krateo.io/CompositionDefinition/krateo-system/fireworksapp",
 				"note": "chart shipped by Krateo"}}})
 	want := "[a2a] " + ns + "/" + str(metadata(inc), "name") + ": rootCause fitted to the Incident CRD: " +
-		"rootCause.category 'rbac' is not one of config, capacity, image, network, dependency, permission, other, written as other; " +
-		"rootCause.ownerEvidence[1] dropped: kind 'chart' is not one of component, config, trace, log"
+		"rootCause.category (4 characters) is not one of config, capacity, image, network, dependency, permission, other, written as other; " +
+		"rootCause.ownerEvidence[1] dropped: kind (5 characters) is not one of component, config, trace, log"
 	c.log.mu.Lock()
 	defer c.log.mu.Unlock()
 	found := false

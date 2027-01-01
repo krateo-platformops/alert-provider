@@ -142,7 +142,7 @@ func (w *Writer) knowsRecovered(ctx context.Context) bool {
 	known, note := false, ""
 	switch {
 	case err != nil:
-		note = fmt.Sprintf("the Incident CRD could not be read (%s)", pyfmt.Cut(err.Error(), 200))
+		note = fmt.Sprintf("the Incident CRD could not be read (%s)", errText(err))
 	case len(values) == 0:
 		note = "the Incident CRD declares no enum for status.resolution.by"
 	case !slices.Contains(values, ClosedAlertRecovered):
@@ -324,7 +324,7 @@ func (w *Writer) mayCloseMore(ctx context.Context) (ok, first bool) {
 		}
 		return w.reserveFirst(), true
 	case err != nil:
-		note := pyfmt.Cut(err.Error(), 200)
+		note := errText(err)
 		w.mu.Lock()
 		said := w.readBackNote == note
 		w.readBackNote = note
@@ -654,7 +654,7 @@ func (w *Writer) CloseRecovered(ctx context.Context, r Recovered) int {
 
 	items, err := w.alertIncidents(ctx, ns, r.Name)
 	if err != nil { // a failed read is never "recovered"
-		log.Info(fmt.Sprintf("[incident] alert %s: incidents unread (%s); none closed as recovered", key, pyfmt.Cut(err.Error(), 200)))
+		log.Info(fmt.Sprintf("[incident] alert %s: incidents unread (%s); none closed as recovered", key, errText(err)))
 		return 0
 	}
 	w.useHistory(items)
@@ -751,7 +751,7 @@ func (w *Writer) CloseRecovered(ctx context.Context, r Recovered) int {
 			meta["resourceVersion"] = rv
 		}
 		if err := w.kube.Patch(ctx, ns, name, map[string]any{"metadata": meta}); err != nil {
-			log.Info(fmt.Sprintf("[incident] %s/%s: the leftover closed-reason %s could not be removed (%s)", ns, name, reason, pyfmt.Cut(err.Error(), 200)))
+			log.Info(fmt.Sprintf("[incident] %s/%s: the leftover closed-reason %s could not be removed (%s)", ns, name, reason, errText(err)))
 			continue
 		}
 		removed = true
@@ -844,10 +844,10 @@ func (w *Writer) CloseRecovered(ctx context.Context, r Recovered) int {
 				w.mu.Lock()
 				w.refused[ns+"/"+name] = refusal{alert: key, rv: str(metadata(i), "resourceVersion"), at: w.now()}
 				w.mu.Unlock()
-				log.Info(fmt.Sprintf("[incident] %s/%s: not closed as recovered, the API refused it (%d: %s); tried again when the incident changes, or after 24 hours; if a setting was corrected, restart alert-provider to try at once", ns, name, c, pyfmt.Cut(err.Error(), 200)))
+				log.Info(fmt.Sprintf("[incident] %s/%s: not closed as recovered, the API refused it (%d: %s); tried again when the incident changes, or after 24 hours; if a setting was corrected, restart alert-provider to try at once", ns, name, c, errText(err)))
 			case first && (c == 0 || c >= 500):
 				// Unclear: the close may have landed. The place is kept and the incident read back.
-				log.Info(fmt.Sprintf("[incident] %s/%s: the first close ended without a clear answer (%s); the incident is read back before another is closed", ns, name, pyfmt.Cut(err.Error(), 200)))
+				log.Info(fmt.Sprintf("[incident] %s/%s: the first close ended without a clear answer (%s); the incident is read back before another is closed", ns, name, errText(err)))
 				w.mu.Lock()
 				w.firstClose = &firstClose{ns: ns, name: name, at: w.now(), unclear: true}
 				w.firstPending = false
@@ -855,7 +855,7 @@ func (w *Writer) CloseRecovered(ctx context.Context, r Recovered) int {
 				holding = false
 				return closed
 			default:
-				log.Info(fmt.Sprintf("[incident] %s/%s: not closed as recovered (%s)", ns, name, pyfmt.Cut(err.Error(), 200)))
+				log.Info(fmt.Sprintf("[incident] %s/%s: not closed as recovered (%s)", ns, name, errText(err)))
 			}
 			continue
 		}

@@ -168,7 +168,7 @@ func TestTheReanalysisPromptCarriesThePreviousAnalysisItsChecksAndTheFeedback(t 
 		"Previous root cause: chart 1.1.9 is missing",
 		"The incident was Open. Its precondition exited 0 on its first run",
 		"Previous precondition script:\n\n```bash\n#!/usr/bin/env bash\n# holds while fireworksapp is not Ready\nexit 1\n```",
-		"Its last run exited 2 (since 2026-10-19T15:41:19Z) and printed:\n\n```text\njq: error: Invalid escape at line 1, column 4\n```",
+		"Its last run exited 2 (since 2026-10-19T15:41:19Z).",
 		"Previous verify script:",
 	} {
 		if !strings.Contains(p, want) {

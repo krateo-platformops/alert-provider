@@ -2,6 +2,7 @@ package report
 
 import (
 	"encoding/json"
+	"regexp"
 	"testing"
 
 	"github.com/krateo-platformops/alert-provider/internal/golden"
@@ -13,15 +14,21 @@ import (
 const (
 	departCategory  = "rootCause.category fitted to the Incident CRD enum (lowercased, or other)"
 	departNonFinite = "non-finite rootCause.confidence dropped (Python clamped an infinity and kept nan)"
+	departVerb      = "unusable applyAction.verb named by its length, not quoted"
 )
 
 // documentedDepartures is the set of departures, and how many corpus cases carry each. The set is
 // closed: a case with any other departure, or a count that moved, fails the test, so a new
 // departure is a deliberate, documented change to the corpus and to this table.
 var documentedDepartures = map[string]int{
-	departCategory:                          247,
-	departNonFinite:                         11,
-	departCategory + "; " + departNonFinite: 21,
+	departCategory:                          209,
+	departNonFinite:                         10,
+	departCategory + "; " + departNonFinite: 20,
+	departVerb:                              81,
+	departCategory + "; " + departVerb:      38,
+	departNonFinite + "; " + departVerb:     1,
+
+	departCategory + "; " + departNonFinite + "; " + departVerb: 1,
 }
 
 // TestParseMatchesTheCorpus holds Parse to the expected output recorded in testdata/parse.json.gz:
@@ -90,9 +97,12 @@ func TestParseMatchesTheCorpus(t *testing.T) {
 	}
 }
 
+// unusableVerb is the gap an unusable applyAction's verb leaves in missingContext, with the verb between the two groups.
+var unusableVerb = regexp.MustCompile(`(?s)^(No usable applyAction \(verb) .* (is not one of patch, create, delete\): )`)
+
 // The departures touch the fields they name and no other: in a departing case, what Python gave
-// and what the corpus expects agree outside rootCause.category, rootCause.confidence and the
-// evidence's declaredConfidence.
+// and what the corpus expects agree outside rootCause.category, rootCause.confidence, the
+// evidence's declaredConfidence and what missingContext says of an unusable applyAction's verb.
 func TestOnlyTheDocumentedFieldsDepart(t *testing.T) {
 	strip := func(v any) any {
 		b, _ := json.Marshal(v)
@@ -105,6 +115,13 @@ func TestOnlyTheDocumentedFieldsDepart(t *testing.T) {
 		if ev, ok := m["evidence"].(map[string]any); ok {
 			delete(ev, "declaredConfidence")
 		}
+		if gaps, ok := m["missingContext"].([]any); ok {
+			for i, g := range gaps {
+				if s, ok := g.(string); ok {
+					gaps[i] = unusableVerb.ReplaceAllString(s, "$1 $2")
+				}
+			}
+		}
 		return m
 	}
 	for i, c := range golden.Load(t, "testdata/parse.json.gz") {
@@ -113,7 +130,7 @@ func TestOnlyTheDocumentedFieldsDepart(t *testing.T) {
 			continue
 		}
 		if d := golden.Diff(strip(py["v2"]), strip(c["v2"])); d != "" {
-			t.Errorf("case %d: fields other than category, confidence and declaredConfidence depart from Python:\n%s", i, d)
+			t.Errorf("case %d: fields other than category, confidence, declaredConfidence and the verb depart from Python:\n%s", i, d)
 		}
 	}
 }

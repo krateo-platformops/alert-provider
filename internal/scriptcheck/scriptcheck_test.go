@@ -178,6 +178,20 @@ func TestAProblemSaysWhereAndWhatToDo(t *testing.T) {
 	if len(ps) != 1 || !strings.Contains(ps[0].String(), "precondition, line 1: the jq program `\"\\-\"` does not parse (invalid escape sequence") {
 		t.Errorf("%v", ps)
 	}
+	if got := ps[0].Brief(); got != "precondition, line 1: a jq program of 4 characters does not parse (jq-syntax)" {
+		t.Errorf("%q", got)
+	}
+}
+
+// Brief names the rule in words and repeats nothing of the script, for every rule.
+func TestBriefQuotesNothing(t *testing.T) {
+	const word = "made-up-4711"
+	for _, r := range []Rule{BashSyntax, JQSyntax, ReadsAlert, CoreSuffix, UnservedGroup, "new"} {
+		got := Problem{Script: "verify", Rule: r, Line: 3, Length: 9, Detail: word}.Brief()
+		if strings.Contains(got, word) || !strings.HasPrefix(got, "verify, line 3: ") || !strings.HasSuffix(got, " ("+string(r)+")") {
+			t.Errorf("%s: %q", r, got)
+		}
+	}
 }
 
 // The programs are jq's first positional argument, literal in the source; options and their

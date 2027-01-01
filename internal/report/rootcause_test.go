@@ -74,12 +74,12 @@ func TestEveryCategoryAndOwnerOfTheCRDIsKept(t *testing.T) {
 func TestACategoryOutsideTheEnumIsWrittenAsOther(t *testing.T) {
 	got, notes := parseRootCause(t, map[string]any{"statement": "x", "category": "rbac", "owner": "krateo"})
 	wantRootCause(t, got, map[string]any{"statement": "x", "category": "other", "owner": "krateo"})
-	wantNotes(t, notes, "rootCause.category 'rbac' is not one of config, capacity, image, network, dependency, permission, other, written as other")
+	wantNotes(t, notes, "rootCause.category (4 characters) is not one of config, capacity, image, network, dependency, permission, other, written as other")
 
 	// Not a string: still a value the CRD would refuse.
 	got, notes = parseRootCause(t, map[string]any{"statement": "x", "category": 3, "owner": "krateo"})
 	wantRootCause(t, got, map[string]any{"statement": "x", "category": "other", "owner": "krateo"})
-	wantNotes(t, notes, "rootCause.category 3 is not one of")
+	wantNotes(t, notes, "rootCause.category (not a text) is not one of")
 }
 
 func TestACategoryInAnotherCaseIsLowercasedNotCoerced(t *testing.T) {
@@ -114,10 +114,10 @@ func TestAnOwnerOutsideTheEnumIsWrittenAsUnknown(t *testing.T) {
 		owner any
 		note  string
 	}{
-		{"vendor", "rootCause.owner 'vendor' is not one of customer, krateo, unknown, written as unknown"},
-		{"", "rootCause.owner '' is not one of"},
-		{true, "rootCause.owner True is not one of"},
-		{map[string]any{"who": "krateo"}, "rootCause.owner {'who': 'krateo'} is not one of"},
+		{"vendor", "rootCause.owner (6 characters) is not one of customer, krateo, unknown, written as unknown"},
+		{"", "rootCause.owner (0 characters) is not one of"},
+		{true, "rootCause.owner (not a text) is not one of"},
+		{map[string]any{"who": "krateo"}, "rootCause.owner (not a text) is not one of"},
 	} {
 		got, notes := parseRootCause(t, map[string]any{"statement": "x", "owner": c.owner})
 		wantRootCause(t, got, map[string]any{"statement": "x", "owner": "unknown"})
@@ -125,12 +125,12 @@ func TestAnOwnerOutsideTheEnumIsWrittenAsUnknown(t *testing.T) {
 	}
 }
 
-// A long model-written value is quoted cut, never whole.
-func TestACoercedValueIsQuotedCut(t *testing.T) {
+// A model-written value is named by its length, never quoted.
+func TestACoercedValueIsNotQuoted(t *testing.T) {
 	_, notes := parseRootCause(t, map[string]any{"statement": "x", "owner": strings.Repeat("y", 5000)})
-	wantNotes(t, notes, "'"+strings.Repeat("y", shownMax-1)+"…")
-	if len(notes[0]) > 200 {
-		t.Errorf("note is %d bytes: %q", len(notes[0]), notes[0])
+	wantNotes(t, notes, "rootCause.owner (5000 characters) is not one of")
+	if strings.Contains(notes[0], "yy") {
+		t.Errorf("the note quotes the value: %q", notes[0])
 	}
 }
 
@@ -148,8 +148,8 @@ func TestOwnerEvidenceWithABadKindOrRefIsDropped(t *testing.T) {
 	}})
 	wantRootCause(t, got, map[string]any{"statement": "x", "owner": "customer", "ownerEvidence": []any{good}})
 	wantNotes(t, notes,
-		"rootCause.ownerEvidence[0] dropped: kind 'chart' is not one of component, config, trace, log",
-		"rootCause.ownerEvidence[1] dropped: kind None is not one of",
+		"rootCause.ownerEvidence[0] dropped: kind (5 characters) is not one of component, config, trace, log",
+		"rootCause.ownerEvidence[1] dropped: kind (missing) is not one of",
 		"rootCause.ownerEvidence[2] dropped: no ref",
 		"rootCause.ownerEvidence[3] dropped: no ref",
 		"rootCause.ownerEvidence[4] dropped: no ref",

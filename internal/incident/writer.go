@@ -259,6 +259,9 @@ type Writer struct {
 	// overruled holds, for a namespace/alert whose firing is being compared, the incident the model named and
 	// the workload check overruled (see vetted); openOrCover takes it for the incident it then opens.
 	overruled map[string]string
+	// unjudged is, for a namespace/alert, the incident opened without the comparison, because HyperDX's rate limit left no
+	// room for its records; the next answered comparison clears it (see openUnjudged).
+	unjudged map[string]string
 }
 
 // verdict is a comparison the model answered: the incidents it weighed, the records it saw, and
@@ -302,7 +305,8 @@ func newWriter(cfg Config, kube Kube,
 		refused:        map[string]refusal{},
 		verdicts:       map[string]verdict{},
 		covers:         map[string]int{},
-		overruled:      map[string]string{}}
+		overruled:      map[string]string{},
+		unjudged:       map[string]string{}}
 }
 
 // WithDiscovery has w refuse checks that read resources the cluster does not serve (see
@@ -421,7 +425,7 @@ func (w *Writer) openWith(ctx context.Context, ns, name string, cond func(at str
 		}
 		return err
 	}
-	return fmt.Errorf("incident %s/%s: no status write succeeded in %d attempts", ns, name, writeAttempts)
+	return said(fmt.Sprintf("incident %s/%s: no status write succeeded in %d attempts", ns, name, writeAttempts))
 }
 
 // ReasonNotConfined is ConditionAnalysisUnavailable's reason on a tenant's incident whose analysis
@@ -586,7 +590,9 @@ func (w *Writer) alertIncidents(ctx context.Context, ns, alert string) ([]map[st
 //
 // rows returns the alert's current records; it is called only when there is an incident to
 // compare with. It returns a compare.NoVerdict when the comparison gave no verdict and nothing
-// above covers the firing: whether it is a new problem is then unknown, so nothing opens.
+// above covers the firing: whether it is a new problem is then unknown, so nothing opens. The one
+// exception is a firing whose records HyperDX's rate limit kept away (ErrNoTurn): it opens an
+// incident without the comparison (see openUnjudged).
 func (w *Writer) pick(ctx context.Context, alert Alert, ns string, items []map[string]any, at time.Time,
 	grace time.Duration, rows func() ([]compare.Row, error)) (map[string]any, []string, error) {
 	var open []map[string]any
@@ -662,9 +668,12 @@ func (w *Writer) pick(ctx context.Context, alert Alert, ns string, items []map[s
 			match, reason = w.vetted(ctx, ns, alert, answer, byName[match], candidates, rows)
 		}
 		if err != nil {
-			logging.WithContext(w.log, ctx).Info(fmt.Sprintf("[compare] %s/%s vs %d incidents: no verdict (%s)", ns, alert.Name, len(candidates), err))
+			logging.WithContext(w.log, ctx).Info(fmt.Sprintf("[compare] %s/%s vs %d incidents: no verdict (%s)", ns, alert.Name, len(candidates), errText(err)))
 			noVerdict = err
 		} else {
+			w.mu.Lock()
+			delete(w.unjudged, ns+"/"+alert.Name)
+			w.mu.Unlock()
 			shown := match
 			if shown == "" {
 				shown = "none"
@@ -692,7 +701,28 @@ func (w *Writer) pick(ctx context.Context, alert Alert, ns string, items []map[s
 	if latest := newest(items); latest != nil && resolvedWithin(latest, at, grace) {
 		return latest, stale, nil
 	}
+	if errors.Is(noVerdict, ErrNoTurn) && w.openUnjudged(ns+"/"+alert.Name, IncidentName(alert.Name, at), candidates) {
+		return nil, stale, nil
+	}
 	return nil, stale, noVerdict
+}
+
+// openUnjudged says whether a firing whose records HyperDX's rate limit kept away opens an incident, name, without a
+// comparison, and keeps the newest of candidates, which it was not compared with, for the new one's related-to. While the
+// last incident opened this way is itself a candidate the answer is no: the firings wait for a verdict, or each of them would
+// open an incident of the same problem.
+func (w *Writer) openUnjudged(key, name string, candidates []map[string]any) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if last, ok := w.unjudged[key]; ok {
+		for _, c := range candidates {
+			if str(metadata(c), "name") == last {
+				return false
+			}
+		}
+	}
+	w.unjudged[key], w.overruled[key] = name, str(metadata(candidates[0]), "name")
+	return true
 }
 
 // supersedable are the failed analyses of an alert a new incident supersedes, newest first, at most
@@ -722,7 +752,7 @@ func (w *Writer) supersede(ctx context.Context, ns, name string, failed []map[st
 			patch["spec"] = map[string]any{"closed": true}
 		}
 		if err := w.kube.Patch(ctx, ns, old, patch); err != nil {
-			logging.WithContext(w.log, ctx).Info(fmt.Sprintf("[incident] %s/%s: not marked superseded by %s (%s)", ns, old, name, err))
+			logging.WithContext(w.log, ctx).Info(fmt.Sprintf("[incident] %s/%s: not marked superseded by %s (%s)", ns, old, name, errText(err)))
 			continue
 		}
 		done := "superseded"
@@ -746,7 +776,7 @@ func (w *Writer) verdict(ctx context.Context, key string, alert Alert, candidate
 		append(alertAttrs(alert.Namespace, alert.Name), attrCandidates.Int(len(candidates)))...))
 	defer func() {
 		if err != nil {
-			span.SetStatus(codes.Error, err.Error())
+			span.SetStatus(codes.Error, errText(err))
 		} else if answer.Match != "" { // none: no attribute
 			span.SetAttributes(attrMatch.String(answer.Match))
 		}
@@ -836,7 +866,7 @@ func (w *Writer) addWorkloads(ctx context.Context, ns string, incident map[strin
 	text := compare.AddWorkloads(incident, ws)
 	if err := w.kube.Patch(ctx, ns, name, map[string]any{"metadata": map[string]any{
 		"annotations": map[string]any{compare.AnnotationWorkloads: text}}}); err != nil {
-		logging.WithContext(w.log, ctx).Info(fmt.Sprintf("[incident] %s/%s: workloads not recorded (%s)", ns, name, err))
+		logging.WithContext(w.log, ctx).Info(fmt.Sprintf("[incident] %s/%s: workloads not recorded (%s)", ns, name, errText(err)))
 	}
 }
 
@@ -891,7 +921,7 @@ func (w *Writer) recordCover(ctx context.Context, ns string, incident map[string
 	if err := w.kube.Patch(ctx, ns, name, map[string]any{"metadata": map[string]any{
 		"annotations": map[string]any{AnnotationLastCoveredAt: at.UTC().Format(time.RFC3339),
 			AnnotationCoveredFirings: addCovers(annotations(incident)[AnnotationCoveredFirings], n, alert, at)}}}); err != nil {
-		logging.WithContext(w.log, ctx).Info(fmt.Sprintf("[incident] %s/%s: cover time not recorded (%s)", ns, name, err))
+		logging.WithContext(w.log, ctx).Info(fmt.Sprintf("[incident] %s/%s: cover time not recorded (%s)", ns, name, errText(err)))
 		return
 	}
 	w.mu.Lock()
@@ -906,16 +936,17 @@ func (w *Writer) recordCover(ctx context.Context, ns string, incident map[string
 // the new Incident, or nil when an existing one covers the firing, and how many stale open
 // incidents the firing was not compared with.
 func (w *Writer) openOrCover(ctx context.Context, ns string, alert Alert, prompt string, at time.Time,
-	grace time.Duration, rows func() ([]compare.Row, error)) (map[string]any, int, error) {
+	grace time.Duration, rows func(context.Context) ([]compare.Row, error)) (map[string]any, int, error) {
 	now := pyfmt.Isoformat(at)
-	if rows != nil { // read once: the comparison, the vetting and the new incident's workloads share it
-		inner := rows
-		var done bool
-		var memo []compare.Row
-		var memoErr error
-		rows = func() ([]compare.Row, error) {
+	// Read once: the comparison, the vetting and the new incident's workloads share it.
+	var done bool
+	var memo []compare.Row
+	var memoErr error
+	var shared func() ([]compare.Row, error)
+	if rows != nil {
+		shared = func() ([]compare.Row, error) {
 			if !done {
-				memo, memoErr = inner()
+				memo, memoErr = rows(ctx)
 				done = true
 			}
 			return memo, memoErr
@@ -949,7 +980,7 @@ func (w *Writer) openOrCover(ctx context.Context, ns string, alert Alert, prompt
 			relatedTo = str(metadata(o), "name")
 		}
 	}
-	target, stale, err := w.pick(ctx, alert, ns, pickFrom, at, grace, rows)
+	target, stale, err := w.pick(ctx, alert, ns, pickFrom, at, grace, shared)
 	// Taken whatever pick chose: the incident an answer was overruled for is named only by the incident this firing opens.
 	w.mu.Lock()
 	overruled := w.overruled[ns+"/"+alert.Name]
@@ -990,10 +1021,20 @@ func (w *Writer) openOrCover(ctx context.Context, ns string, alert Alert, prompt
 	if digest != "" {
 		ann[AnnotationAlertRule] = digest
 	}
+	late := false // the workloads are added once HyperDX's rate limit allows the read
 	if alert.group == nil && rows != nil && !w.noModel(alert) && !alert.RecordsAreContext {
 		// What the incident is about, for the next comparison; the records unreadable now leave it unstated, which holds
-		// nothing against a later firing.
-		if r, err := rows(); err == nil {
+		// nothing against a later firing. The incident does not wait for them: a read not made yet is answered at once, or
+		// comes after the opening.
+		r, err := memo, memoErr
+		if !done {
+			quick, cancel := context.WithTimeout(AtOnce(ctx), openingRead)
+			r, err = rows(quick)
+			late = err != nil && quick.Err() != nil
+			cancel()
+		}
+		late = late || errors.Is(err, ErrNoTurn)
+		if err == nil {
 			if ws := w.ownWorkloads(ns, compare.WorkloadsOf(r, "", len(r))); len(ws) > 0 {
 				ann[compare.AnnotationWorkloads] = compare.FormatWorkloads(ws, 0)
 			}
@@ -1087,7 +1128,27 @@ func (w *Writer) openOrCover(ctx context.Context, ns string, alert Alert, prompt
 	}
 	logging.WithContext(w.log, ctx).Info(fmt.Sprintf("[incident] %s/%s: opened", ns, name))
 	w.supersede(ctx, ns, name, failed)
+	if late {
+		w.spawn(func() { w.stampLate(ctx, ns, name, rows) })
+	}
 	return created, len(stale), nil
+}
+
+// openingRead is the longest an incident waits, before it opens, for the records that say which workloads it is about.
+const openingRead = 5 * time.Second
+
+// stampLate adds the workloads of the alert's records to the incident name that opened without them. rows waits for HyperDX's
+// rate limit. Without the records the incident stays as it is, and the log says so.
+func (w *Writer) stampLate(ctx context.Context, ns, name string, rows func(context.Context) ([]compare.Row, error)) {
+	r, err := rows(ctx)
+	if err == nil {
+		var incident map[string]any
+		if incident, err = w.kube.Get(ctx, ns, name); err == nil {
+			w.addWorkloads(ctx, ns, incident, w.ownWorkloads(ns, compare.WorkloadsOf(r, "", len(r))))
+			return
+		}
+	}
+	logging.WithContext(w.log, ctx).Info(fmt.Sprintf("[incident] %s/%s: opened without its records' workloads, and they are not added (%s)", ns, name, errText(err)))
 }
 
 // finish writes the analysis. With open, an incident still Analyzing becomes Open; in any other
@@ -1122,7 +1183,7 @@ func (w *Writer) finish(ctx context.Context, ns, name string, st map[string]any,
 		}
 		return nil
 	}
-	return fmt.Errorf("incident %s/%s: no status write succeeded in %d attempts", ns, name, writeAttempts)
+	return said(fmt.Sprintf("incident %s/%s: no status write succeeded in %d attempts", ns, name, writeAttempts))
 }
 
 // giveUp ends an analysis that gave no scripts that can run: it closes the incident, with
@@ -1157,7 +1218,7 @@ func (w *Writer) giveUp(ctx context.Context, ns, name string, st map[string]any,
 	if err := w.kube.Patch(ctx, ns, name, map[string]any{
 		"metadata": map[string]any{"annotations": map[string]any{AnnotationClosedReason: ClosedAnalysisFailed}},
 		"spec":     map[string]any{"closed": true}}); err != nil {
-		logging.WithContext(w.log, ctx).Info(fmt.Sprintf("[err] incident %s/%s: not closed (%s); opened with the error", ns, name, err))
+		logging.WithContext(w.log, ctx).Info(fmt.Sprintf("[err] incident %s/%s: not closed (%s); opened with the error", ns, name, errText(err)))
 		return false, w.finish(ctx, ns, name, st, true)
 	}
 	return true, w.finish(ctx, ns, name, st, false)
@@ -1181,7 +1242,7 @@ func (w *Writer) RecoverInterrupted(ctx context.Context) {
 	ns := w.cfg.Namespace
 	items, err := w.kube.List(ctx, ns, LabelAlert)
 	if err != nil { // no Incident CRD yet, or no apiserver: nothing to recover
-		w.log.Info(fmt.Sprintf("[incident] recovery skipped (%s)", err))
+		w.log.Info(fmt.Sprintf("[incident] recovery skipped (%s)", errText(err)))
 		return
 	}
 	w.recoverList(ctx, items, func(string) string { return ns })
@@ -1189,7 +1250,7 @@ func (w *Writer) RecoverInterrupted(ctx context.Context) {
 	// not make (a chart that predates tenant incidents) skips them, never the home namespace's.
 	all, err := w.kube.List(ctx, "", LabelAlert)
 	if err != nil {
-		w.log.Info(fmt.Sprintf("[incident] recovery of the tenants' incidents skipped (%s)", err))
+		w.log.Info(fmt.Sprintf("[incident] recovery of the tenants' incidents skipped (%s)", errText(err)))
 		return
 	}
 	var tenants []map[string]any
@@ -1213,14 +1274,14 @@ func (w *Writer) recoverList(ctx context.Context, items []map[string]any, nsOf f
 		name := str(metadata(incident), "name")
 		if w.cfg.NoAgent && !humanIncident(incident) {
 			if err := w.openForAPerson(ctx, ns, name); err != nil {
-				w.log.Info(fmt.Sprintf("[incident] %s/%s: recovery skipped (%s)", ns, name, err))
+				w.log.Info(fmt.Sprintf("[incident] %s/%s: recovery skipped (%s)", ns, name, errText(err)))
 			}
 			continue
 		}
 		if humanIncident(incident) {
 			if err := w.patchStatus(ctx, ns, incident, map[string]any{"state": "Open", "error": HumanOnly,
 				"completedAt": pyfmt.Isoformat(w.now())}); err != nil {
-				w.log.Info(fmt.Sprintf("[incident] %s/%s: recovery skipped (%s)", ns, name, err))
+				w.log.Info(fmt.Sprintf("[incident] %s/%s: recovery skipped (%s)", ns, name, errText(err)))
 			}
 			continue
 		}
@@ -1257,7 +1318,7 @@ func (w *Writer) recoverAnalysis(ctx context.Context, ns string, listed map[stri
 	incident, err := w.kube.Get(ctx, ns, name)
 	if err != nil {
 		if code(err) != 404 {
-			w.log.Info(fmt.Sprintf("[incident] %s/%s: recovery skipped (%s)", ns, name, err))
+			w.log.Info(fmt.Sprintf("[incident] %s/%s: recovery skipped (%s)", ns, name, errText(err)))
 		}
 		return
 	}
@@ -1271,7 +1332,7 @@ func (w *Writer) recoverAnalysis(ctx context.Context, ns string, listed map[stri
 		closed, err := w.giveUp(ctx, ns, name, map[string]any{"error": Interrupted, "completedAt": pyfmt.Isoformat(w.now())}, true)
 		switch {
 		case err != nil:
-			w.log.Info(fmt.Sprintf("[incident] %s/%s: recovery skipped (%s)", ns, name, err))
+			w.log.Info(fmt.Sprintf("[incident] %s/%s: recovery skipped (%s)", ns, name, errText(err)))
 		case closed:
 			w.log.Info(fmt.Sprintf("[incident] %s/%s: interrupted after %d recoveries, closed as a failed analysis", ns, name, n))
 		}
@@ -1280,12 +1341,12 @@ func (w *Writer) recoverAnalysis(ctx context.Context, ns string, listed map[stri
 	// Conditioned on the resourceVersion read: another writer that moved it on owns it now.
 	if err := w.kube.Patch(ctx, ns, name, map[string]any{"metadata": map[string]any{"resourceVersion": m["resourceVersion"],
 		"annotations": map[string]any{AnnotationRecoveries: strconv.Itoa(n + 1)}}}); err != nil {
-		w.log.Info(fmt.Sprintf("[incident] %s/%s: recovery skipped (%s)", ns, name, err))
+		w.log.Info(fmt.Sprintf("[incident] %s/%s: recovery skipped (%s)", ns, name, errText(err)))
 		return
 	}
 	if _, ok := state(incident); !ok {
 		if err := w.kube.PatchStatus(ctx, ns, name, map[string]any{"status": map[string]any{"state": "Analyzing"}}); err != nil {
-			w.log.Info(fmt.Sprintf("[incident] %s/%s: recovery skipped (%s)", ns, name, err))
+			w.log.Info(fmt.Sprintf("[incident] %s/%s: recovery skipped (%s)", ns, name, errText(err)))
 			return
 		}
 	}
@@ -1348,10 +1409,10 @@ func (w *Writer) Fire(ctx context.Context, alert Alert, records Records) {
 	}
 	prompt := BuildPrompt(name, "ALERT", alert.Where, alert.Description, alert.Runbook, alert.Source)
 	grace := IntervalSeconds(alert.Interval)
-	rows := func() ([]compare.Row, error) {
+	rows := func(ctx context.Context) ([]compare.Row, error) {
 		found, err := records(ctx, alert.Where, grace)
 		if err != nil { // without the records there is no comparison
-			return nil, &compare.NoVerdict{Reason: "the alert's records are unreadable: " + pyfmt.Cut(err.Error(), 200)}
+			return nil, &compare.NoVerdict{Reason: Because("the alert's records are unreadable", err), Err: err}
 		}
 		// HyperDX's ALERT is from its last evaluation; by now the window can hold no row, and a
 		// comparison over no records names no incident, which would open a duplicate.
@@ -1367,11 +1428,11 @@ func (w *Writer) Fire(ctx context.Context, alert Alert, records Records) {
 	span.SetAttributes(attrStaleSkipped.Int(staleSkipped))
 	switch {
 	case compare.IsNoVerdict(err):
-		log.Info(fmt.Sprintf("[incident] alert %s: no comparison verdict (%s); the next pass retries", key, err))
+		log.Info(fmt.Sprintf("[incident] alert %s: no comparison verdict (%s); the next pass retries", key, errText(err)))
 		return
 	case err != nil: // a failed write loses this firing, not the next one
-		log.Info(fmt.Sprintf("[err] alert %s: firing not recorded (%s)", key, err))
-		span.SetStatus(codes.Error, err.Error())
+		log.Info(fmt.Sprintf("[err] alert %s: firing not recorded (%s)", key, errText(err)))
+		span.SetStatus(codes.Error, errText(err))
 		return
 	}
 	span.SetAttributes(attrOpened.Bool(created != nil))
@@ -1434,8 +1495,8 @@ func (w *Writer) RunAnalysis(ctx context.Context, ns, name, prompt, key string) 
 	if r.unconfined {
 		// Nothing the agent said is kept: the incident opens for a person.
 		if err := w.openWith(ctx, ns, name, notConfined); err != nil {
-			log.Info(fmt.Sprintf("[err] incident %s/%s: not opened for a person (%s)", ns, name, err))
-			span.SetStatus(codes.Error, err.Error())
+			log.Info(fmt.Sprintf("[err] incident %s/%s: not opened for a person (%s)", ns, name, errText(err)))
+			span.SetStatus(codes.Error, errText(err))
 			return
 		}
 		log.Info(fmt.Sprintf("[incident] %s/%s: analysis discarded, it could not be confined to %s", ns, name, ns))
@@ -1446,8 +1507,8 @@ func (w *Writer) RunAnalysis(ctx context.Context, ns, name, prompt, key string) 
 	if r.st["howToFix"] == nil {
 		closed, err := w.giveUp(ctx, ns, name, r.st, r.transient != "")
 		if err != nil { // RecoverInterrupted handles it after a restart
-			log.Info(fmt.Sprintf("[err] incident %s/%s: analysis not written (%s)", ns, name, err))
-			span.SetStatus(codes.Error, err.Error())
+			log.Info(fmt.Sprintf("[err] incident %s/%s: analysis not written (%s)", ns, name, errText(err)))
+			span.SetStatus(codes.Error, errText(err))
 			return
 		}
 		outcome := "written (howToFix=no)"
@@ -1458,8 +1519,8 @@ func (w *Writer) RunAnalysis(ctx context.Context, ns, name, prompt, key string) 
 		return
 	}
 	if err := w.finish(ctx, ns, name, r.st, true); err != nil { // RecoverInterrupted handles it after a restart
-		log.Info(fmt.Sprintf("[err] incident %s/%s: analysis not written (%s)", ns, name, err))
-		span.SetStatus(codes.Error, err.Error())
+		log.Info(fmt.Sprintf("[err] incident %s/%s: analysis not written (%s)", ns, name, errText(err)))
+		span.SetStatus(codes.Error, errText(err))
 		return
 	}
 	log.Info(fmt.Sprintf("[ok] incident %s/%s: analysis written (howToFix=yes)", ns, name))
@@ -1543,7 +1604,8 @@ func (w *Writer) correction(ctx context.Context, ns, name string, first result) 
 		return result{st: map[string]any{}, unconfined: true, contextID: first.contextID}
 	}
 	if err != nil {
-		why = "its call failed: " + pyfmt.Cut(err.Error(), 300)
+		// The class of the failure: its own text can carry the model service's answer.
+		why = Because("its call failed", err) + "."
 	} else {
 		log.Info(fmt.Sprintf("[a2a] %s/%s: correction, %d chars, %d tool results", ns, name, pyfmt.Len(raw), len(ledger)))
 		// The corrected block describes the same investigation: the first turn's reads count too.
@@ -1629,12 +1691,16 @@ func parsed(prose string, v2 map[string]any, fixProblems []string, served *scrip
 // error cleared; a rollback's alone, and the rollback is left out with a missingContext line; any
 // other, and howToFix is dropped, error and missingContext say why, and every problem is one to
 // correct. A script known to be broken is never written.
+//
+// Only the correction quotes the script (Problem.String). error and missingContext name the script,
+// the line and the rule (Problem.Brief).
 func refuse(st, fix map[string]any, problems []scriptcheck.Problem) result {
-	var lines, others []string
+	var lines, all, others []string
 	for _, p := range problems {
 		lines = append(lines, p.String())
+		all = appendNew(all, p.Brief())
 		if p.Script != "rollback" {
-			others = append(others, p.String())
+			others = appendNew(others, p.Brief())
 		}
 	}
 	switch {
@@ -1650,7 +1716,7 @@ func refuse(st, fix map[string]any, problems []scriptcheck.Problem) result {
 		}
 		st["howToFix"] = kept
 		st["missingContext"] = withGap(st["missingContext"], fmt.Sprintf(
-			"No usable rollback (%s): undoing apply is left to whoever runs it.", strings.Join(lines, "; ")))
+			"No usable rollback (%s): undoing apply is left to whoever runs it.", strings.Join(all, "; ")))
 		st["error"] = nil
 		return result{st: st}
 	}
@@ -1660,6 +1726,14 @@ func refuse(st, fix map[string]any, problems []scriptcheck.Problem) result {
 	st["missingContext"] = withGap(st["missingContext"], pyfmt.Cut(
 		"No usable howToFix ("+why+"): the incident has no scripts to check or fix it.", 2000))
 	return result{st: st, correct: lines}
+}
+
+// appendNew is l with s, unless it holds it.
+func appendNew(l []string, s string) []string {
+	if slices.Contains(l, s) {
+		return l
+	}
+	return append(l, s)
 }
 
 // withGap is missingContext with line appended, at most 64 lines as the parser keeps.

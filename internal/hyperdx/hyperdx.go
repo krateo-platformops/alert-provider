@@ -217,6 +217,7 @@ func (c *Client) req(ctx context.Context, method, path string, body any) (any, e
 		var se *httpx.StatusError
 		if errors.As(err, &se) {
 			se.Throttled, se.RetryAfter = throttled, retryAfter
+			se.Body = reasons(se.Code, data) // by field and rule
 		}
 		return nil, err
 	}

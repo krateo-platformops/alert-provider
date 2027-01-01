@@ -62,10 +62,12 @@ jobs:
             # 3.8.0 / 2.46.0: krateo-observability today. 3.5.0 and 3.8.0 prove a metric below rule does not
             # fire on an empty window (the shortfall form); 3.2.0 proves it is left as written, and does not
             # misfire on a real value above the threshold, on a HyperDX that ignores formulas.
+            # 3.9.0 / 2.47.0: the same checks as for 3.8.0, on the next HyperDX.
             jq -cn '[
               {clickstack: "3.2.0", sha256: "f92d4a22c950e672981c6caa8d106e63a71fc88441cdb054a7cfef13fa17be95", image: "docker.hyperdx.io/hyperdx/hyperdx:2.35.0", formulas: "0"},
               {clickstack: "3.5.0", sha256: "a8a781cf8fb0c272351c39daf01ced7db85769eacd6f92fc18897b85f451513a", image: "docker.hyperdx.io/hyperdx/hyperdx:2.39.1", formulas: "1"},
-              {clickstack: "3.8.0", sha256: "a1992a26fe34adc372e8dc9f6d7708ba576b181a3ffec740bff7b88a9edfc6e9", image: "docker.hyperdx.io/hyperdx/hyperdx:2.46.0", formulas: "1"}
+              {clickstack: "3.8.0", sha256: "a1992a26fe34adc372e8dc9f6d7708ba576b181a3ffec740bff7b88a9edfc6e9", image: "docker.hyperdx.io/hyperdx/hyperdx:2.46.0", formulas: "1"},
+              {clickstack: "3.9.0", sha256: "4ae985c9012b3774992a50cb97667417ebbbc4a1a1585177ad5945cf4740224c", image: "docker.hyperdx.io/hyperdx/hyperdx:2.47.0", formulas: "1"}
             ]' > legs.json
           fi
           echo "legs=$(cat legs.json)" >> "$GITHUB_OUTPUT"

@@ -2,14 +2,21 @@ package incident
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"github.com/krateo-platformops/alert-provider/internal/compare"
 	"github.com/krateo-platformops/alert-provider/internal/httpx"
+	"github.com/krateo-platformops/alert-provider/internal/pyfmt"
 	"github.com/krateo-platformops/alert-provider/internal/report"
 )
 
@@ -42,6 +49,8 @@ func (w *Writer) ask(ctx context.Context, ns, prompt, contextID string) (string,
 func failureReason(err error) string {
 	var to *errTimedOut
 	var dns *net.DNSError
+	var timeout net.Error
+	var certificate *tls.CertificateVerificationError
 	switch {
 	case errors.As(err, &to):
 		return to.Error()
@@ -55,13 +64,101 @@ func failureReason(err error) string {
 		return "connection reset"
 	case strings.Contains(err.Error(), "read timed out"):
 		return "no data from the agent within the read timeout"
-	case errors.Is(err, context.DeadlineExceeded):
-		return "deadline exceeded"
+	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &timeout) && timeout.Timeout():
+		return "timeout"
 	case errors.Is(err, context.Canceled):
 		return "canceled"
+	case errors.As(err, &certificate):
+		return "the server's certificate was not accepted"
 	}
-	return "the call failed"
+	return callFailed
 }
+
+// callFailed is failureReason's answer for an error of no known class.
+const callFailed = "the call failed"
+
+// said is an error whose text this provider wrote whole: it quotes no answer, record or script, so a
+// log line may carry it (see errText).
+type said string
+
+func (e said) Error() string { return string(e) }
+
+// ErrNoTurn is a read of an alert's records that HyperDX's rate limit left no room for: Records
+// returns it, and the firing goes on without them (see openOrCover).
+const ErrNoTurn = said("HyperDX's rate limit left no room for the question")
+
+type atOnce struct{}
+
+// AtOnce is ctx for a read of an alert's records that must not wait for HyperDX's rate limit: it is
+// answered now or is ErrNoTurn.
+func AtOnce(ctx context.Context) context.Context { return context.WithValue(ctx, atOnce{}, true) }
+
+// IsAtOnce says ctx is AtOnce's.
+func IsAtOnce(ctx context.Context) bool { return ctx.Value(atOnce{}) != nil }
+
+// errText is err as a log line, a span and an Incident may carry it: the class of a failed call,
+// or what the API server said was wrong by reason, field and kind of cause. It is not the
+// error's own text: a refusal by the API server is its code, its reason and its fields, and an
+// HTTP error is its status.
+func errText(err error) string {
+	var own said
+	var nv *compare.NoVerdict
+	var api apierrors.APIStatus
+	switch {
+	case errors.As(err, &nv):
+		return nv.Error()
+	case errors.As(err, &own):
+		return own.Error()
+	case errors.As(err, &api):
+		return apiText(api.Status())
+	}
+	return failureReason(err)
+}
+
+// maxCauses is how many of the API server's causes apiText names.
+const maxCauses = 5
+
+// quotedKey is a map key in a field path, spec.x[key]; it is written as [...].
+// A list's index is.
+var quotedKey = regexp.MustCompile(`\[[^\]]*[^\]0-9][^\]]*\]`)
+
+// apiText is an API server's refusal as its code, its reason and its causes, each by field and type.
+func apiText(st metav1.Status) string {
+	out := strings.TrimSpace(fmt.Sprintf("the API answered %d %s", st.Code, st.Reason))
+	if st.Details == nil {
+		return out
+	}
+	var causes []string
+	for _, c := range st.Details.Causes {
+		if len(causes) == maxCauses {
+			causes = append(causes, fmt.Sprintf("and %d more", len(st.Details.Causes)-maxCauses))
+			break
+		}
+		field := pyfmt.Cut(quotedKey.ReplaceAllString(c.Field, "[...]"), 128)
+		if t := strings.TrimSpace(field + " " + string(c.Type)); t != "" {
+			causes = append(causes, t)
+		}
+	}
+	if len(causes) == 0 {
+		return out
+	}
+	return out + ": " + strings.Join(causes, ", ")
+}
+
+// Because is what with, in brackets, the class of err when it has one: "the question failed
+// (HTTP status 502)". It never carries the error's own text (see errText).
+func Because(what string, err error) string {
+	if t := errText(err); t != callFailed {
+		return what + " (" + t + ")"
+	}
+	return what
+}
+
+// plainError is err that prints as errText and still unwraps to err, for an error a caller logs.
+type plainError struct{ err error }
+
+func (e plainError) Error() string { return errText(e.err) }
+func (e plainError) Unwrap() error { return e.err }
 
 // GatewayRefusedGroup is the group the agent gateway must allow for the analysis to be possible.
 const GatewayRefusedGroup = "krateo:alert-provider"

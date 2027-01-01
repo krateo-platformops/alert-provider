@@ -352,7 +352,11 @@ state but `Resolved` and `Closed`. For each firing, the incident writer (`intern
    window, and those firings belong to the incident the fix resolved. A `Closed` incident gets no
    such window: after a human close, the next firing opens a new one;
 5. else, when the comparison gave no verdict, records nothing: whether the firing is a new problem
-   is unknown, and the next pass asks again;
+   is unknown, and the next pass asks again. The one exception is HyperDX's rate limit: a firing
+   whose records it keeps away for 3 minutes opens an incident (step 6) that names the newest open
+   one in `observability.krateo.io/related-to`. One: while that incident is open, the firings
+   after it wait for a verdict. The provider keeps this in memory, so after a restart one more can
+   open;
 6. otherwise creates `<alert>-<yyyymmdd-hhmmss>` (the firing's UTC time) with the label and
    `spec.alertRef`, `trigger: alert`, `prompt` and `triggeredAt`, in state `Analyzing`. The
    prompt names the alert, its `where` (at most 6,000 characters, the beginning and the end, with a note when text is
@@ -585,15 +589,15 @@ A cause outside those two is taken as `Person`, and logged. The provider watches
 request, and:
 
 1. clears the analysis, `howToFix`, `lastChecks`, `verifyingSince` and the `Reproduced`
-   condition, records the request in `status.reanalysis` (`at`, `feedback`, `count`, `cause`) and sets
-   `Analyzing`, in one status write conditioned on the incident's resourceVersion;
+   condition, records the request in `status.reanalysis` (`at`, `feedback`, `count`, `cause`; of a
+   `CheckNoVerdict` request's feedback, the check and its exit code) and sets `Analyzing`, in one status write conditioned on the incident's resourceVersion;
 2. removes `spec.reanalysis`, only after step 1 landed: incident-provider files an
    `ApplyActionStale` request only while no consumed request covers the stale episode, judged by
    `status.reanalysis.at`, so removing the request first could have it filed again;
 3. runs the RCA on a thread of its own (`<name>#reanalysis-<count>`), with the original prompt
-   plus the previous root cause or error, each previous script with its last result (and, for an
-   unknown result, what the run printed), the previous applyAction, and the feedback; then writes
-   it as in step 7 above.
+   plus the previous root cause or error, each previous script with the exit code of its last
+   run (not what the run printed), the previous applyAction, and the feedback (of a `CheckNoVerdict`
+   request, the check and its exit code); then writes it as in step 7 above.
 
 After the previous scripts, a previous `howToFix.applyAction` is its own section, titled exactly
 `Previous applyAction:`, with a ```` ```json ```` block of one line: `verb`, `apiVersion`,
@@ -649,7 +653,8 @@ it. That is the normal lifecycle of a new firing, not the automatic reanalysis c
   for an event (`compare.WorkloadOf` reads it back; a pod's name loses the suffixes its ReplicaSet,
   Job or DaemonSet gave it, `cart-7d9f8c9b5-x2k4q` is `cart`). An incident a firing opens carries
   `observability.krateo.io/workloads`, the workloads of its records, `<namespace>/<name>` comma
-  separated, and the prompt shows them under its root cause as `Workloads: cart in namespace
+  separated (added after the opening when HyperDX's rate limit holds the read: an incident does not
+  wait for its records), and the prompt shows them under its root cause as `Workloads: cart in namespace
   mobile`. At most 20 are named and the text has at most 2,000 characters; a workload is named whole
   or not at all, and the last entry then says how many are left out, at the least: `and 30 more`. A
   full list (20 names, or one that leaves some out) cannot say that a workload is another one, so
@@ -768,7 +773,7 @@ It is written at the first refusal, when the reason changes, and every 23 hours 
 | by HyperDX, a new Alert | `Invalid` | False, `BlockedUntilSpecChange`, with the reason | no |
 | by HyperDX, a change | `SpecDrift` | True | as before the change; the change is not, or not fully, in force |
 
-`status.error` holds the reason in all three. What HyperDX refused is tried again with backoff and needs no action once HyperDX accepts it. HyperDX's answer is cut to 300 characters, and from the place where it repeats the Alert's own condition it is left out. A login error, a rate limit, a timeout or a 5xx is no refusal: the pass fails or is deferred, and `Synced` says why.
+`status.error` holds the reason in all three. What HyperDX refused is tried again with backoff and needs no action once HyperDX accepts it. The reason names the field and the rule, as in `HyperDX answered 400: thresholdType: Invalid enum value`, in at most 300 characters; an answer in words the provider does not know is named by its length. A login error, a rate limit, a timeout or a 5xx is no refusal: the pass fails or is deferred, and `Synced` says why.
 
 ## A deleted Alert
 

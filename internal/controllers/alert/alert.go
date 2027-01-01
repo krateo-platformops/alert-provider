@@ -43,6 +43,7 @@ import (
 	prv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
 	"github.com/krateo-platformops/provider-runtime/pkg/logging"
 	"github.com/krateo-platformops/provider-runtime/pkg/meta"
+	"github.com/krateo-platformops/provider-runtime/pkg/ratelimit"
 	"github.com/krateo-platformops/provider-runtime/pkg/ratelimiter"
 	"github.com/krateo-platformops/provider-runtime/pkg/reconciler"
 	"github.com/krateo-platformops/provider-runtime/pkg/resource"
@@ -122,7 +123,7 @@ func Setup(mgr ctrl.Manager, o Options) error {
 	sc := newScope(o.Namespace, o.PlatformNamespaces)
 	f := &firings{home: o.Namespace, scope: sc, interval: o.Controller.PollInterval, fire: o.Writer.Fire, fireAggregated: o.Writer.FireAggregated, ctx: o.FiringContext,
 		recoveredAfter: o.Writer.RecoveredAfter(), recovered: func(ctx context.Context, r incident.Recovered) { o.Writer.CloseRecovered(ctx, r) },
-		hdx: o.HyperDX, log: log, last: map[types.UID]time.Time{}, run: func(f func()) { go f() }, events: events}
+		hdx: o.HyperDX, turns: o.Controller.RateLimitGovernor, log: log, last: map[types.UID]time.Time{}, run: func(f func()) { go f() }, events: events}
 	c := &connector{
 		home:     o.Namespace,
 		scope:    sc,
@@ -372,7 +373,7 @@ func (c *connector) emptyWindow(ctx context.Context, hdx *hyperdx.Client) emptyW
 		if v, err := hdx.Version(ctx); err == nil {
 			c.ver, c.verAt = v, time.Now()
 		} else if c.ver == "" {
-			c.log.Info(fmt.Sprintf("[reconciler] HyperDX version unreadable (%v): metric below rules are pushed as written", err))
+			c.log.Info("[reconciler] " + incident.Because("HyperDX version unreadable", err) + ": metric below rules are pushed as written")
 		}
 	}
 	ok, known := hyperdx.SupportsFormulas(c.ver)
@@ -454,7 +455,7 @@ func (c *connector) noteWindowRead(err error) {
 		c.winErr = ""
 	case err.Error() != c.winErr:
 		c.winErr = err.Error()
-		c.log.Info(fmt.Sprintf("[reconciler] cannot read the maintenance windows; none is applied and no firing is suppressed: %v", err))
+		c.log.Info("[reconciler] " + incident.Because("cannot read the maintenance windows; none is applied and no firing is suppressed", err))
 	}
 }
 
@@ -824,7 +825,6 @@ func failed(a *v1alpha1.Alert, err error) error {
 // still mirrored, so a firing alert stays visible, and Ready stands: the live alert goes on being
 // evaluated. Content that HyperDX refused is also said as a refusal.
 func (e *external) specDrift(ctx context.Context, a *v1alpha1.Alert, err error) error {
-	err = e.answered(a, err)
 	if why := contentRefusal(err); why != "" {
 		e.sayRefused(ctx, a, why+" (the changed spec is not, or not fully, in force)")
 	}
@@ -1288,7 +1288,13 @@ type firings struct {
 	recoveredAfter time.Duration
 	ctx            context.Context
 	hdx            func() *hyperdx.Client
-	log            logging.Logger
+	// turns is provider-runtime's rate-limit governor, which holds the Alerts' passes while HyperDX
+	// refuses calls for its rate limit; a firing's read of its records waits with them (see inTurn).
+	// nil waits for nothing.
+	turns *ratelimit.Governor
+	// wait waits d, and is false when ctx ended first; nil is a real timer.
+	wait func(ctx context.Context, d time.Duration) bool
+	log  logging.Logger
 	// run runs a firing; off the reconcile, in its own goroutine.
 	run func(func())
 	// events records on an Alert the firing a MaintenanceWindow suppressed; nil records nothing.
@@ -1401,12 +1407,85 @@ func (f *firings) start(ctx context.Context, a *v1alpha1.Alert, source map[strin
 		// The same condition the HyperDX alert evaluates.
 		scoped, why := f.scope.where(a.Namespace, where)
 		if why != "" {
-			return nil, errors.New(why)
+			return nil, &compare.NoVerdict{Reason: why}
 		}
-		return hdx.RecordCounts(ctx, sourceID, scoped, seconds, group)
+		var rows []compare.Row
+		err := f.inTurn(ctx, hdx.RateLimitKey(), func(ctx context.Context, waited time.Duration) error {
+			var err error
+			// The window reaches back over the wait too: the records that fired the alert are as old.
+			rows, err = hdx.RecordCounts(ctx, sourceID, scoped, seconds+int((waited+time.Second-1)/time.Second), group)
+			return err
+		})
+		return rows, err
 	}
 	fireCtx := tracing.Detach(f.ctx, ctx)
 	f.run(func() { f.fire(fireCtx, alert, records) })
+}
+
+// inTurn asks HyperDX a question that is not part of a pass, as the passes ask theirs: not while
+// HyperDX refuses calls for its rate limit, and again after a refusal, once the time it named is
+// over. The refusal is reported to the governor, so the passes wait for it too. It gives up with
+// incident.ErrNoTurn, and the refusal when there was one, rather than wait longer than maxTurn; with
+// incident.AtOnce it does not wait at all. ask is told how long it has waited.
+//
+// It reads the governor and takes no slot: the key has one, and a pass that found it taken would be
+// deferred.
+func (f *firings) inTurn(ctx context.Context, key string, ask func(ctx context.Context, waited time.Duration) error) error {
+	if f.turns == nil {
+		return ask(ctx, 0)
+	}
+	ctx = ratelimit.WithSink(ctx, f.turns)
+	wait := f.wait
+	if wait == nil {
+		wait = sleep
+	}
+	var waited time.Duration
+	longest, last := maxTurn, error(incident.ErrNoTurn)
+	if incident.IsAtOnce(ctx) {
+		longest = 0
+	}
+	for {
+		hold := heldFor(f.turns, key)
+		if hold <= 0 {
+			err := ask(ctx, waited)
+			if _, refused := httpx.Throttled(err); !refused {
+				return err
+			}
+			last, hold = fmt.Errorf("%w: %w", incident.ErrNoTurn, err), max(heldFor(f.turns, key), time.Second)
+		}
+		if waited+hold > longest {
+			return last
+		}
+		if !wait(ctx, hold) {
+			return ctx.Err()
+		}
+		waited += hold
+	}
+}
+
+// maxTurn is the longest inTurn waits: HyperDX's limit is per minute, so it covers two refusals.
+const maxTurn = 3 * time.Minute
+
+// heldFor is how long the governor still holds key, 0 when it does not. A little is added, so the
+// next call comes after the time HyperDX named and not on it.
+func heldFor(g *ratelimit.Governor, key string) time.Duration {
+	for _, k := range g.Snapshot().Keys {
+		if k.Key == key && k.SecondsToReset > 0 {
+			return time.Duration(k.SecondsToReset*float64(time.Second)) + 50*time.Millisecond
+		}
+	}
+	return 0
+}
+
+func sleep(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
 }
 
 // aggregatedFiring is what an aggregated Alert's firing carries: its rule and the groups status

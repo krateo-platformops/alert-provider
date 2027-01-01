@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -47,6 +48,7 @@ func (w *Writer) Reanalyze(ctx, run context.Context, ns, name string) (err error
 		attrIncidentNamespace.String(ns), attrIncident.String(name)))
 	defer func() {
 		if err != nil {
+			err = plainError{err} // the controller logs it
 			span.SetStatus(codes.Error, err.Error())
 		}
 		span.End()
@@ -83,8 +85,8 @@ func (w *Writer) Reanalyze(ctx, run context.Context, ns, name string) (err error
 		feedback := str(req, "feedback")
 		cause, known := reanalysisCause(req)
 		if !known {
-			log.Info(fmt.Sprintf("[incident] %s/%s: spec.reanalysis.cause %s is not one of %s, taken as %s",
-				ns, name, pyfmt.Repr(pyfmt.Cut(pyfmt.Str(req["cause"]), 64)), strings.Join(causes, ", "), CausePerson))
+			log.Info(fmt.Sprintf("[incident] %s/%s: spec.reanalysis.cause (%d characters) is not one of %s, taken as %s",
+				ns, name, pyfmt.Len(pyfmt.Str(req["cause"])), strings.Join(causes, ", "), CausePerson))
 		}
 		prev, _ := status(incident)["reanalysis"].(map[string]any)
 		count := int64(1)
@@ -93,8 +95,12 @@ func (w *Writer) Reanalyze(ctx, run context.Context, ns, name string) (err error
 				count = i + 1
 			}
 		}
+		kept := feedback
+		if cause == CauseCheckNoVerdict { // what the check printed stays out of the status too
+			kept = checkResults(feedback)
+		}
 		st := map[string]any{"state": "Analyzing",
-			"reanalysis": map[string]any{"at": pyfmt.Isoformat(w.now()), "feedback": nilIfEmpty(feedback), "count": count,
+			"reanalysis": map[string]any{"at": pyfmt.Isoformat(w.now()), "feedback": nilIfEmpty(kept), "count": count,
 				"cause": cause}}
 		for _, k := range analysisKeys {
 			st[k] = nil
@@ -115,14 +121,14 @@ func (w *Writer) Reanalyze(ctx, run context.Context, ns, name string) (err error
 		// The incident is Analyzing: a request left behind by a failure here is dropped as
 		// unanswered on the next reconcile, and the analysis runs either way.
 		if err := w.dropRequest(ctx, ns, name); err != nil {
-			log.Info(fmt.Sprintf("[err] incident %s/%s: spec.reanalysis not removed (%s)", ns, name, err))
+			log.Info(fmt.Sprintf("[err] incident %s/%s: spec.reanalysis not removed (%s)", ns, name, errText(err)))
 		}
 		span.SetAttributes(attrReanalysis.Int64(count))
 		runCtx := tracing.Detach(run, ctx)
 		w.spawn(func() { w.RunAnalysis(runCtx, ns, name, prompt, fmt.Sprintf("%s#reanalysis-%d", name, count)) })
 		return nil
 	}
-	return fmt.Errorf("incident %s/%s: no status write succeeded in %d attempts", ns, name, writeAttempts)
+	return said(fmt.Sprintf("incident %s/%s: no status write succeeded in %d attempts", ns, name, writeAttempts))
 }
 
 // answeredStates are the states in which Reanalyze answers a request. See answers.
@@ -181,8 +187,8 @@ func withCondition(conds any, c map[string]any) []any {
 
 // A reanalysis request's cause: a person (the portal's Re-run analysis; also when absent), or
 // incident-provider: when the cluster stops serving what the applyAction targets
-// (ApplyActionStale), or when a check's first run gave no verdict (CheckNoVerdict: exit 2, its
-// output in the request's feedback).
+// (ApplyActionStale), or when a check's first run gave no verdict (CheckNoVerdict: exit 2; the
+// request's feedback names the check).
 const (
 	CausePerson           = "Person"
 	CauseApplyActionStale = "ApplyActionStale"
@@ -216,7 +222,8 @@ var scriptOrder = []string{"precondition", "apply", "verify", "rollback"}
 
 // ReanalysisPrompt is the RCA prompt of a reanalysis: the incident's original prompt with, before
 // its output instructions, why it is analyzed again (cause), the previous analysis, the results
-// its scripts gave, and the feedback.
+// its scripts gave, and the feedback. The results are the exit codes: what a script printed is not in
+// it (see lastRun and checkResults).
 func ReanalysisPrompt(original string, incident map[string]any, feedback, cause string) string {
 	base := strings.TrimSuffix(original, report.Instructions)
 	st := status(incident)
@@ -232,13 +239,16 @@ func ReanalysisPrompt(original string, incident map[string]any, feedback, cause 
 	case CauseCheckNoVerdict:
 		b.WriteString("A check of the previous analysis gave no verdict on its first run: it exited 2, so the incident " +
 			"controller can never tell whether the problem holds or the fix worked. The previous analysis is below, " +
-			"with what that run printed. Write checks that run against this cluster and answer 0 or 1.")
+			"with the exit code of that run. Write checks that run against this cluster and answer 0 or 1.")
 		feedbackTitle = "Why the analysis is requested again:"
 	default:
 		b.WriteString("A person asked for a new analysis of this incident. The previous one is below; it may be wrong.")
 	}
 	b.WriteString(" Diagnose again from the live cluster rather than restating it, and write scripts that run. " +
-		"A script whose last run gave no verdict (an exit other than 0 or 1) is broken: its output says why.")
+		"A script whose last run gave no verdict (an exit other than 0 or 1) is broken: run its reads yourself to see why.")
+	if cause == CauseCheckNoVerdict {
+		feedback = checkResults(feedback)
+	}
 	if feedback != "" {
 		b.WriteString("\n\n" + feedbackTitle + "\n\n```text\n" + feedback + "\n```")
 	}
@@ -315,7 +325,23 @@ func condition(st map[string]any, t string) (map[string]any, bool) {
 	return nil, false
 }
 
-// lastRun describes a lastChecks entry.
+// checkResult is a line of a CheckNoVerdict request's feedback up to the check's exit code; what
+// follows is what the check printed.
+var checkResult = regexp.MustCompile(`(?m)^(precondition|verify): exit [0-9]{1,3}\b`)
+
+// checkResults is a CheckNoVerdict request's feedback without what the checks printed: each check and
+// its exit code, "" when it names none.
+func checkResults(feedback string) string {
+	var out []string
+	for _, r := range checkResult.FindAllString(feedback, -1) {
+		out = appendNew(out, r)
+	}
+	return strings.Join(out, "\n")
+}
+
+// lastRun describes a lastChecks entry: its exit code and since when. What the script printed is
+// not in it: the assistant has the script and its exit code, and runs the script's reads itself when it
+// needs more.
 func lastRun(c map[string]any) string {
 	out := "Its last run gave no exit code"
 	if v, ok := c["exit"]; ok && v != nil {
@@ -323,9 +349,6 @@ func lastRun(c map[string]any) string {
 	}
 	if s := str(c, "since"); s != "" {
 		out += " (since " + s + ")"
-	}
-	if o := str(c, "output"); o != "" {
-		return out + " and printed:\n\n```text\n" + o + "\n```"
 	}
 	return out + "."
 }

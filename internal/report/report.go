@@ -53,8 +53,6 @@ const (
 	ownerEvidenceMax     = 8
 	ownerEvidenceRefMax  = 512
 	ownerEvidenceNoteMax = 300
-	// shownMax bounds a model-written value quoted in a log line.
-	shownMax = 64
 )
 
 // StatusKeys are the parsed keys the writer puts under the Incident's status. Parse also returns
@@ -320,7 +318,7 @@ func trace(v any, nSources int) []map[string]any {
 // refuse the whole status write, so each is coerced (category to other, a given owner to
 // unknown), and ownerEvidence keeps only the items the CRD accepts. Without an owner (missing or
 // null) both owner and ownerEvidence are left out: the CRD reads that as "not assessed". The second value says what was coerced,
-// for the log; it quotes the coerced value and nothing else the model wrote.
+// for the log, by field, rule and length: it quotes nothing the model wrote.
 func rootCause(v any) (map[string]any, []string) {
 	o := obj(v, "statement")
 	if o == nil {
@@ -389,7 +387,7 @@ func ownerEvidence(v any) ([]map[string]any, []string) {
 		}
 		kind, ok := s(m["kind"])
 		if !ok || !contains(ownerEvidenceKinds, strings.ToLower(kind)) {
-			notes = append(notes, fmt.Sprintf("%s dropped: kind %s is not one of %s", at, shown(m["kind"]),
+			notes = append(notes, fmt.Sprintf("%s dropped: kind%s is not one of %s", at, size(m["kind"]),
 				strings.Join(ownerEvidenceKinds, ", ")))
 			continue
 		}
@@ -417,16 +415,19 @@ func ownerEvidence(v any) ([]map[string]any, []string) {
 
 // outOfEnum is the log note for a value outside its enum, written as fallback.
 func outOfEnum(field string, v any, enum []string, fallback string) string {
-	return fmt.Sprintf("%s %s is not one of %s, written as %s", field, shown(v), strings.Join(enum, ", "), fallback)
+	return fmt.Sprintf("%s%s is not one of %s, written as %s", field, size(v), strings.Join(enum, ", "), fallback)
 }
 
-// shown is a value as a log line quotes it: its repr, cut at shownMax characters.
-func shown(v any) string {
-	r := pyfmt.Repr(v)
-	if pyfmt.Len(r) > shownMax {
-		return pyfmt.Cut(r, shownMax) + "…"
+// size is what a log line or missingContext says of a value the model gave, after the field's name:
+// its length, or that it is missing or no text. Not the value.
+func size(v any) string {
+	if v == nil {
+		return " (missing)"
 	}
-	return r
+	if t, ok := v.(string); ok {
+		return fmt.Sprintf(" (%d characters)", pyfmt.Len(t))
+	}
+	return " (not a text)"
 }
 
 // script is the script, or why it is unusable. A list of lines is joined. A script over
@@ -473,7 +474,7 @@ func applyAction(v any) (map[string]any, string) {
 	}
 	verb, _ := m["verb"].(string)
 	if _, isStr := m["verb"].(string); !isStr || !contains(actionVerbs, verb) {
-		return nil, fmt.Sprintf("verb %s is not one of %s", pyfmt.Repr(m["verb"]), strings.Join(actionVerbs, ", "))
+		return nil, fmt.Sprintf("verb%s is not one of %s", size(m["verb"]), strings.Join(actionVerbs, ", "))
 	}
 	out := map[string]any{"verb": verb}
 	for _, f := range []struct {
