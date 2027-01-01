@@ -226,7 +226,9 @@ func run(log logging.Logger) error {
 		DefaultAlerts: getenv("DEFAULT_ALERTS_JSON", ""), PlatformNamespaces: strings.Split(getenv("PLATFORM_NAMESPACES", ""), ","), Writer: writer, Windows: windows, KindCheck: interval, Log: log,
 		DeleteWait: envDuration("DELETE_WAIT", "1h"),
 		Evaluating: alert.EvaluatingOptions{After: envDuration("NOT_EVALUATING_AFTER", "15m"), MinAlerts: envInt("NOT_EVALUATING_MIN_ALERTS", 3, 1),
-			Platform: &incident.Platform{Namespace: namespace, Kube: incident.NewKube(mgr.GetAPIReader(), mgr.GetClient()), Log: log}}}
+			Platform:   &incident.Platform{Namespace: namespace, Kube: incident.NewKube(mgr.GetAPIReader(), mgr.GetClient()), Log: log},
+			AlertAfter: envDuration("ALERT_NOT_EVALUATING_AFTER", "30m"),
+			Alerts:     &incident.NotEvaluated{Kube: incident.NewKube(mgr.GetAPIReader(), mgr.GetClient()), Log: log}}}
 	reconcilerEnabled := strings.ToLower(getenv("RECONCILER_ENABLED", "true")) == "true"
 	switch {
 	case !reconcilerEnabled:

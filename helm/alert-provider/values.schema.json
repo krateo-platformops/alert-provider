@@ -204,6 +204,13 @@
           "description": "The platform incident needs more than half of the Alerts it has seen, and at least this many.",
           "default": 3
         },
+        "alertNotEvaluatingAfter": {
+          "type": "string",
+          "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$",
+          "title": "Alert whose query keeps failing: delay",
+          "description": "Go duration (at least 5m, \"0\" = off) the query of one Alert must keep failing before an incident for that Alert opens in its namespace. Not while the platform incident hyperdx-not-evaluating is open or its majority is counting.",
+          "default": "30m"
+        },
         "deleteWait": {
           "type": "string",
           "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$",

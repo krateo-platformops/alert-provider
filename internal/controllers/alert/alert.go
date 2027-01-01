@@ -85,8 +85,8 @@ type Options struct {
 	// the declared windows, and a window's creation, end or deletion reconciles them. Without it
 	// no window is read, as in a cluster whose CRD chart predates the kind.
 	Windows bool
-	// Evaluating are the rules of the platform incident (evaluating.go): zero After or no Platform leaves only the
-	// Evaluating condition of each Alert.
+	// Evaluating are the rules of the platform incident (evaluating.go) and of the incident of an Alert whose query keeps
+	// failing (unevaluated.go): with both off only the Evaluating condition of each Alert is left.
 	Evaluating EvaluatingOptions
 	// DeleteWait is how long after its deletion an Alert is kept while HyperDX does not delete its alert (deletion.go); zero
 	// lets it go at the first failure.
@@ -137,6 +137,7 @@ func Setup(mgr ctrl.Manager, o Options) error {
 		windows:  windowSource{kube: mgr.GetClient(), served: o.Windows},
 		log:      log,
 		eval:     newEvaluating(o.Evaluating, o.Controller.PollInterval, log),
+		own:      newUnevaluated(o.Evaluating, o.Controller.PollInterval, log),
 		// The API reader: a cached read of one Namespace would list and watch them all.
 		deletions: deletions{wait: o.DeleteWait, home: o.Namespace, kube: mgr.GetAPIReader()},
 	}
@@ -335,6 +336,8 @@ type connector struct {
 	log      logging.Logger
 	// eval counts the Alerts HyperDX could not evaluate; nil judges nothing.
 	eval *evaluating
+	// own reports each Alert whose query keeps failing; nil reports none.
+	own *unevaluated
 	// refusals is when each refusal was last logged.
 	refusals refusalLog
 	// deletions bounds how long deleted Alerts wait for HyperDX.
@@ -406,6 +409,7 @@ func (e *external) unreachable(ctx context.Context, a *v1alpha1.Alert, err error
 	}
 	a.SetConditions(unreachableCondition())
 	e.noteEvaluation(ctx, a, true)
+	e.noteOwn(ctx, a, reading{})
 }
 
 // Connect opens a pass: a new HyperDX client, so the pass reads the dashboards afresh, and the
@@ -418,7 +422,7 @@ func (c *connector) Connect(ctx context.Context, mg resource.Managed) (reconcile
 	}
 	hdx := c.hdx()
 	hdx.OnWrite, hdx.ThrottleDefault = c.alerts.invalidate, c.interval
-	e := &external{home: c.home, scope: c.scope, kube: c.kube, hdx: hdx, alerts: c.alerts, firings: c.firings, eval: c.eval, refusals: &c.refusals, deletions: &c.deletions, log: c.log.WithValues("alert", a.Namespace+"/"+a.Name)}
+	e := &external{home: c.home, scope: c.scope, kube: c.kube, hdx: hdx, alerts: c.alerts, firings: c.firings, eval: c.eval, own: c.own, refusals: &c.refusals, deletions: &c.deletions, log: c.log.WithValues("alert", a.Namespace+"/"+a.Name)}
 	if meta.WasDeleted(a) {
 		return e, nil // removing the HyperDX objects needs neither
 	}
@@ -510,6 +514,7 @@ type external struct {
 	throttled error // Connect's calls were refused for the rate limit
 	firings   *firings
 	eval      *evaluating
+	own       *unevaluated
 	refusals  *refusalLog
 	deletions *deletions
 	// maint is the windows and the instant this pass judges at.
@@ -1002,9 +1007,8 @@ func (e *external) observe(ctx context.Context, mg resource.Managed) (reconciler
 	a.SetConditions(prv1.Available())
 	// Whether HyperDX could run this Alert's query. A failed one leaves the state as it was, so an OK read here may be old;
 	// the platform incident counts the Alerts that say so, except those a declared maintenance window explains.
-	kind, failing, reported := queryFailure(alert, e.maint.at, recentWindow(a))
-	a.SetConditions(evaluatingCondition(kind, reported))
-	e.noteEvaluation(ctx, a, failing)
+	found := readEvaluation(a, alert, e.maint.at)
+	e.noteEvaluation(ctx, a, notEvaluating(a))
 
 	// The tile first: it decides what is evaluated, so pushing a threshold against a stale query
 	// would briefly evaluate the new bound over the old one. A log alert compares its `where`; a
@@ -1051,9 +1055,10 @@ func (e *external) observe(ctx context.Context, mg resource.Managed) (reconciler
 	e.plan.drift = hyperdx.AlertDrift(alert, hyperdxName(e.home, a), e.fields(a))
 
 	e.firings.start(ctx, a, e.rows, st, e.maint)
-	// An Alert that this pass will push to is not judged: its OK is the one from before the push.
+	// An Alert that this pass will push to is not judged: its OK, or its failed query, is the one from before the push.
 	if e.plan.deleteShared == "" && !e.plan.where && len(e.plan.drift) == 0 {
 		e.firings.recover(ctx, a, liveState(alert), e.maint, e.evidence(a), e.specDigest(a))
+		e.noteOwn(ctx, a, found)
 	}
 	if e.plan.deleteShared != "" || e.plan.where || len(e.plan.drift) > 0 {
 		return reconciler.ExternalObservation{ResourceExists: true, ResourceUpToDate: false, Diff: e.plan.String()}, nil
@@ -1261,6 +1266,7 @@ func (e *external) Delete(ctx context.Context, mg resource.Managed) error {
 	defer annotate(ctx, mg)
 	e.firings.forget(a.UID)
 	e.eval.forget(a.UID)
+	e.own.forget(a.UID)
 	e.refusals.forget(a.UID)
 	if err := e.remove(ctx, a); err != nil {
 		return e.notRemoved(ctx, a, err)

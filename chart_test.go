@@ -316,6 +316,37 @@ func TestThePlatformIncidentKnobsReachTheDeployment(t *testing.T) {
 	}
 }
 
+// The delay of the incident of one Alert reaches the Deployment at its default and as set, and the provider reads that variable.
+// MUTATION: dropping ALERT_NOT_EVALUATING_AFTER from the Deployment, or changing its default, fails this.
+func TestTheDelayOfAnAlertsOwnIncidentReachesTheDeployment(t *testing.T) {
+	for _, c := range []struct {
+		set  []string
+		want string
+	}{
+		{nil, "30m"},
+		{[]string{"--set", "config.alertNotEvaluatingAfter=2h"}, "2h"},
+		{[]string{"--set-string", "config.alertNotEvaluatingAfter=0"}, "0"},
+	} {
+		dep, _ := render(t, c.set...)
+		got := "absent"
+		for _, e := range dep.Spec.Template.Spec.Containers[0].Env {
+			if e.Name == "ALERT_NOT_EVALUATING_AFTER" {
+				got = e.Value
+			}
+		}
+		if got != c.want {
+			t.Errorf("%v: ALERT_NOT_EVALUATING_AFTER = %q, want %q", c.set, got, c.want)
+		}
+	}
+	src, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(src), `AlertAfter: envDuration("ALERT_NOT_EVALUATING_AFTER", "30m")`) {
+		t.Error("main.go does not read ALERT_NOT_EVALUATING_AFTER")
+	}
+}
+
 // The wait of a deleted Alert reaches the Deployment at its default and as set, and the schema refuses what is no duration.
 // MUTATION: dropping DELETE_WAIT from the Deployment, or changing its default, fails this.
 func TestTheDeleteWaitReachesTheDeployment(t *testing.T) {
