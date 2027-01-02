@@ -1,0 +1,46 @@
+{{- /*
+krateo-alert-provider: which connections reach the alert-provider pod. Rendered only with
+networkPolicy.enabled. Port 8080 (the webhook and GET /healthz) and the ports of
+networkPolicy.extraPorts take connections from the pods networkPolicy.hyperdx names, and the rules of
+networkPolicy.extraIngress stand beside that one as they are written. The kubelet's readiness probe comes
+from the pod's own node, which a network plugin lets through; a mesh can change that address, and then it
+needs a rule in extraIngress. Ingress only: what the pod itself opens is not limited.
+*/ -}}
+{{- with .Values.networkPolicy }}
+{{- if .enabled }}
+{{- $namespace := (.hyperdx).namespace | required "networkPolicy.hyperdx.namespace is empty: name the namespace of HyperDX's pods" }}
+{{- range $key, $_ := (.hyperdx).podLabels }}
+{{- if not (regexMatch "^([a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?/)?[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$" $key) }}
+{{- fail (printf "networkPolicy.hyperdx.podLabels: %q is not a label key" $key) }}
+{{- end }}
+{{- end }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: krateo-alert-provider
+  namespace: krateo-system
+spec:
+  podSelector:
+    matchLabels: { app: krateo-alert-provider }
+  policyTypes: ["Ingress"]
+  ingress:
+    # One element: the namespace and the labels together name the pods.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $namespace | quote }}
+          podSelector:
+            matchLabels:
+              {{- toYaml ((.hyperdx).podLabels | default (dict "app" "krateo-clickstack")) | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 8080
+{{- range .extraPorts }}
+        - protocol: TCP
+          port: {{ int . }}
+{{- end }}
+{{- with .extraIngress }}
+    {{- toYaml . | nindent 4 }}
+{{- end }}
+{{- end }}
+{{- end }}

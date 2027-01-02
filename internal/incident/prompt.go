@@ -101,7 +101,8 @@ func PatchPrompt(problems []string) string {
 // exists because a HyperDX alert needs a channel; the body is hyperdx.DefaultWebhookBody.
 //
 // Of the notification's body it logs only the group line (a grouped alert's series), never the
-// rest: a body can quote the records it counted. It logs the eventId too, when there is one.
+// rest: a body can quote the records it counted. It logs the eventId too, when there is one. The
+// name and the group are cut to 1,000 characters, the state and the eventId to 100.
 func Process(log logging.Logger, payload any) {
 	p, _ := payload.(map[string]any)
 	title := ""
@@ -122,7 +123,7 @@ func Process(log logging.Logger, payload any) {
 	if state == "" {
 		state = "?"
 	}
-	line := fmt.Sprintf("[webhook] %s %s", pyfmt.Repr(title), state)
+	line := fmt.Sprintf("[webhook] %s %s", pyfmt.Repr(pyfmt.Cut(title, 1000)), pyfmt.Cut(state, 100))
 	if body, ok := p["body"].(string); ok {
 		if g := Group(body); g != "" {
 			line += fmt.Sprintf(" group=%q", pyfmt.Cut(g, 1000))
@@ -140,7 +141,7 @@ func Process(log logging.Logger, payload any) {
 // unquoted "Group: " line, e.g. one a message writes itself.
 func Group(body string) string {
 	unquoted := ""
-	for _, l := range strings.Split(body, "\n") {
+	for l := range strings.SplitSeq(body, "\n") {
 		rest, ok := strings.CutPrefix(strings.TrimSpace(l), "Group: ")
 		if !ok {
 			continue

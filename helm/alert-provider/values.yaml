@@ -169,6 +169,35 @@ crdReaderGroups: []
 # ClusterRole: tenants' Alerts in their own namespaces stay out of reach.
 alertPatcherGroups: []
 
+# The NetworkPolicy krateo-alert-provider (ingress only) for the alert-provider pod. The policy needs a
+# network plugin that enforces it where the pod runs.
+networkPolicy:
+  # true: port 8080 takes connections only from the pods `hyperdx` names and from the senders extraIngress
+  # adds. Off by default, because the chart cannot see where HyperDX runs: with a `hyperdx` that does not
+  # match, its notifications do not arrive, and HyperDX waits about half a minute for each before it goes
+  # on, so all its alert checks, and the incidents they lead to, come late. Check `hyperdx` before and the
+  # notifications after (docs/configuration.md, "Who reaches the pod"). Switching it does not restart the
+  # pod.
+  enabled: false
+  # The pods that send the notifications: HyperDX's app pod, which also runs the alert checks. The
+  # defaults are those of the krateo-observability chart in krateo-system, whatever its release's name.
+  hyperdx:
+    # The namespace, by its label kubernetes.io/metadata.name. It can't be empty while the policy is on.
+    namespace: krateo-system
+    # Every label a pod must carry. Empty (default): app: krateo-clickstack, the label of that chart's
+    # HyperDX pod. Labels set here take its place.
+    podLabels: {}
+  # More TCP ports of the pod, as numbers, that take connections from the same pods: for a mesh that
+  # brings connections in on a port of its own, e.g. [15008].
+  extraPorts: []
+  # More ingress rules, as a NetworkPolicy has them, added beside the one for `hyperdx`: for connections
+  # from another address or from other pods, such as the health checks or a proxy of a mesh. Each names its
+  # senders in `from`; without `ports` it opens every port of the pod to them, and an empty selector
+  # names every pod or namespace. For example:
+  #   - from: [{ipBlock: {cidr: 192.0.2.10/32}}]
+  #     ports: [{protocol: TCP, port: 8080}]
+  extraIngress: []
+
 # What the root-cause analysis may READ in the cluster. Its Kubernetes tool calls run as the Group
 # krateo:alert-provider (templates/deployment.yaml, ClusterRole krateo-alert-provider-observer),
 # which holds get, list and watch on an explicit list and nothing else. It never reads Secrets,

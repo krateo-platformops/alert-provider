@@ -36,6 +36,11 @@ timestamp: 2026-08-20T00:00:00Z
 | `config.reconcileInterval` | `60` | seconds between reconciler passes; each pass that finds an alert ALERT is one firing |
 | `crdReaderGroups` | `[]` | groups granted `get` on `customresourcedefinitions/alerts.observability.krateo.io` only (the alert edit drawer's read); empty renders nothing |
 | `alertPatcherGroups` | `[]` | groups granted `patch` on `alerts` in the release namespace only (Role + RoleBinding; approving a fix in the portal); empty renders nothing |
+| `networkPolicy.enabled` | `false` | a NetworkPolicy (ingress only) for the alert-provider pod: port 8080 takes connections only from HyperDX's pods and what `networkPolicy.extraIngress` adds. See [Who reaches the pod](#who-reaches-the-pod) |
+| `networkPolicy.hyperdx.namespace` | `krateo-system` | the namespace of HyperDX's pods; not empty while the policy is on |
+| `networkPolicy.hyperdx.podLabels` | `{}` | the labels of HyperDX's pods, all of them; empty is `app: krateo-clickstack`, and labels set here take its place |
+| `networkPolicy.extraPorts` | `[]` | more TCP ports (numbers) that take connections from the same pods |
+| `networkPolicy.extraIngress` | `[]` | more NetworkPolicy ingress rules (`from`, and `ports` as numbers), added as written beside the one for HyperDX's pods |
 | `observer.apiGroups` | the built-in, Krateo and platform groups listed in `values.yaml` | API groups the analysis reads in full (`get`, `list`, `watch` on every resource); setting it replaces the whole list. See "What the analysis may read" |
 | `observer.allowSensitiveRules` | `false` | lets `extraRules` carry Secrets, sessions, proxies, wildcards, writes and `resourceNames`; refused at render otherwise |
 | `observer.extraRules` | `[]` | raw ClusterRole rules appended as written, for what an installation needs beyond the list |
@@ -92,6 +97,125 @@ kubectl auth can-i get modelconfigs.kagent.dev/<name> -n <namespace> --as $SA
 kubectl auth can-i get secrets/<key Secret> -n <namespace> --as $SA
 kubectl auth can-i list secrets -n <namespace> --as $SA
 ```
+
+## Who reaches the pod
+
+The pod listens on one port, 8080: `POST` for HyperDX's notifications and `GET /healthz` for the
+readiness probe. It serves no metrics port.
+
+The notifications come from HyperDX's app pod, where the alert checks run beside the API and the UI.
+With the `krateo-observability` chart that pod is in the chart's namespace (`krateo-system` by default)
+and carries the label `app: krateo-clickstack`, whatever the release's name. To see it:
+
+```sh
+kubectl get pods -A -l app=krateo-clickstack --show-labels
+```
+
+`networkPolicy.enabled: true` renders the NetworkPolicy `krateo-alert-provider`: port 8080 and the
+ports of `networkPolicy.extraPorts` take connections from the pods `networkPolicy.hyperdx` names, and
+from no other pod unless `networkPolicy.extraIngress` adds it. The policy needs a network plugin that
+enforces it where the pod runs. Without a mesh the kubelet's probe comes from the pod's node and needs
+no entry. What the pod opens itself is not limited.
+
+- It is off by default, because the chart cannot see where HyperDX runs. Look at the pod first, then
+  switch it on. Switching it does not restart the pod.
+- `networkPolicy.hyperdx` has to match. HyperDX sends a notification within its round of alert checks and
+  waits for it. One that cannot connect is tried three times, about half a minute in all, and the next
+  round of all alerts starts only after that. No incident is opened by a notification, since the provider
+  reads the alerts' state from HyperDX, but with late checks that state, and so every incident, is late.
+- HyperDX with other labels or in another namespace, or a HyperDX that runs its checks in a CronJob
+  (`clickstack.tasks.enabled` of the upstream chart, whose pods carry no `app` label):
+
+  ```yaml
+  networkPolicy:
+    enabled: true
+    hyperdx:
+      namespace: monitoring
+      podLabels:
+        app.kubernetes.io/name: clickstack
+  ```
+
+- To check right after switching it on, ask for the probe's answer from HyperDX's pod. It prints `200`
+  when that pod reaches the provider. On a timeout look at `networkPolicy.hyperdx` first, on another error at
+  whether the provider's pod is ready. With `podLabels` of your own, put them in the place of the label
+  here. `200` does not show that the policy is enforced: that is up to the network plugin:
+
+  ```sh
+  kubectl -n <namespace> exec "$(kubectl -n <namespace> get pod -l app=krateo-clickstack -o name)" -- \
+    node -e "fetch('http://krateo-alert-provider.krateo-system.svc:8080/healthz',{signal:AbortSignal.timeout(5000)}).then(r=>console.log(r.status),e=>console.log(e.message))"
+  ```
+
+- To check that notifications arrive, look for their lines. An alert notifies when it changes its state,
+  and at every evaluation while it fires, so without such an alert there is no line yet:
+
+  ```sh
+  kubectl -n krateo-system logs deployment/krateo-alert-provider --since=1h | grep -F '[webhook]'
+  ```
+
+  When one does not arrive, HyperDX records a `WEBHOOK_ERROR` on the alert.
+- `networkPolicy.enabled: false` removes the policy. Before going back to a version below 0.2.126,
+  switch it off and take `networkPolicy` out of the values: the schema of those versions refuses a value
+  it does not know.
+
+### With a mesh
+
+A mesh can change the port, the address and the pod a connection comes from. `networkPolicy.extraPorts`
+covers the port only, for the pods `networkPolicy.hyperdx` names. `networkPolicy.extraIngress` takes whole
+rules, for the rest. A rule without `ports` opens every port of the pod to its senders. An empty selector
+(`podSelector: {}`, `namespaceSelector: {}`) names every pod or namespace, and of several elements under
+`from` one is enough.
+
+As an example, this is what Istio's public documentation says about its ambient mode
+([NetworkPolicy](https://istio.io/latest/docs/ambient/usage/networkpolicy/),
+[Cilium](https://istio.io/latest/docs/ambient/install/platform-prerequisites/#cilium)). It was not tested
+with this chart:
+
+- Connections between pods arrive on port 15008.
+- The kubelet's probe arrives from 169.254.7.127 (IPv6 fd16:9254:7127:1337:ffff:ffff:ffff:ffff). When the
+  policy does not admit that address, the pod may not become ready, and then no notification arrives
+  either. For Cilium the page gives a policy of Cilium's own.
+
+Those two pages do not speak of a waypoint proxy. With one for the provider's Service, connections should
+come from the waypoint's pod; check that in your mesh.
+
+```yaml
+networkPolicy:
+  enabled: true
+  extraPorts: [15008]
+  extraIngress:
+    - from:
+        - ipBlock: {cidr: 169.254.7.127/32}
+      ports:
+        - {protocol: TCP, port: 8080}
+    - from:   # only with a waypoint
+        - podSelector:
+            matchLabels: {gateway.networking.k8s.io/gateway-name: waypoint}
+      ports:
+        - {protocol: TCP, port: 15008}
+```
+
+## What a notification may use
+
+These limits are fixed. A notification of HyperDX takes a few KiB as a rule, and about 50 KiB with a
+message of 4,096 characters and a group's name of 1,000.
+
+| limit | value | above it |
+|---|---|---|
+| body | 256 KiB | `413`; HyperDX does not send it again and goes on using the webhook |
+| time to read the head of a request | 30 s | the connection is closed |
+| time to read a body, from its turn on | 5 s | `408`; HyperDX does not send it again |
+| bodies read at once | 32; the others wait for their turn, up to 10 s | `503`; HyperDX tries again, three times in all |
+| a line of the log | the name and the group 1,000 characters each, the state and the event id 100 | cut |
+
+HyperDX does not limit a group's name, and a message can repeat it. An Alert grouped by a field with very
+long values can therefore send a body above 256 KiB. That notification is refused and not logged by name,
+and HyperDX records a `WEBHOOK_ERROR` on the alert. The alert's incident is opened all the same, and the
+next notification is read as usual. Grouping by a shorter field avoids it.
+
+A body that does not arrive gives its turn back after 5 seconds, half of the time the others wait.
+
+Refused requests are logged as `[webhook] a request was refused: <status> (<n> more since the last such
+line)`, at most once a minute and without anything of the request.
 
 ## What the analysis may read
 
