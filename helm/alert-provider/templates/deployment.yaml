@@ -208,6 +208,15 @@ rules:
       - pushsecrets
       - pushsecrets/status
     verbs: ["get", "list", "watch"]
+  # rbac.authorization.k8s.io by kind too: who holds which right is part of an analysis. Its four kinds are named,
+  # so the role says what it reads.
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources:
+      - roles
+      - rolebindings
+      - clusterroles
+      - clusterrolebindings
+    verbs: ["get", "list", "watch"]
 {{- with .Values.observer.apiGroups }}
   - apiGroups:
       {{- toYaml . | nindent 6 }}

@@ -105,12 +105,14 @@ ServiceAccount to). The ClusterRole `krateo-alert-provider-observer`, bound to t
   `replicationcontrollers`, `resourcequotas`, `limitranges`, `serviceaccounts`, `podtemplates`,
   `componentstatuses`, and the `status` of those that have one;
 - every resource of each group in `observer.apiGroups`: the Kubernetes groups (apps, batch,
-  networking, rbac, storage, apiextensions, metrics, and the rest of the list in `values.yaml`),
+  networking, storage, apiextensions, metrics, and the rest of the list in `values.yaml`),
   Krateo's own kinds (`observability`, `core`, `templates`, `widgets.templates`,
   `resourcetrees`, `eventrouter`, `events.agentiko`), and what the platform's workloads run on
   (cert-manager, Kyverno);
 - the external-secrets kinds that say whether a sync works, by name and not by group:
   `externalsecrets`, `clusterexternalsecrets` and `pushsecrets`, with their `status`;
+- the four kinds of `rbac.authorization.k8s.io`, by name too: `roles`, `rolebindings`, `clusterroles` and
+  `clusterrolebindings`;
 - whatever `observer.extraRules` adds.
 
 It grants no `nonResourceURLs`: discovery and the version belong to `system:discovery`, which

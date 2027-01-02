@@ -22,7 +22,7 @@ apiVersion: batch/v1
 kind: Job
 metadata:
   name: hyperdx-key-bootstrap-{{ .Values.image.tag | default .Chart.AppVersion | toString | lower | replace "." "-" | replace "+" "-" | replace "_" "-" | trunc 40 | trimSuffix "-" }}
-  namespace: krateo-system
+  namespace: {{ .Release.Namespace }}
 spec:
   backoffLimit: 6            # HyperDX may still be booting when the installer fires this
   template:
@@ -42,7 +42,7 @@ spec:
             - name: HYPERDX_URL
               value: http://krateo-clickstack.krateo-system.svc:3000
             - name: NAMESPACE
-              value: krateo-system
+              value: {{ .Release.Namespace }}
             - name: SECRET_NAME
               value: hyperdx-api-token
             - name: HYPERDX_ADMIN_EMAIL
