@@ -292,6 +292,148 @@
       "uniqueItems": true,
       "items": {"type": "string", "minLength": 1}
     },
+    "networkPolicy": {
+      "type": "object",
+      "title": "Network policy",
+      "description": "The NetworkPolicy krateo-alert-provider (ingress only) for the alert-provider pod. The policy needs a network plugin that enforces it where the pod runs.",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "title": "Network policy enabled",
+          "description": "True: port 8080 takes connections only from the pods hyperdx names. Off by default, because the chart cannot see where HyperDX runs; check hyperdx before switching it on.",
+          "default": false
+        },
+        "hyperdx": {
+          "type": "object",
+          "title": "HyperDX's pods",
+          "description": "The pods that send the notifications: HyperDX's app pod, which also runs the alert checks. The defaults are those of the krateo-observability chart in krateo-system.",
+          "additionalProperties": false,
+          "properties": {
+            "namespace": {
+              "type": "string",
+              "title": "HyperDX's namespace",
+              "description": "The namespace of those pods, matched by its label kubernetes.io/metadata.name.",
+              "default": "krateo-system",
+              "maxLength": 63,
+              "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+            },
+            "podLabels": {
+              "type": "object",
+              "title": "HyperDX's pod labels",
+              "description": "Every label a pod must carry. Empty means app: krateo-clickstack, the label of the krateo-observability chart's HyperDX pod; labels set here take its place.",
+              "additionalProperties": {"type": "string", "maxLength": 63, "pattern": "^([A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?)?$"},
+              "default": {}
+            }
+          }
+        },
+        "extraPorts": {
+          "type": "array",
+          "title": "More ports",
+          "description": "More TCP ports of the pod that take connections from the same pods, for a mesh that brings connections in on a port of its own.",
+          "uniqueItems": true,
+          "items": {"type": "integer", "minimum": 1, "maximum": 65535},
+          "default": []
+        },
+        "extraIngress": {
+          "type": "array",
+          "title": "More ingress rules",
+          "description": "Ingress rules of a NetworkPolicy, added as they are written beside the one for hyperdx: for connections that come from another address or from other pods, such as the health checks or a proxy of a mesh. Each names its senders in from; without ports it opens every port of the pod to them.",
+          "items": {
+            "type": "object",
+            "required": ["from"],
+            "additionalProperties": false,
+            "properties": {
+              "from": {
+                "type": "array",
+                "title": "Senders",
+                "description": "NetworkPolicy peers: ipBlock, or namespaceSelector and podSelector.",
+                "minItems": 1,
+                "items": {
+                  "type": "object",
+                  "minProperties": 1,
+                  "additionalProperties": false,
+                  "properties": {
+                    "ipBlock": {
+                      "type": "object",
+                      "title": "Addresses",
+                      "description": "A range of addresses in CIDR notation, and ranges in it that are left out.",
+                      "required": ["cidr"],
+                      "additionalProperties": false,
+                      "properties": {
+                        "cidr": {"type": "string", "minLength": 1},
+                        "except": {"type": "array", "items": {"type": "string", "minLength": 1}}
+                      }
+                    },
+                    "namespaceSelector": {
+                      "type": "object",
+                      "title": "Namespaces",
+                      "description": "A label selector. Empty is every namespace.",
+                      "additionalProperties": false,
+                      "properties": {
+                        "matchLabels": {"type": "object", "additionalProperties": {"type": "string"}},
+                        "matchExpressions": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "required": ["key", "operator"],
+                            "additionalProperties": false,
+                            "properties": {
+                              "key": {"type": "string", "minLength": 1},
+                              "operator": {"type": "string", "enum": ["In", "NotIn", "Exists", "DoesNotExist"]},
+                              "values": {"type": "array", "items": {"type": "string"}}
+                            }
+                          }
+                        }
+                      }
+                    },
+                    "podSelector": {
+                      "type": "object",
+                      "title": "Pods",
+                      "description": "A label selector. Without namespaceSelector it means pods of krateo-system.",
+                      "additionalProperties": false,
+                      "properties": {
+                        "matchLabels": {"type": "object", "additionalProperties": {"type": "string"}},
+                        "matchExpressions": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "required": ["key", "operator"],
+                            "additionalProperties": false,
+                            "properties": {
+                              "key": {"type": "string", "minLength": 1},
+                              "operator": {"type": "string", "enum": ["In", "NotIn", "Exists", "DoesNotExist"]},
+                              "values": {"type": "array", "items": {"type": "string"}}
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              "ports": {
+                "type": "array",
+                "title": "Ports",
+                "description": "NetworkPolicy ports, as numbers. Absent means every port.",
+                "minItems": 1,
+                "items": {
+                  "type": "object",
+                  "required": ["port"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "protocol": {"type": "string", "enum": ["TCP", "UDP", "SCTP"]},
+                    "port": {"type": "integer", "minimum": 1, "maximum": 65535},
+                    "endPort": {"type": "integer", "minimum": 1, "maximum": 65535}
+                  }
+                }
+              }
+            }
+          },
+          "default": []
+        }
+      }
+    },
     "observer": {
       "type": "object",
       "title": "What the analysis may read",

@@ -1,6 +1,7 @@
 package incident
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/krateo-platformops/provider-runtime/pkg/logging"
@@ -49,6 +50,19 @@ func TestAnUngroupedNotificationLogsNoBody(t *testing.T) {
 	// A notification of the old body, without body or eventId, logs today's line.
 	eq(t, "old body", logged(map[string]any{"alertName": "🚨 krateo-platform-crashloop", "state": "ALERT"}),
 		[]string{"[webhook] '🚨 krateo-platform-crashloop' ALERT: the reconciler evaluates it on its next pass"})
+}
+
+// Every part of the line has an end.
+func TestTheNotificationLineIsBounded(t *testing.T) {
+	long := strings.Repeat("é", 50_000)
+	got := logged(map[string]any{"alertName": long, "state": long, "body": "Group: \"" + long + "\"", "eventId": long})
+	up := strings.Repeat("É", 100)
+	eq(t, "line", got, []string{"[webhook] '" + long[:2000] + "' " + up + " group=\"" + long[:2000] + "\" eventId=" + long[:200] +
+		": the reconciler evaluates it on its next pass"})
+	// A name of the longest form an Alert has is logged whole.
+	name := "🚨 " + strings.Repeat("n", 63) + "/" + strings.Repeat("a", 253)
+	eq(t, "name", logged(map[string]any{"alertName": name, "state": "ALERT"}),
+		[]string{"[webhook] '" + name + "' ALERT: the reconciler evaluates it on its next pass"})
 }
 
 func TestGroupReadsTheFirstGroupLine(t *testing.T) {
