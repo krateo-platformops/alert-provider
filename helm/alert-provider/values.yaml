@@ -186,6 +186,8 @@ alertPatcherGroups: []
 # (composition.krateo.io): an older tenant's kinds (a SelfserviceKrateo, a Vcluster) can carry a
 # password or a key in their spec, and what the analysis reads goes to a language model. To read a
 # composition kind on purpose, name it in observer.extraRules (docs/configuration.md).
+# rbac.authorization.k8s.io is not a group of this list: the template reads its four kinds (roles,
+# rolebindings, clusterroles, clusterrolebindings) by name.
 # external-secrets.io is not a group of this list: the template reads its ExternalSecrets,
 # ClusterExternalSecrets and PushSecrets by kind and never its stores (a provider block in a
 # SecretStore or ClusterSecretStore can carry a literal credential). templates.krateo.io stays; a
@@ -201,7 +203,6 @@ observer:
     - autoscaling
     - policy
     - networking.k8s.io
-    - rbac.authorization.k8s.io
     - storage.k8s.io
     - scheduling.k8s.io
     - node.k8s.io

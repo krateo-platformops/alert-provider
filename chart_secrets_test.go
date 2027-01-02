@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	"sigs.k8s.io/yaml"
 )
@@ -141,6 +142,12 @@ func TestTheBootstrapJobPatchesItsOneSecret(t *testing.T) {
 	dep, job := render(t)
 	if got := job.Spec.Template.Spec.ServiceAccountName; got != bootstrapRole {
 		t.Errorf("the Job runs as %q, want %q", got, bootstrapRole)
+	}
+	// The Job stands beside its ServiceAccount and fills the Secret of the same namespace.
+	// MUTATION: a fixed namespace in bootstrap-job.yaml fails this.
+	_, elsewhere := render(t, "--namespace", "elsewhere")
+	if elsewhere.Namespace != "elsewhere" || !slices.ContainsFunc(elsewhere.Spec.Template.Spec.Containers[0].Env, func(e corev1.EnvVar) bool { return e.Name == "NAMESPACE" && e.Value == "elsewhere" }) {
+		t.Errorf("the Job of a release in elsewhere is in %q with env %+v", elsewhere.Namespace, elsewhere.Spec.Template.Spec.Containers[0].Env)
 	}
 	if got := dep.Spec.Template.Spec.ServiceAccountName; got != podRole {
 		t.Errorf("the pod runs as %q, want %q", got, podRole)

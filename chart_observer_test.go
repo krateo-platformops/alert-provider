@@ -106,7 +106,7 @@ func TestTheRBACMatcher(t *testing.T) {
 // (a SelfserviceKrateo, a Vcluster) can carry a password or a key in their spec.
 var auditedGroups = map[string]bool{
 	"apps": true, "batch": true, "autoscaling": true, "policy": true, "networking.k8s.io": true,
-	"rbac.authorization.k8s.io": true, "storage.k8s.io": true, "scheduling.k8s.io": true, "node.k8s.io": true,
+	"storage.k8s.io": true, "scheduling.k8s.io": true, "node.k8s.io": true,
 	"discovery.k8s.io": true, "events.k8s.io": true, "coordination.k8s.io": true, "apiextensions.k8s.io": true,
 	"apiregistration.k8s.io": true, "admissionregistration.k8s.io": true, "flowcontrol.apiserver.k8s.io": true,
 	"resource.k8s.io": true, "metrics.k8s.io": true, "snapshot.storage.k8s.io": true, "gateway.networking.k8s.io": true,
@@ -115,6 +115,11 @@ var auditedGroups = map[string]bool{
 	"events.agentiko.krateo.io": true, "cert-manager.io": true, "external-secrets.io": true,
 	"kyverno.io": true, "policies.kyverno.io": true,
 }
+
+// The group of roles and bindings is read by kind, in a rule of its own.
+const roleGroup = "rbac.authorization.k8s.io"
+
+var roleKinds = []string{"roles", "rolebindings", "clusterroles", "clusterrolebindings"}
 
 // No rule of the default observer role reaches a Secret, a session or a proxy in the core group
 // or in any group it does not name; every group it reads in full is an audited one; it reads and
@@ -147,6 +152,12 @@ func TestTheObserverNeverReadsSecretsOrOpensASession(t *testing.T) {
 			t.Errorf("rule %d has a wildcard resource in the core group: %v", i, r.Resources)
 		}
 		for _, g := range r.APIGroups {
+			if g == roleGroup {
+				if !reflect.DeepEqual(r.Resources, roleKinds) {
+					t.Errorf("rule %d reads %v of %s, want %v", i, r.Resources, g, roleKinds)
+				}
+				continue
+			}
 			if g != "" && !auditedGroups[g] {
 				t.Errorf("rule %d reads group %q in full, which no test has audited", i, g)
 			}
@@ -167,7 +178,7 @@ func TestTheObserverReadsWhatTheToolsRead(t *testing.T) {
 		{"apps", "deployments"}, {"apps", "replicasets"}, {"apps", "statefulsets"}, {"apps", "daemonsets"},
 		{"batch", "jobs"}, {"batch", "cronjobs"}, {"autoscaling", "horizontalpodautoscalers"},
 		{"policy", "poddisruptionbudgets"}, {"networking.k8s.io", "networkpolicies"}, {"networking.k8s.io", "ingresses"},
-		{"rbac.authorization.k8s.io", "rolebindings"}, {"rbac.authorization.k8s.io", "clusterroles"},
+		{roleGroup, "roles"}, {roleGroup, "rolebindings"}, {roleGroup, "clusterroles"}, {roleGroup, "clusterrolebindings"},
 		{"storage.k8s.io", "storageclasses"}, {"discovery.k8s.io", "endpointslices"}, {"events.k8s.io", "events"},
 		{"apiextensions.k8s.io", "customresourcedefinitions"}, {"metrics.k8s.io", "pods"},
 		{"admissionregistration.k8s.io", "validatingwebhookconfigurations"},
@@ -220,11 +231,11 @@ func TestTheObserverExtraRulesAreAppended(t *testing.T) {
 // MUTATION: merging the override into the default list fails this.
 func TestTheObserverGroupsOverrideReplacesTheList(t *testing.T) {
 	rules := observerRules(t, "--set-json", `observer.apiGroups=["apps","example.io"]`)
-	if len(rules) != 3 {
-		t.Fatalf("%d rules, want the core rule, the external-secrets kinds and one group rule", len(rules))
+	if len(rules) != 4 {
+		t.Fatalf("%d rules, want the core rule, the external-secrets kinds, the role kinds and one group rule", len(rules))
 	}
-	if !reflect.DeepEqual(rules[2].APIGroups, []string{"apps", "example.io"}) || !reflect.DeepEqual(rules[2].Resources, []string{"*"}) {
-		t.Errorf("group rule = %+v", rules[2])
+	if !reflect.DeepEqual(rules[3].APIGroups, []string{"apps", "example.io"}) || !reflect.DeepEqual(rules[3].Resources, []string{"*"}) {
+		t.Errorf("group rule = %+v", rules[3])
 	}
 	for _, c := range [][2]string{{"metrics.k8s.io", "pods"}, {"observability.krateo.io", "alerts"}, {"batch", "jobs"}} {
 		if allows(rules, c[0], c[1], "get") {
@@ -235,8 +246,8 @@ func TestTheObserverGroupsOverrideReplacesTheList(t *testing.T) {
 		t.Error("the core rule or the override's group is missing")
 	}
 	none := observerRules(t, "--set-json", `observer.apiGroups=[]`)
-	if len(none) != 2 || none[0].APIGroups[0] != "" || none[1].APIGroups[0] != "external-secrets.io" {
-		t.Errorf("an empty list left %+v, want the core rule and the external-secrets kinds", none)
+	if len(none) != 3 || none[0].APIGroups[0] != "" || none[1].APIGroups[0] != "external-secrets.io" || none[2].APIGroups[0] != roleGroup {
+		t.Errorf("an empty list left %+v, want the core rule, the external-secrets kinds and the role kinds", none)
 	}
 }
 
